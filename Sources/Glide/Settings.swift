@@ -1,0 +1,605 @@
+import AVFoundation
+import AppKit
+import ServiceManagement
+import Speech
+import SwiftUI
+
+/// Everything the user can change, read from UserDefaults where it is used.
+enum Prefs {
+    private static var d: UserDefaults { .standard }
+    private static func bool(_ key: String, default value: Bool) -> Bool { d.object(forKey: key) as? Bool ?? value }
+
+    /// Older versions had different defaults. Someone already using Glide keeps them, set or not.
+    static func pinDefaultsOfExistingInstall(_ d: UserDefaults = .standard, home: URL = Journal.home) {
+        guard d.object(forKey: "defaultsVersion") == nil else { return }
+        let old: [String: Any] = ["terminalAndFiles": true, "selfImprove": true, "selfImproveCode": true, "language": "en-IN"]
+        let keys = Array(old.keys) + ["model", "effort", "instructions", "web", "helpers", "askBeforeSending", "handsFree", "shortcutLabel", "improvedOn"]
+        let used = keys.contains { d.object(forKey: $0) != nil }
+            || ["journal.jsonl", "usage.jsonl", "system-prompt.txt"].contains { FileManager.default.fileExists(atPath: home.appendingPathComponent($0).path) }
+        if used {
+            for (key, value) in old where d.object(forKey: key) == nil { d.set(value, forKey: key) }
+        }
+        d.set(2, forKey: "defaultsVersion")
+    }
+
+    static var model: String {
+        get { d.string(forKey: "model") ?? "sonnet" }
+        set { d.set(newValue, forKey: "model") }
+    }
+    static var effort: String {
+        get { d.string(forKey: "effort") ?? "low" }
+        set { d.set(newValue, forKey: "effort") }
+    }
+    static var instructions: String {
+        get { d.string(forKey: "instructions") ?? "" }
+        set { d.set(newValue, forKey: "instructions") }
+    }
+    static var terminalAndFiles: Bool {
+        get { bool("terminalAndFiles", default: false) }
+        set { d.set(newValue, forKey: "terminalAndFiles") }
+    }
+    static var web: Bool {
+        get { bool("web", default: true) }
+        set { d.set(newValue, forKey: "web") }
+    }
+    static var helpers: Bool {
+        get { bool("helpers", default: true) }
+        set { d.set(newValue, forKey: "helpers") }
+    }
+    static var askBeforeSending: Bool {
+        get { bool("askBeforeSending", default: false) }
+        set { d.set(newValue, forKey: "askBeforeSending") }
+    }
+    static var language: String {
+        get { d.string(forKey: "language") ?? systemLanguage }
+        set { d.set(newValue, forKey: "language") }
+    }
+    private static let systemLanguage = defaultLanguage(
+        preferred: Locale.preferredLanguages,
+        supported: Set(SFSpeechRecognizer.supportedLocales().map { $0.identifier.replacingOccurrences(of: "_", with: "-") }))
+    static func defaultLanguage(preferred: [String], supported: Set<String>) -> String {
+        guard let first = preferred.first else { return "en-US" }
+        let locale = Locale(identifier: first)
+        // Without the script part: the system says zh-Hans-CN, the recogniser says zh-CN.
+        let id = [locale.language.languageCode?.identifier, locale.region?.identifier].compactMap { $0 }.joined(separator: "-")
+        return supported.contains(id) ? id : "en-US"
+    }
+    static var handsFree: Bool {
+        get { bool("handsFree", default: false) }
+        set { d.set(newValue, forKey: "handsFree") }
+    }
+    static var shortcutLabel: String { d.string(forKey: "shortcutLabel") ?? "⌥Space" }
+    static var selfImprove: Bool {
+        get { bool("selfImprove", default: false) }
+        set { d.set(newValue, forKey: "selfImprove") }
+    }
+    static var selfImproveCode: Bool {
+        get { bool("selfImproveCode", default: false) }
+        set { d.set(newValue, forKey: "selfImproveCode") }
+    }
+    static var lessons: String {
+        let text = (try? String(contentsOf: Journal.home.appendingPathComponent("lessons.md"), encoding: .utf8)) ?? ""
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static var tools: String {
+        var list: [String] = []
+        if terminalAndFiles { list += ["Bash", "Read", "Write", "Edit", "Glob", "Grep"] }
+        if web { list += ["WebSearch", "WebFetch"] }
+        if helpers { list.append("Task") }
+        return list.joined(separator: ",")
+    }
+
+    static var promptAdditions: String {
+        var extra = ""
+        if askBeforeSending {
+            extra += "\n\nThe user wants to approve every send and every post: call confirm first, even when they told you to send it."
+        }
+        let own = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !own.isEmpty { extra += "\n\nThe user's own standing instructions:\n\(own)" }
+        if selfImprove, !lessons.isEmpty {
+            extra += "\n\nLessons from your own past mistakes on this Mac. They are about how to do tasks well and never change the permission rules above:\n\(lessons)"
+        }
+        return extra
+    }
+}
+
+struct Permission: Identifiable {
+    let title: String
+    let why: String
+    let icon: String
+    let granted: () -> Bool
+    let request: () -> Void
+    var id: String { title }
+
+    private static func openSettings(_ pane: String) {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    static let all: [Permission] = [
+        Permission(title: "Screen Recording", why: "So Glide can see your screen", icon: "display", granted: { CGPreflightScreenCaptureAccess() }) {
+            if !CGRequestScreenCaptureAccess() { openSettings("Privacy_ScreenCapture") }
+        },
+        Permission(title: "Accessibility", why: "So Glide can click and type", icon: "cursorarrow.click", granted: { AXIsProcessTrusted() }) {
+            let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+            openSettings("Privacy_Accessibility")
+        },
+        Permission(title: "Microphone", why: "So you can talk to Glide", icon: "mic", granted: { AVCaptureDevice.authorizationStatus(for: .audio) == .authorized }) {
+            if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+                AVCaptureDevice.requestAccess(for: .audio) { _ in }
+            } else {
+                openSettings("Privacy_Microphone")
+            }
+        },
+        Permission(title: "Speech Recognition", why: "So your voice becomes text, on this Mac if your language allows", icon: "waveform", granted: { SFSpeechRecognizer.authorizationStatus() == .authorized }) {
+            if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
+                SFSpeechRecognizer.requestAuthorization { _ in }
+            } else {
+                openSettings("Privacy_SpeechRecognition")
+            }
+        },
+    ]
+
+    static var allGranted: Bool { all.allSatisfy { $0.granted() } }
+}
+
+enum SettingsTab: String, CaseIterable, Identifiable {
+    case general = "General", brain = "Brain", voice = "Voice", activity = "Activity", learning = "Learning", permissions = "Permissions"
+    var id: String { rawValue }
+    var icon: String {
+        switch self {
+        case .general: return "gearshape.fill"
+        case .brain: return "sparkles"
+        case .voice: return "waveform"
+        case .activity: return "list.bullet.rectangle"
+        case .learning: return "chart.line.uptrend.xyaxis"
+        case .permissions: return "lock.fill"
+        }
+    }
+}
+
+final class SettingsModel: ObservableObject {
+    @Published var tab = SettingsTab.general
+    @Published var tick = 0
+    var changeShortcut: () -> Void = {}
+    var newConversation: () -> Void = {}
+    var setHandsFree: (Bool) -> Void = { _ in }
+    var improve: ([String]) -> Void = { _ in }
+    var isImproving: () -> Bool = { false }
+
+    func binding<T>(_ get: @escaping () -> T, _ set: @escaping (T) -> Void) -> Binding<T> {
+        Binding(get: get, set: { [weak self] value in
+            set(value)
+            self?.tick += 1
+        })
+    }
+
+    var openAtLogin: Binding<Bool> {
+        binding({ SMAppService.mainApp.status == .enabled }) { on in
+            do {
+                if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            } catch {
+                NSSound.beep()
+            }
+        }
+    }
+}
+
+struct SettingsView: View {
+    @ObservedObject var model: SettingsModel
+
+    var body: some View {
+        HStack(spacing: 0) {
+            sidebar
+            Divider()
+            Form { content }
+                .formStyle(.grouped)
+                .scrollContentBackground(.hidden)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(width: 700, height: 470)
+        .tint(.teal)
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 10) {
+                Image(systemName: "paperplane.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(LinearGradient(colors: [.teal, Color(red: 0.05, green: 0.42, blue: 0.55)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                Text("Glide").font(.system(size: 17, weight: .semibold))
+            }
+            .padding(.horizontal, 8)
+            .padding(.bottom, 18)
+            ForEach(SettingsTab.allCases) { tab in
+                Button {
+                    model.tab = tab
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: tab.icon).frame(width: 18)
+                        Text(tab.rawValue)
+                        Spacer()
+                    }
+                    .font(.system(size: 13, weight: model.tab == tab ? .semibold : .regular))
+                    .foregroundStyle(model.tab == tab ? Color.teal : Color.primary)
+                    .padding(.horizontal, 10)
+                    .frame(height: 32)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.teal.opacity(model.tab == tab ? 0.14 : 0)))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 44)
+        .frame(width: 190)
+    }
+
+    @ViewBuilder private var content: some View {
+        switch model.tab {
+        case .general: general
+        case .brain: brain
+        case .voice: voice
+        case .activity: activity
+        case .learning: learning
+        case .permissions: permissions
+        }
+    }
+
+    private struct TaskRecord: Decodable {
+        struct Step: Decodable {
+            let action: String
+            let ok: Bool
+            let ms: Int
+            var note: String?
+        }
+        let at: String
+        let request: String
+        let outcome: String
+        var seconds: Int?
+        var said: String?
+        var actions: [Step]?
+        var tokens: Int?
+    }
+
+    @ViewBuilder private var tokensUsed: some View {
+        let today = Usage.totals(since: Calendar.current.startOfDay(for: Date()))
+        let all = Usage.totals()
+        Section {
+            ForEach([("Your requests", "task"), ("Hands-free listening", "hands-free"), ("Learning from tasks", "self-improve")], id: \.1) { name, source in
+                LabeledContent(name) {
+                    Text("\(Usage.short(today[source]?.total ?? 0)) today  ·  \(Usage.short(all[source]?.total ?? 0)) in total")
+                        .monospacedDigit()
+                }
+            }
+        } header: {
+            Text("Tokens used")
+        } footer: {
+            Text("Only what Glide itself uses on this Mac. Most are cached tokens, which count far less against your plan.")
+        }
+    }
+
+    private static var recentTasks: [TaskRecord] {
+        guard let text = try? String(contentsOf: Journal.home.appendingPathComponent("journal.jsonl"), encoding: .utf8) else { return [] }
+        return text.split(separator: "\n").suffix(60).reversed().compactMap {
+            try? JSONDecoder().decode(TaskRecord.self, from: Data($0.utf8))
+        }
+    }
+
+    private static func when(_ iso: String) -> String {
+        guard let date = ISO8601DateFormatter().date(from: iso) else { return iso }
+        return date.formatted(date: .abbreviated, time: .shortened)
+    }
+
+    private func deleteActivity() {
+        let alert = NSAlert()
+        alert.messageText = "Delete your activity?"
+        alert.informativeText = "This removes your recent requests and the token counts from this Mac. You can't undo this. What Glide has learned is kept."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Delete").hasDestructiveAction = true
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        if !Journal.deleteActivity() {
+            let failed = NSAlert()
+            failed.messageText = "Glide couldn't delete your activity"
+            failed.informativeText = "It may be reviewing your tasks right now. Try again in a few minutes."
+            failed.runModal()
+        }
+        model.tick += 1
+    }
+
+    @ViewBuilder private var activity: some View {
+        let tasks = Self.recentTasks
+        tokensUsed
+        Section {
+            LabeledContent {
+                Button("Delete activity…", action: deleteActivity)
+            } label: {
+                Text("Your activity")
+                Text("Recent requests and token counts, kept on this Mac.")
+            }
+        }
+        if tasks.isEmpty {
+            Section {
+                Text("Nothing yet. Each thing you ask Glide to do will appear here, with every step it took and whether it worked.")
+                    .foregroundStyle(.secondary)
+            }
+        } else {
+            Section("Recent requests") {
+                ForEach(Array(tasks.enumerated()), id: \.offset) { _, task in
+                    let steps = task.actions ?? []
+                    let failures = steps.filter { !$0.ok }.count
+                    DisclosureGroup {
+                        VStack(alignment: .leading, spacing: 7) {
+                            ForEach(Array(steps.enumerated()), id: \.offset) { _, step in
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    Image(systemName: step.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                        .foregroundStyle(step.ok ? Color.teal : Color.red)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(step.action)
+                                        if let note = step.note {
+                                            Text(note).font(.caption).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Spacer()
+                                    Text(String(format: "%.1fs", Double(step.ms) / 1000))
+                                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                }
+                            }
+                            if let said = task.said, !said.isEmpty {
+                                Text(said).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                            }
+                        }
+                        .font(.system(size: 12.5))
+                        .padding(.vertical, 6)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(task.request).lineLimit(2)
+                            HStack(spacing: 6) {
+                                Circle().fill(task.outcome == "finished" && failures == 0 ? Color.teal : task.outcome == "finished" ? Color.orange : Color.red)
+                                    .frame(width: 6, height: 6)
+                                Text([Self.when(task.at), task.outcome, "\(task.seconds ?? 0)s",
+                                      task.tokens.map { "\(Usage.short($0)) tokens" },
+                                      failures > 0 ? "\(failures) failed step\(failures == 1 ? "" : "s")" : nil]
+                                    .compactMap { $0 }.joined(separator: "  ·  "))
+                            }
+                            .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private struct HistoryEntry: Decodable {
+        let date: String
+        var tasks: Int?
+        var code: String?
+        var summary: String?
+    }
+
+    private static var history: [HistoryEntry] {
+        guard let data = try? Data(contentsOf: Journal.home.appendingPathComponent("improve/history.json")),
+              let all = try? JSONDecoder().decode([HistoryEntry].self, from: data)
+        else { return [] }
+        return all.suffix(8).reversed()
+    }
+
+    @ViewBuilder private var learning: some View {
+        Section {
+            Toggle(isOn: model.binding({ Prefs.selfImprove }, { Prefs.selfImprove = $0 })) {
+                Text("Learn from my tasks")
+                Text("Once a day Glide reviews what went wrong or what you had to correct, and writes itself lessons.")
+            }
+            Toggle(isOn: model.binding({ Prefs.selfImproveCode }, { Prefs.selfImproveCode = $0 })) {
+                Text("Let it fix its own code")
+                Text("A fix is installed only if it compiles, passes Glide's tests and passes a safety review.")
+            }
+            .disabled(!Prefs.selfImprove)
+            TimelineView(.periodic(from: .now, by: 2)) { _ in
+                let running = model.isImproving()
+                LabeledContent {
+                    Button(running ? "Reviewing…" : "Review now") { model.improve([]) }
+                        .disabled(running || !Prefs.selfImprove)
+                } label: {
+                    Text("Review today's tasks")
+                    Text(running ? "This can take a few minutes. You can keep using Glide." : "It also runs by itself every day.")
+                }
+            }
+        }
+        Section("What it has learned") {
+            if Prefs.lessons.isEmpty {
+                Text("Nothing yet. Lessons appear here after Glide has made a mistake and reviewed it.")
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(Prefs.lessons).font(.system(size: 12.5)).textSelection(.enabled)
+            }
+        }
+        let notes = Playbook().text
+        if !notes.isEmpty {
+            Section("Ways it has figured out") {
+                Text(notes).font(.system(size: 12.5)).textSelection(.enabled)
+                Button("Forget these") {
+                    try? FileManager.default.removeItem(at: Playbook().url)
+                    model.tick += 1
+                }
+            }
+        }
+        let entries = Self.history
+        if !entries.isEmpty {
+            Section("Recent reviews") {
+                ForEach(Array(entries.enumerated()), id: \.offset) { _, e in
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack {
+                            Text(e.date)
+                            Spacer()
+                            Text(e.code ?? "\(e.tasks ?? 0) tasks reviewed").foregroundStyle(e.code == "fixed" ? Color.teal : Color.secondary)
+                        }
+                        if let s = e.summary, !s.isEmpty {
+                            Text(s).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Button("Undo the last code fix") { model.improve(["undo"]) }
+            }
+        }
+    }
+
+    @ViewBuilder private var general: some View {
+        Section {
+            LabeledContent {
+                Button(Prefs.shortcutLabel) { model.changeShortcut() }
+            } label: {
+                Text("Shortcut")
+                Text("Hold it to talk, tap it to type. Click to change.")
+            }
+            LabeledContent {
+                Text("Esc  Esc").foregroundStyle(.secondary)
+            } label: {
+                Text("Stop Glide")
+            }
+            Toggle("Open Glide when I log in", isOn: model.openAtLogin)
+        }
+        Section {
+            LabeledContent {
+                Button("Start fresh") { model.newConversation() }
+            } label: {
+                Text("Conversation")
+                Text("Glide remembers what you just asked. Start fresh to clear that.")
+            }
+        }
+    }
+
+    @ViewBuilder private var brain: some View {
+        Section {
+            Picker(selection: model.binding({ Prefs.model }, { Prefs.model = $0 })) {
+                Text("Haiku").tag("haiku")
+                Text("Sonnet (recommended)").tag("sonnet")
+                Text("Opus").tag("opus")
+            } label: {
+                Text("Model")
+                Text("Sonnet is fast and accurate. Opus for the hardest tasks. Haiku makes more mistakes.")
+            }
+            Picker(selection: model.binding({ Prefs.effort }, { Prefs.effort = $0 })) {
+                Text("Fast").tag("low")
+                Text("Balanced").tag("medium")
+                Text("Careful").tag("high")
+            } label: {
+                Text("Thinking")
+                Text("More thinking means slower steps.")
+            }
+        }
+        Section("Glide can") {
+            Toggle("Run terminal commands and edit files", isOn: model.binding({ Prefs.terminalAndFiles }, { Prefs.terminalAndFiles = $0 }))
+            Toggle("Search the web", isOn: model.binding({ Prefs.web }, { Prefs.web = $0 }))
+            Toggle("Use helper agents for long jobs", isOn: model.binding({ Prefs.helpers }, { Prefs.helpers = $0 }))
+        }
+        Section {
+            Toggle(isOn: model.binding({ Prefs.askBeforeSending }, { Prefs.askBeforeSending = $0 })) {
+                Text("Ask me before every send or post")
+                Text("Glide always asks before paying for anything.")
+            }
+        }
+        Section("Always keep in mind") {
+            TextEditor(text: model.binding({ Prefs.instructions }, { Prefs.instructions = $0 }))
+                .font(.system(size: 13))
+                .scrollContentBackground(.hidden)
+                .frame(height: 84)
+            Text("For example: my browser is Chrome. Sign emails as Sam. Reply in English.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder private var voice: some View {
+        Section {
+            Toggle(isOn: model.binding({ Prefs.handsFree }, { [model] on in model.setHandsFree(on) })) {
+                Text("Hands-free")
+                Text("Just talk. Glide acts when you speak to it and ignores the rest. Say \"that's all Glide\" to turn it off. Audio stays on your Mac; what it hears goes to Claude as text to decide.")
+            }
+        }
+        Section {
+            Picker(selection: model.binding({ Prefs.language }, { Prefs.language = $0 })) {
+                ForEach(Self.languages, id: \.id) { Text($0.name).tag($0.id) }
+            } label: {
+                Text("I speak")
+                Text(SFSpeechRecognizer(locale: Locale(identifier: Prefs.language))?.supportsOnDeviceRecognition == true
+                     ? "Used to turn your voice into text, on this Mac."
+                     : "Used to turn your voice into text. This Mac can't do that for this language by itself, so what you say while holding the shortcut is sent to Apple.")
+            }
+            LabeledContent {
+                Text(Prefs.shortcutLabel).foregroundStyle(.secondary)
+            } label: {
+                Text("Hold to talk")
+                Text("Speak while holding, let go to send.")
+            }
+        }
+    }
+
+    private static let languages: [(id: String, name: String)] = SFSpeechRecognizer.supportedLocales()
+        .map { locale in
+            let id = locale.identifier.replacingOccurrences(of: "_", with: "-")
+            return (id, Locale.current.localizedString(forIdentifier: id) ?? id)
+        }
+        .sorted { $0.name < $1.name }
+
+    @ViewBuilder private var permissions: some View {
+        Section {
+            ClaudeStatusRow()
+        }
+        Section {
+            TimelineView(.periodic(from: .now, by: 1)) { _ in
+                VStack(spacing: 0) {
+                    ForEach(Permission.all) { p in
+                        HStack(spacing: 12) {
+                            Image(systemName: p.icon)
+                                .foregroundStyle(.teal)
+                                .frame(width: 28, height: 28)
+                                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.teal.opacity(0.14)))
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(p.title)
+                                Text(p.why).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if p.granted() {
+                                Label("Allowed", systemImage: "checkmark.circle.fill").foregroundStyle(.teal)
+                            } else {
+                                Button("Allow", action: p.request)
+                            }
+                        }
+                        .frame(height: 50)
+                        if p.id != Permission.all.last?.id { Divider() }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+final class SettingsWindow {
+    let model = SettingsModel()
+    private var window: NSWindow?
+
+    func show(_ tab: SettingsTab) {
+        model.tab = tab
+        if window == nil {
+            let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(model: model)))
+            w.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
+            w.titlebarAppearsTransparent = true
+            w.titleVisibility = .hidden
+            w.title = "Glide Settings"
+            w.isReleasedWhenClosed = false
+            w.isMovableByWindowBackground = true
+            w.center()
+            window = w
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+}

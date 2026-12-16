@@ -1,0 +1,784 @@
+import AppKit
+import SwiftUI
+
+// MARK: Visual system
+
+enum Look {
+    static let tealLight = Color(red: 0x5C / 255, green: 0xD6 / 255, blue: 0xDE / 255)
+    static let tealDeep = Color(red: 0x12 / 255, green: 0x85 / 255, blue: 0x9F / 255)
+    static let accent = LinearGradient(colors: [tealLight, tealDeep], startPoint: .top, endPoint: .bottom)
+    static let ink = Color.white.opacity(0.92)
+    static let muted = Color.white.opacity(0.56)
+    static var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+}
+
+/// Dark tint over the window's blur plus a 1px inner hairline, shared by every panel.
+private struct Chrome: ViewModifier {
+    let radius: CGFloat
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        content
+            .background(shape.fill(Color(red: 0.07, green: 0.08, blue: 0.09).opacity(0.62)))
+            .overlay(shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.18), .white.opacity(0.06)], startPoint: .top, endPoint: .bottom), lineWidth: 1))
+            .clipShape(shape)
+    }
+}
+
+extension View {
+    func glideChrome(radius: CGFloat) -> some View { modifier(Chrome(radius: radius)) }
+}
+
+/// Glide's mark: a small glowing teal orb.
+struct Orb: View {
+    var size: CGFloat = 9
+    var body: some View {
+        Circle().fill(Look.accent)
+            .frame(width: size, height: size)
+            .shadow(color: Look.tealLight.opacity(0.55), radius: 5)
+    }
+}
+
+final class LevelSmoother: ObservableObject {
+    var value: CGFloat = 0
+    func next(_ target: CGFloat) -> CGFloat {
+        value += (target - value) * (target > value ? 0.45 : 0.12)
+        return value
+    }
+}
+
+/// Live microphone waveform. Paused when `running` is false, so a hidden pill costs nothing.
+struct Waveform: View {
+    let bars: Int
+    let running: Bool
+    @StateObject private var smoother = LevelSmoother()
+
+    var body: some View {
+        let still = Look.reduceMotion
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: !running)) { context in
+            Canvas { g, size in
+                let t = context.date.timeIntervalSinceReferenceDate
+                let level = smoother.next(AudioLevel.current)
+                let barWidth: CGFloat = 3
+                let gap = (size.width - barWidth * CGFloat(bars)) / CGFloat(max(bars - 1, 1))
+                let middle = Double(bars - 1) / 2
+                for i in 0..<bars {
+                    let centre = 1 - abs(Double(i) - middle) / max(middle, 1)
+                    let envelope = 0.4 + 0.6 * centre
+                    let wobble = still ? 1 : 0.7 + 0.3 * sin(t * 7.5 + Double(i) * 1.4)
+                    let idle = still ? 0 : 0.05 * (1 + sin(t * 2.4 + Double(i) * 0.8))
+                    let fraction = 0.16 + idle + 0.84 * Double(level) * envelope * wobble
+                    let h = max(barWidth, size.height * CGFloat(min(fraction, 1)))
+                    let rect = CGRect(x: CGFloat(i) * (barWidth + gap), y: (size.height - h) / 2, width: barWidth, height: h)
+                    g.fill(Path(roundedRect: rect, cornerRadius: barWidth / 2),
+                           with: .linearGradient(Gradient(colors: [Look.tealLight, Look.tealDeep]),
+                                                 startPoint: CGPoint(x: 0, y: rect.minY), endPoint: CGPoint(x: 0, y: rect.maxY)))
+                }
+            }
+        }
+    }
+}
+
+/// A thin teal arc turning slowly while Glide works. Static under Reduce Motion.
+struct Spinner: View {
+    let running: Bool
+    var body: some View {
+        TimelineView(.animation(paused: !running || Look.reduceMotion)) { context in
+            let turn = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.2) / 1.2
+            ZStack {
+                Circle().stroke(Color.white.opacity(0.1), lineWidth: 2)
+                Circle().trim(from: 0, to: 0.7)
+                    .stroke(AngularGradient(colors: [Look.tealDeep.opacity(0), Look.tealLight], center: .center, startAngle: .zero, endAngle: .degrees(252)),
+                            style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                    .rotationEffect(.degrees(Look.reduceMotion ? -90 : turn * 360))
+            }
+            .frame(width: 16, height: 16)
+        }
+    }
+}
+
+// MARK: Pill
+
+enum PillMode { case input, listening, working, flash, resting }
+
+final class PillModel: ObservableObject {
+    @Published var mode: PillMode = .flash
+    @Published var text = ""
+    @Published var running = false
+    var onStop: (() -> Void)?
+
+    static let height: CGFloat = 52
+    static let width: CGFloat = 500
+    static let restingSize = NSSize(width: 132, height: 34)
+    /// Where the text (and the input field) starts inside the pill.
+    static let textX: CGFloat = 64
+
+    /// Fixed width, except a flash grows (up to 660) so a short answer is not cut off.
+    static func size(for mode: PillMode, text: String = "") -> NSSize {
+        if mode == .resting { return restingSize }
+        guard mode == .flash else { return NSSize(width: width, height: height) }
+        let textWidth = (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 14.5, weight: .medium)]).width
+        return NSSize(width: min(max(width, ceil(textX + textWidth + 26)), 660), height: height)
+    }
+}
+
+struct PillView: View {
+    @ObservedObject var model: PillModel
+
+    var body: some View {
+        let resting = model.mode == .resting
+        Group {
+            if resting {
+                HStack(spacing: 8) {
+                    Waveform(bars: 5, running: model.running).frame(width: 22, height: 14)
+                    Text("Listening").font(.system(size: 12.5, weight: .medium)).foregroundStyle(Look.muted)
+                }
+                .transition(.opacity)
+            } else {
+                HStack(spacing: 0) {
+                    leading.frame(width: 36).frame(width: PillModel.textX - 16, alignment: .leading)
+                    if model.mode != .input {
+                        Text(model.text)
+                            .font(.system(size: 14.5, weight: .medium))
+                            .foregroundStyle(Look.ink)
+                            .lineLimit(1)
+                            .truncationMode(model.mode == .listening ? .head : .tail)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    Spacer(minLength: 0)
+                    if model.mode == .working {
+                        StopButton { model.onStop?() }
+                            .transition(.opacity.combined(with: .scale(scale: 0.8)))
+                    }
+                }
+                .padding(.leading, 16)
+                .padding(.trailing, model.mode == .working ? 11 : 22)
+                .transition(.opacity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .glideChrome(radius: (resting ? PillModel.restingSize.height : PillModel.height) / 2)
+        .animation(Look.reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.34, dampingFraction: 0.86), value: model.mode)
+    }
+
+    @ViewBuilder private var leading: some View {
+        switch model.mode {
+        case .listening:
+            Waveform(bars: 7, running: model.running).frame(width: 34, height: 22)
+                .transition(.opacity.combined(with: .scale(scale: 0.6)))
+        case .working:
+            Spinner(running: model.running)
+                .transition(.opacity.combined(with: .scale(scale: 0.6)))
+        default:
+            Orb().transition(.opacity)
+        }
+    }
+}
+
+private struct StopButton: View {
+    let action: () -> Void
+    @StateObject private var hover = HoverState()
+
+    var body: some View {
+        Button(action: action) {
+            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                .fill(Color.white.opacity(0.9))
+                .frame(width: 9, height: 9)
+                .frame(width: 30, height: 30)
+                .background(Circle().fill(Color.white.opacity(hover.on ? 0.18 : 0.1)))
+                .overlay(Circle().strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover.on = $0 }
+        .help("Stop (Esc twice)")
+        .accessibilityLabel("Stop")
+    }
+}
+
+final class HoverState: ObservableObject { @Published var on = false }
+
+/// Hosting view that takes the first click even though the panel never becomes key.
+final class ClickHost<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+// MARK: Card and confirm
+
+private struct CloseButton: View {
+    let action: () -> Void
+    @StateObject private var hover = HoverState()
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark").font(.system(size: 9.5, weight: .bold))
+                .foregroundStyle(Color.white.opacity(hover.on ? 0.9 : 0.55))
+                .frame(width: 22, height: 22)
+                .background(Circle().fill(Color.white.opacity(hover.on ? 0.14 : 0.07)))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover.on = $0 }
+        .accessibilityLabel("Close")
+    }
+}
+
+struct CardView: View {
+    let text: String
+    let textHeight: CGFloat
+    let onClose: () -> Void
+    static let width: CGFloat = 380
+    static let textWidth: CGFloat = width - 18 - 16 - 12 - 22 - 16 - 14
+
+    static func bodyText(_ text: String) -> some View {
+        Text(text).font(.system(size: 14)).lineSpacing(3).foregroundStyle(Look.ink)
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Orb(size: 8).frame(height: 18)
+            ScrollView {
+                Self.bodyText(text)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .scrollIndicators(.automatic)
+            .frame(height: textHeight)
+            CloseButton(action: onClose)
+        }
+        .padding(EdgeInsets(top: 16, leading: 18, bottom: 16, trailing: 14))
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .glideChrome(radius: 18)
+    }
+}
+
+struct ConfirmBody: View {
+    let summary: String
+    static let width: CGFloat = 420
+    static let textWidth: CGFloat = width - 20 - 30 - 12 - 20
+
+    static func summaryText(_ summary: String) -> some View {
+        Text(summary).font(.system(size: 14, weight: .medium)).lineSpacing(2.5).foregroundStyle(Look.ink)
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "hand.raised.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Look.tealLight)
+                .frame(width: 30, height: 30)
+                .background(Circle().fill(Look.tealDeep.opacity(0.28)))
+                .overlay(Circle().strokeBorder(Look.tealLight.opacity(0.25), lineWidth: 1))
+            Self.summaryText(summary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 5)
+        }
+        .padding(EdgeInsets(top: 18, leading: 20, bottom: 0, trailing: 20))
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .glideChrome(radius: 20)
+    }
+}
+
+/// AppKit button for the confirm card, so the approve guard can read the real click event.
+/// No key equivalent: Return never triggers it.
+final class GlideButton: NSButton {
+    private let primary: Bool
+    private var hovering = false { didSet { needsDisplay = true } }
+
+    init(title: String, primary: Bool, target: AnyObject, action: Selector) {
+        self.primary = primary
+        super.init(frame: .zero)
+        self.title = title
+        self.target = target
+        self.action = action
+        isBordered = false
+        refusesFirstResponder = true
+        keyEquivalent = ""
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseEntered(with event: NSEvent) { hovering = true }
+    override func mouseExited(with event: NSEvent) { hovering = false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let shape = NSBezierPath(roundedRect: rect, xRadius: 9, yRadius: 9)
+        if primary {
+            let dim: CGFloat = isHighlighted ? 0.85 : (hovering ? 1.08 : 1)
+            NSGradient(colors: [teal(0x5C, 0xD6, 0xDE, dim), teal(0x12, 0x85, 0x9F, dim)])?.draw(in: shape, angle: -90)
+            NSColor.white.withAlphaComponent(0.22).setStroke()
+        } else {
+            NSColor.white.withAlphaComponent(isHighlighted ? 0.16 : (hovering ? 0.13 : 0.08)).setFill()
+            shape.fill()
+            NSColor.white.withAlphaComponent(0.12).setStroke()
+        }
+        shape.lineWidth = 1
+        shape.stroke()
+        let color = primary ? NSColor(red: 0.02, green: 0.13, blue: 0.16, alpha: 1) : NSColor.white.withAlphaComponent(0.88)
+        let label = NSAttributedString(string: title, attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: color])
+        let size = label.size()
+        label.draw(at: NSPoint(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2))
+    }
+
+    private func teal(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ k: CGFloat) -> NSColor {
+        NSColor(red: min(1, r / 255 * k), green: min(1, g / 255 * k), blue: min(1, b / 255 * k), alpha: 1)
+    }
+}
+
+/// Height a SwiftUI text block needs at a fixed width.
+@MainActor
+private func measure(_ view: some View, width: CGFloat) -> CGFloat {
+    ceil(NSHostingController(rootView: view.frame(width: width)).sizeThatFits(in: CGSize(width: width, height: 10_000)).height)
+}
+
+// MARK: Panels
+
+private final class KeyPanel: NSPanel {
+    var wantsKey = false
+    override var canBecomeKey: Bool { wantsKey }
+}
+
+private func makePanel(radius: CGFloat) -> (KeyPanel, NSVisualEffectView) {
+    let panel = KeyPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    panel.level = .statusBar
+    panel.isOpaque = false
+    panel.backgroundColor = .clear
+    panel.hasShadow = true
+    panel.hidesOnDeactivate = false
+    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    panel.appearance = NSAppearance(named: .vibrantDark)
+    let glass = NSVisualEffectView()
+    glass.material = .hudWindow
+    glass.blendingMode = .behindWindow
+    glass.state = .active
+    glass.wantsLayer = true
+    glass.layer?.cornerRadius = radius
+    glass.layer?.cornerCurve = .continuous
+    glass.layer?.masksToBounds = true
+    panel.contentView = glass
+    return (panel, glass)
+}
+
+private func fill(_ glass: NSView, with content: NSView) {
+    content.frame = glass.bounds
+    content.autoresizingMask = [.width, .height]
+    glass.addSubview(content)
+}
+
+private func activeScreen() -> NSScreen {
+    NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main ?? NSScreen.screens[0]
+}
+
+@MainActor
+private func fadeIn(_ panel: NSWindow, to frame: NSRect) {
+    panel.alphaValue = 0
+    panel.setFrame(Look.reduceMotion ? frame : frame.offsetBy(dx: 0, dy: -8), display: true)
+    panel.orderFrontRegardless()
+    NSAnimationContext.runAnimationGroup { ctx in
+        ctx.duration = 0.22
+        ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.25, 1)
+        panel.animator().alphaValue = 1
+        panel.animator().setFrame(frame, display: true)
+    }
+}
+
+@MainActor
+private func fadeOut(_ panel: NSWindow, done: @escaping @MainActor () -> Void) {
+    NSAnimationContext.runAnimationGroup({ ctx in
+        ctx.duration = 0.16
+        ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+        panel.animator().alphaValue = 0
+    }, completionHandler: { MainActor.assumeIsolated { done() } })
+}
+
+/// Everything Glide draws: the pill (type, listening, working, resting), answer cards, highlights and confirmations.
+@MainActor
+final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
+    var onSubmit: ((String) -> Void)?
+    var onStop: (() -> Void)? {
+        didSet { model.onStop = { [weak self] in self?.onStop?() } }
+    }
+    /// Hands-free listening: when nothing else shows, a small "Listening" capsule rests at the bottom.
+    var handsFree = false {
+        didSet {
+            guard handsFree != oldValue else { return }
+            if handsFree, !pill.isVisible || pillHiding { showResting() }
+            if !handsFree, model.mode == .resting { hide() }
+        }
+    }
+
+    private let desktop: MacDesktop
+    private let pill: KeyPanel
+    private let model = PillModel()
+    private let field = NSTextField()
+    private var card: KeyPanel?
+    private var cardTimer: Timer?
+    private var marks: [(window: NSWindow, target: CGRect)] = []
+    private var markTimer: Timer?
+    private var confirmPanel: KeyPanel?
+    private var confirmation: CheckedContinuation<Bool, Never>?
+    private var flashTimer: Timer?
+    private var shownThisTask = false
+    private var isWorking = false
+    private var passThrough = false
+    /// Bumped on every show or hide, so a stale fade-out never hides a newer state.
+    private var generation = 0
+    private var pillHiding = false
+
+    init(desktop: MacDesktop) {
+        self.desktop = desktop
+        let (panel, glass) = makePanel(radius: PillModel.height / 2)
+        pill = panel
+        super.init()
+        Self.buildPill(into: glass, model: model, field: field)
+        field.delegate = self
+    }
+
+    /// Pill content: SwiftUI visuals with the AppKit input field laid over the text slot.
+    static func buildPill(into glass: NSView, model: PillModel, field: NSTextField) {
+        fill(glass, with: ClickHost(rootView: PillView(model: model)))
+        field.font = .systemFont(ofSize: 15)
+        field.textColor = NSColor.white.withAlphaComponent(0.92)
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.usesSingleLineMode = true
+        field.cell?.isScrollable = true
+        field.cell?.lineBreakMode = .byTruncatingTail
+        field.isHidden = true
+        field.frame = NSRect(x: PillModel.textX, y: (PillModel.height - 22) / 2, width: PillModel.width - PillModel.textX - 20, height: 22)
+        field.autoresizingMask = [.width]
+        glass.addSubview(field)
+    }
+
+    private func setPlaceholder(_ text: String) {
+        field.placeholderAttributedString = NSAttributedString(string: text, attributes: [
+            .font: NSFont.systemFont(ofSize: 15), .foregroundColor: NSColor.white.withAlphaComponent(0.38),
+        ])
+    }
+
+    private func pillFrame(for mode: PillMode, text: String) -> NSRect {
+        let size = PillModel.size(for: mode, text: text)
+        let area = ((pill.isVisible ? pill.screen : nil) ?? activeScreen()).visibleFrame
+        return NSRect(x: (area.midX - size.width / 2).rounded(), y: area.maxY - size.height - 8, width: size.width, height: size.height)
+    }
+
+    private func present(_ mode: PillMode, text: String = "", input: Bool = false) {
+        flashTimer?.invalidate()
+        generation += 1
+        pillHiding = false
+        let wasShown = pill.isVisible && pill.alphaValue > 0
+        let target = pillFrame(for: mode, text: text)
+        model.mode = mode
+        model.text = text
+        model.running = true
+        field.isHidden = !input
+        pill.wantsKey = input
+        pill.ignoresMouseEvents = passThrough || mode == .resting
+        if !input, pill.isKeyWindow {
+            // Give the keyboard back to the app underneath before anything is typed.
+            pill.orderOut(nil)
+        }
+        (pill.contentView as? NSVisualEffectView)?.layer?.cornerRadius = target.height / 2
+        if pill.isVisible {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = Look.reduceMotion ? 0 : 0.3
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 1.1, 0.4, 1)
+                pill.animator().setFrame(target, display: true)
+                pill.animator().alphaValue = 1
+            }
+        } else if wasShown {
+            pill.setFrame(target, display: true)
+            pill.alphaValue = 1
+            pill.orderFrontRegardless()
+        } else {
+            fadeIn(pill, to: target)
+        }
+        if input {
+            pill.makeKey()
+            pill.makeFirstResponder(field)
+            (field.currentEditor() as? NSTextView)?.insertionPointColor = NSColor(red: 0x5C / 255, green: 0xD6 / 255, blue: 0xDE / 255, alpha: 1)
+        }
+    }
+
+    private func showResting() { present(.resting) }
+
+    /// Fades the pill away, or back to the resting capsule in hands-free mode.
+    private func dismissPill() {
+        flashTimer?.invalidate()
+        if handsFree { showResting(); return }
+        guard pill.isVisible, !pillHiding else { return }
+        generation += 1
+        pillHiding = true
+        let mine = generation
+        fadeOut(pill) { [weak self] in
+            guard let self, self.generation == mine else { return }
+            self.pill.orderOut(nil)
+            self.pillHiding = false
+            self.model.running = false
+        }
+    }
+
+    func showInput() {
+        field.stringValue = ""
+        setPlaceholder(isWorking ? "Add or change something" : "What should I do?")
+        present(.input, input: true)
+    }
+
+    func toggleInput(working: Bool) {
+        if pill.isVisible, !pillHiding, !field.isHidden { restore(working: working) } else { showInput() }
+    }
+
+    func showListening(_ text: String) {
+        present(.listening, text: text)
+    }
+
+    func showWorking(_ text: String) {
+        isWorking = true
+        guard field.isHidden || !pill.isVisible || !pill.isKeyWindow else { return }
+        present(.working, text: text)
+    }
+
+    func restore(working: Bool) {
+        if working {
+            present(.working, text: "Working")
+        } else {
+            hide()
+        }
+    }
+
+    func hide() {
+        isWorking = false
+        dismissPill()
+    }
+
+    func flash(_ text: String, seconds: Double) {
+        present(.flash, text: text)
+        flashTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.dismissPill() }
+        }
+    }
+
+    func beginTask() {
+        shownThisTask = false
+        closeCard()
+        clearMarks()
+    }
+
+    private func clearMarks() {
+        markTimer?.invalidate()
+        for (window, _) in marks {
+            fadeOut(window) { window.orderOut(nil) }
+        }
+        marks = []
+    }
+
+    /// A box drawn again on nearly the same spot is a correction of the first one, not a second highlight.
+    private static func sameSpot(_ a: CGRect, _ b: CGRect) -> Bool {
+        let overlap = a.intersection(b)
+        guard !overlap.isNull else { return false }
+        let shared = overlap.width * overlap.height
+        return shared > 0.5 * (a.width * a.height + b.width * b.height - shared)
+    }
+
+    func finishTask(_ text: String) {
+        isWorking = false
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty {
+            hide()
+        } else if text.hasSuffix("?") || (!shownThisTask && text.count > 70) {
+            // A question stays up as a card: a four-second flash is gone before it can be answered.
+            hide()
+            showCard(text)
+        } else {
+            flash(text, seconds: 4)
+        }
+    }
+
+    func setPassThrough(_ on: Bool) {
+        passThrough = on
+        pill.ignoresMouseEvents = on || model.mode == .resting
+        card?.ignoresMouseEvents = on
+    }
+
+    /// Leaves input with the keyboard handed back at once; the next state comes from the caller.
+    private func leaveInput() {
+        field.isHidden = true
+        pill.orderOut(nil)
+        model.running = false
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        switch selector {
+        case #selector(NSResponder.insertNewline(_:)):
+            let text = field.stringValue
+            leaveInput()
+            onSubmit?(text)
+            return true
+        case #selector(NSResponder.cancelOperation(_:)):
+            leaveInput()
+            if isWorking { restore(working: true) } else if handsFree { showResting() }
+            return true
+        default:
+            return false
+        }
+    }
+
+    // MARK: Presenter
+
+    func show(_ text: String) async {
+        shownThisTask = true
+        showCard(text)
+    }
+
+    static func cardContent(_ text: String, onClose: @escaping () -> Void) -> (NSView, NSSize) {
+        let textHeight = min(measure(CardView.bodyText(text), width: CardView.textWidth), 520)
+        let size = NSSize(width: CardView.width, height: max(textHeight, 22) + 32)
+        let view = ClickHost(rootView: CardView(text: text, textHeight: textHeight, onClose: onClose))
+        return (view, size)
+    }
+
+    func showCard(_ text: String) {
+        cardTimer?.invalidate()
+        card?.orderOut(nil)
+        let (panel, glass) = makePanel(radius: 18)
+        let (content, size) = Self.cardContent(text) { [weak self] in self?.closeCard() }
+        let area = activeScreen().visibleFrame
+        panel.setFrame(NSRect(x: area.maxX - size.width - 16, y: area.maxY - size.height - 12, width: size.width, height: size.height), display: false)
+        fill(glass, with: content)
+        panel.ignoresMouseEvents = passThrough
+        fadeIn(panel, to: panel.frame)
+        card = panel
+        scheduleCardDismiss(after: max(10, Double(text.count) / 9))
+    }
+
+    private func scheduleCardDismiss(after seconds: Double) {
+        cardTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let card = self.card else { return }
+                if card.frame.contains(NSEvent.mouseLocation) {
+                    self.scheduleCardDismiss(after: 4)
+                } else {
+                    self.closeCard()
+                }
+            }
+        }
+    }
+
+    private func closeCard() {
+        cardTimer?.invalidate()
+        guard let panel = card else { return }
+        card = nil
+        fadeOut(panel) { panel.orderOut(nil) }
+    }
+
+    func highlight(x: Double, y: Double, width: Double, height: Double, label text: String) async {
+        shownThisTask = true
+        guard let target = desktop.screenRect(x: x, y: y, width: width, height: height),
+              let primary = NSScreen.screens.first
+        else { return }
+        markTimer?.invalidate()
+        marks.removeAll { mark in
+            guard Self.sameSpot(mark.target, target) else { return false }
+            mark.window.orderOut(nil)
+            return true
+        }
+        let box = NSRect(x: target.minX, y: primary.frame.height - target.maxY, width: target.width, height: target.height).insetBy(dx: -6, dy: -6)
+        let labelHeight: CGFloat = text.isEmpty ? 0 : 32
+        let frame = NSRect(x: box.minX, y: box.minY - labelHeight, width: max(box.width, 240), height: box.height + labelHeight)
+        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.level = .statusBar
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.ignoresMouseEvents = true
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        let teal = NSColor(red: 0x5C / 255, green: 0xD6 / 255, blue: 0xDE / 255, alpha: 1)
+        let view = NSView(frame: NSRect(origin: .zero, size: frame.size))
+        view.wantsLayer = true
+        let ring = NSView(frame: NSRect(x: 0, y: labelHeight, width: box.width, height: box.height).insetBy(dx: 4, dy: 4))
+        ring.wantsLayer = true
+        ring.layer?.borderColor = teal.cgColor
+        ring.layer?.borderWidth = 2.5
+        ring.layer?.cornerRadius = 10
+        ring.layer?.cornerCurve = .continuous
+        ring.layer?.shadowColor = teal.cgColor
+        ring.layer?.shadowOpacity = 0.7
+        ring.layer?.shadowRadius = 6
+        ring.layer?.shadowOffset = .zero
+        view.addSubview(ring)
+        if !text.isEmpty {
+            let tag = NSTextField(labelWithString: "   \(text)   ")
+            tag.font = .systemFont(ofSize: 12, weight: .semibold)
+            tag.textColor = .white
+            tag.lineBreakMode = .byTruncatingTail
+            tag.sizeToFit()
+            // A text field draws from the top of its frame, so it is centred inside the pill at its own height.
+            let pill = NSView(frame: NSRect(x: 4, y: 4, width: min(tag.frame.width, frame.width - 4), height: 22))
+            pill.wantsLayer = true
+            pill.layer?.backgroundColor = NSColor(red: 0x12 / 255, green: 0x85 / 255, blue: 0x9F / 255, alpha: 1).cgColor
+            pill.layer?.cornerRadius = 11
+            pill.layer?.cornerCurve = .continuous
+            tag.frame = NSRect(x: 0, y: (pill.frame.height - tag.frame.height) / 2, width: pill.frame.width, height: tag.frame.height)
+            pill.addSubview(tag)
+            view.addSubview(pill)
+        }
+        window.contentView = view
+        fadeIn(window, to: frame)
+        marks.append((window, target))
+        markTimer = Timer.scheduledTimer(withTimeInterval: 6, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.clearMarks() }
+        }
+    }
+
+    static func confirmContent(_ summary: String, target: AnyObject, allow: Selector, deny: Selector) -> (NSView, NSSize) {
+        let width = ConfirmBody.width
+        let textHeight = min(measure(ConfirmBody.summaryText(summary), width: ConfirmBody.textWidth), 300)
+        let size = NSSize(width: width, height: max(textHeight + 5, 30) + 18 + 18 + 32 + 16)
+        let root = NSView(frame: NSRect(origin: .zero, size: size))
+        fill(root, with: ClickHost(rootView: ConfirmBody(summary: summary)))
+        let allowButton = GlideButton(title: "Do it", primary: true, target: target, action: allow)
+        allowButton.frame = NSRect(x: width - 16 - 96, y: 16, width: 96, height: 32)
+        let denyButton = GlideButton(title: "Don't", primary: false, target: target, action: deny)
+        denyButton.frame = NSRect(x: width - 16 - 96 - 8 - 96, y: 16, width: 96, height: 32)
+        root.addSubview(denyButton)
+        root.addSubview(allowButton)
+        return (root, size)
+    }
+
+    func confirm(_ summary: String) async -> Bool {
+        cancelConfirm()
+        return await withCheckedContinuation { c in
+            confirmation = c
+            let (panel, glass) = makePanel(radius: 20)
+            let (content, size) = Self.confirmContent(summary, target: self, allow: #selector(allowPressed), deny: #selector(denyPressed))
+            let area = activeScreen().visibleFrame
+            let frame = NSRect(x: area.midX - size.width / 2, y: area.maxY - size.height - 8 - PillModel.height - 10, width: size.width, height: size.height)
+            panel.setFrame(frame, display: false)
+            fill(glass, with: content)
+            fadeIn(panel, to: frame)
+            confirmPanel = panel
+            NSSound(named: "Glass")?.play()
+        }
+    }
+
+    func cancelConfirm() { answer(false) }
+
+    private func answer(_ value: Bool) {
+        if let panel = confirmPanel {
+            panel.ignoresMouseEvents = true
+            fadeOut(panel) { panel.orderOut(nil) }
+        }
+        confirmPanel = nil
+        confirmation?.resume(returning: value)
+        confirmation = nil
+    }
+
+    @objc private func allowPressed() {
+        // Only a real click approves, never one Glide posted itself.
+        if NSApp.currentEvent?.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) == Int64(getpid()) { return }
+        answer(true)
+    }
+    @objc private func denyPressed() { answer(false) }
+}

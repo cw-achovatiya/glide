@@ -1,0 +1,41 @@
+#!/bin/sh
+# Build Glide and install it to /Applications.
+set -eu
+cd "$(dirname "$0")"
+swift build -c release
+# Assembled inside .build so Spotlight never shows a second copy.
+app=".build/Glide.app"
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp .build/release/Glide "$app/Contents/MacOS/Glide"
+cp Resources/AppIcon.icns "$app/Contents/Resources/"
+cat > "$app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>dev.glide.app</string>
+  <key>CFBundleName</key><string>Glide</string>
+  <key>CFBundleExecutable</key><string>Glide</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>Glide listens while you hold Option+Space.</string>
+  <key>NSSpeechRecognitionUsageDescription</key><string>Glide turns what you say into a request.</string>
+</dict></plist>
+PLIST
+# Where the daily self-improvement finds this project.
+/usr/libexec/PlistBuddy -c "Add :GlideSource string $PWD" "$app/Contents/Info.plist"
+# A requirement on the identifier, not the binary hash, so macOS keeps Glide's permissions across rebuilds.
+codesign --force --sign - -r='designated => identifier "dev.glide.app"' "$app"
+if pgrep -x Glide >/dev/null; then
+  osascript -e 'tell application id "dev.glide.app" to quit' || true
+  for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -x Glide >/dev/null || break; sleep 1; done
+fi
+rm -rf /Applications/Glide.app
+ditto "$app" /Applications/Glide.app
+rm -rf "$app"
+open /Applications/Glide.app
+echo "Glide installed and running."

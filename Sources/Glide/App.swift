@@ -1,0 +1,523 @@
+import AppKit
+import Carbon.HIToolbox
+
+private struct Shortcut {
+    let code: UInt32
+    let modifiers: UInt32
+    let label: String
+
+    init(code: UInt32, modifiers: UInt32, label: String) {
+        self.code = code
+        self.modifiers = modifiers
+        self.label = label
+    }
+
+    var event: (CGKeyCode, CGEventFlags) {
+        var flags: CGEventFlags = []
+        if modifiers & UInt32(controlKey) != 0 { flags.insert(.maskControl) }
+        if modifiers & UInt32(optionKey) != 0 { flags.insert(.maskAlternate) }
+        if modifiers & UInt32(shiftKey) != 0 { flags.insert(.maskShift) }
+        if modifiers & UInt32(cmdKey) != 0 { flags.insert(.maskCommand) }
+        return (CGKeyCode(code), flags)
+    }
+
+    /// Nil for a combination that would swallow ordinary typing.
+    init?(event: NSEvent) {
+        let functionKeys: [Int: String] = [
+            kVK_F1: "F1", kVK_F2: "F2", kVK_F3: "F3", kVK_F4: "F4", kVK_F5: "F5", kVK_F6: "F6",
+            kVK_F7: "F7", kVK_F8: "F8", kVK_F9: "F9", kVK_F10: "F10", kVK_F11: "F11", kVK_F12: "F12",
+        ]
+        let special: [Int: String] = [kVK_Space: "Space", kVK_Return: "Return", kVK_Tab: "Tab", kVK_Delete: "Delete"]
+        let flags = event.modifierFlags
+        var mask = 0
+        var symbols = ""
+        if flags.contains(.control) { mask |= controlKey; symbols += "⌃" }
+        if flags.contains(.option) { mask |= optionKey; symbols += "⌥" }
+        if flags.contains(.shift) { mask |= shiftKey; symbols += "⇧" }
+        if flags.contains(.command) { mask |= cmdKey; symbols += "⌘" }
+        let code = Int(event.keyCode)
+        guard functionKeys[code] != nil || mask & (controlKey | optionKey | cmdKey) != 0 else { return nil }
+        let key = functionKeys[code] ?? special[code] ?? event.charactersIgnoringModifiers?.uppercased() ?? ""
+        guard !key.isEmpty else { return nil }
+        self.init(code: UInt32(code), modifiers: UInt32(mask), label: symbols + key)
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let desktop = MacDesktop()
+    private var ui: ScreenUI!
+    private var server: MCPServer!
+    private var agent: Agent!
+    private var voice: Voice!
+    private var statusItem: NSStatusItem!
+    private var settings: SettingsWindow?
+    private var hotKey: EventHotKeyRef?
+    private var holdTimer: Timer?
+    private var listening = false
+    private var working = false {
+        didSet {
+            // Tells the self-improver not to restart Glide in the middle of a task.
+            let marker = Journal.home.appendingPathComponent("busy")
+            if working {
+                FileManager.default.createFile(atPath: marker.path, contents: nil)
+            } else {
+                try? FileManager.default.removeItem(at: marker)
+            }
+        }
+    }
+    private var improver: Process?
+    private var improveTimer: Timer?
+    private var idleTimer: Timer?
+    private var lastEscape = Date.distantPast
+    private var keyMonitor: Any?
+    private var listener: Listener!
+    private let gate = Gate(recordsUsage: true)
+    private var pointer: GlidePointer!
+    private var safety: SafetyGate!
+    private var takeover: Takeover!
+
+    @MainActor private func setHandsFree(_ on: Bool) {
+        if on {
+            do { try listener.start() } catch {
+                Prefs.handsFree = false
+                ui.flash(error.localizedDescription, seconds: 6)
+                settings?.model.tick += 1
+                return
+            }
+            gate.warm()
+        } else {
+            listener.stop()
+            gate.shutdown()
+        }
+        Prefs.handsFree = on
+        ui.handsFree = on
+        statusItem.button?.image = NSImage(systemSymbolName: on ? "paperplane.circle.fill" : "paperplane.fill", accessibilityDescription: "Glide")
+        // At launch this would replace the message saying the shortcut could not be registered.
+        if !on || hotKey != nil { ui.flash(on ? "Hands-free is on. Just talk." : "Hands-free is off", seconds: 2.5) }
+        settings?.model.tick += 1
+    }
+
+    @MainActor private func heard(_ text: String) {
+        if !working, Instant.match(text) != nil {
+            run("(heard hands-free) " + text)
+            return
+        }
+        Task { @MainActor in
+            let verdict = await gate.judge(text, working: working)
+            guard listener.running else { return }
+            switch verdict {
+            case .ignore: break
+            case .act: run("(heard hands-free) " + text)
+            case .stop: if working { stopTask(by: "voice") }
+            case .exit: setHandsFree(false)
+            }
+        }
+    }
+
+    private func improve(_ arguments: [String]) {
+        guard improver?.isRunning != true,
+              let source = Bundle.main.object(forInfoDictionaryKey: "GlideSource") as? String
+        else { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        p.arguments = [source + "/improve.py"] + arguments + (Prefs.selfImproveCode ? [] : ["--no-code"])
+        let log = Journal.home.appendingPathComponent("improve.log")
+        FileManager.default.createFile(atPath: log.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        if let out = try? FileHandle(forWritingTo: log) {
+            p.standardOutput = out
+            p.standardError = out
+        }
+        do {
+            try p.run()
+            improver = p
+            UserDefaults.standard.set(Self.today, forKey: "improvedOn")
+        } catch {
+            NSSound.beep()
+        }
+    }
+
+    private static var today: String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: Date())
+    }
+
+    private func improveIfDue() {
+        guard Prefs.selfImprove, !working, UserDefaults.standard.string(forKey: "improvedOn") != Self.today else { return }
+        let journal = Journal.home.appendingPathComponent("journal.jsonl")
+        guard FileManager.default.fileExists(atPath: journal.path) else { return }
+        improve([])
+    }
+
+    @objc private func toggleHandsFree() {
+        MainActor.assumeIsolated { setHandsFree(!listener.running) }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        MainActor.assumeIsolated { setUp() }
+    }
+
+    @MainActor private func setUp() {
+        ui = ScreenUI(desktop: desktop)
+        voice = Voice()
+        pointer = GlidePointer()
+        desktop.pointer = pointer
+        listener = Listener()
+        listener.onUtterance = { [weak self] text in self?.heard(text) }
+        listener.onFailure = { [weak self] why in
+            self?.setHandsFree(false)
+            self?.ui.flash(why, seconds: 6)
+        }
+        desktop.onPointer = { [weak self] acting in
+            await MainActor.run { self?.ui.setPassThrough(acting) }
+        }
+        ui.onSubmit = { [weak self] text in self?.run(text) }
+        ui.onStop = { [weak self] in self?.stopTask(by: "stop button") }
+        installMenus()
+        installHotKey()
+        installEscapeMonitor()
+        safety = SafetyGate(probe: { [desktop] in await AXProbe.target(for: $0, on: desktop) })
+        takeover = Takeover()
+        takeover.start(hotKey: { [weak self] in
+            MainActor.assumeIsolated { self?.shortcut.event ?? (0, []) }
+        }, onTouch: { [weak self] kind in
+            guard let self, self.working, self.safety.interruptible else { return }
+            self.stopTask(by: "takeover: \(kind)")
+        })
+        server = MCPServer(tools: Tools(desktop: desktop, presenter: ui, gate: safety))
+        Task { @MainActor in
+            do {
+                try await server.start()
+            } catch {
+                ui.flash("Glide could not start: \(error.localizedDescription)", seconds: 10)
+                return
+            }
+            agent = Agent(desktop: desktop, server: server)
+            agent.onEvent = { [weak self] event in
+                MainActor.assumeIsolated { self?.handle(event) }
+            }
+            agent.warm()
+            if Prefs.handsFree { setHandsFree(true) }
+        }
+        if !Permission.allGranted { showSettings(.permissions) }
+        working = false
+        improveTimer = Timer.scheduledTimer(withTimeInterval: 900, repeats: true) { [weak self] _ in
+            self?.improveIfDue()
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        agent?.shutdown()
+        gate.shutdown()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        MainActor.assumeIsolated { ui.showInput() }
+        return false
+    }
+
+    @MainActor private func run(_ text: String, allowInstant: Bool = true) {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, let agent else {
+            ui.restore(working: working)
+            return
+        }
+        if allowInstant, !working, let command = Instant.match(text) {
+            runInstant(command, otherwise: text)
+            return
+        }
+        safety.begin(request: text)
+        idleTimer?.invalidate()
+        if !working { ui.beginTask() }
+        working = true
+        ui.showWorking("On it")
+        // The permissions window activates Glide; keys must go to the user's app, not to us.
+        if NSApp.isActive { NSApp.deactivate() }
+        agent.send(text)
+    }
+
+    @MainActor private func runInstant(_ command: InstantCommand, otherwise text: String) {
+        idleTimer?.invalidate()
+        if NSApp.isActive { NSApp.deactivate() }
+        ui.restore(working: false)
+        Task { @MainActor in
+            do {
+                try await Instant.run(command, on: desktop)
+                stopStreamWhenIdle()
+            } catch {
+                run(text, allowInstant: false)
+            }
+        }
+    }
+
+    private func stopStreamWhenIdle() {
+        idleTimer?.invalidate()
+        // The stream stays up briefly for follow-ups, then stops so nothing records while idle.
+        idleTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: false) { [weak self] _ in
+            self?.desktop.stop()
+        }
+    }
+
+    @MainActor private func stopTask(by reason: String) {
+        ui.cancelConfirm()
+        guard working else {
+            ui.hide()
+            return
+        }
+        safety.halt()
+        ui.showWorking("Stopping")
+        agent?.stop(by: reason)
+    }
+
+    @MainActor private func handle(_ event: AgentEvent) {
+        switch event {
+        case .working(let what):
+            if working {
+                ui.showWorking(what)
+                pointer.say(what)
+            }
+            return
+        case .finished(let text):
+            pointer.hide()
+            ui.finishTask(text)
+            // So the hands-free filter lets the answer to a question through.
+            gate.glideSaid(text)
+        case .failed(let why):
+            pointer.hide()
+            ui.cancelConfirm()
+            ui.showCard(why)
+            ui.hide()
+        }
+        working = false
+        safety.end()
+        stopStreamWhenIdle()
+    }
+
+    // MARK: Hotkey: tap to type, hold to talk
+
+    private func installHotKey() {
+        var specs = [
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased)),
+        ]
+        let me = Unmanaged.passUnretained(self).toOpaque()
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, data in
+            guard let event, let data else { return noErr }
+            let delegate = Unmanaged<AppDelegate>.fromOpaque(data).takeUnretainedValue()
+            let pressed = GetEventKind(event) == UInt32(kEventHotKeyPressed)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { pressed ? delegate.hotKeyDown() : delegate.hotKeyUp() }
+            }
+            return noErr
+        }, 2, &specs, me, nil)
+        if !register(shortcut) {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self.ui.flash("Another app is using \(self.shortcut.label). Pick another in Glide's menu.", seconds: 8) }
+            }
+        }
+    }
+
+    private var shortcut: Shortcut {
+        get {
+            let d = UserDefaults.standard
+            guard let label = d.string(forKey: "shortcutLabel") else {
+                return Shortcut(code: UInt32(kVK_Space), modifiers: UInt32(optionKey), label: "⌥Space")
+            }
+            return Shortcut(code: UInt32(d.integer(forKey: "shortcutCode")), modifiers: UInt32(d.integer(forKey: "shortcutModifiers")), label: label)
+        }
+        set {
+            let d = UserDefaults.standard
+            d.set(Int(newValue.code), forKey: "shortcutCode")
+            d.set(Int(newValue.modifiers), forKey: "shortcutModifiers")
+            d.set(newValue.label, forKey: "shortcutLabel")
+        }
+    }
+
+    private func unregister() {
+        if let hotKey { UnregisterEventHotKey(hotKey) }
+        hotKey = nil
+    }
+
+    private func register(_ s: Shortcut) -> Bool {
+        unregister()
+        return RegisterEventHotKey(s.code, s.modifiers, EventHotKeyID(signature: 0x474C4944, id: 1),
+                                   GetApplicationEventTarget(), 0, &hotKey) == noErr
+    }
+
+    @objc private func changeShortcut() {
+        MainActor.assumeIsolated {
+            // The current shortcut is released first, so pressing it here is recorded instead of firing.
+            unregister()
+            let alert = NSAlert()
+            alert.messageText = "Press the keys you want to hold"
+            alert.informativeText = "Use ⌘, ⌥ or ⌃ with another key (like ⌃Space), or a single F key (like F5)."
+            alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+            var picked: Shortcut?
+            let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+                if event.keyCode == 53 { return event }
+                guard let s = Shortcut(event: event) else {
+                    NSSound.beep()
+                    return nil
+                }
+                picked = s
+                NSApp.abortModal()
+                return nil
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            alert.window.orderOut(nil)
+            NSApp.deactivate()
+            defer { settings?.model.tick += 1 }
+            if let picked, register(picked) {
+                shortcut = picked
+                ui.flash("Hold \(picked.label) to talk, tap it to type", seconds: 4)
+            } else {
+                _ = register(shortcut)
+                if let picked { ui.flash("\(picked.label) is taken by another app. Kept \(shortcut.label).", seconds: 6) }
+            }
+        }
+    }
+
+    @MainActor private func hotKeyDown() {
+        guard holdTimer == nil, !listening else { return }
+        let busy = working
+        Task { busy ? try? await desktop.start() : try? await desktop.followPointer() }
+        holdTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.startListening() }
+        }
+    }
+
+    @MainActor private func hotKeyUp() {
+        holdTimer?.invalidate()
+        holdTimer = nil
+        if listening {
+            listening = false
+            ui.showListening("…")
+            Task { @MainActor in
+                let heard = await voice.finish()
+                if Prefs.handsFree { try? listener.start() }
+                if heard.isEmpty {
+                    ui.restore(working: working)
+                    ui.flash("I didn't catch that", seconds: 2)
+                } else {
+                    run("(spoken) " + heard)
+                }
+            }
+        } else {
+            ui.toggleInput(working: working)
+        }
+    }
+
+    @MainActor private func startListening() {
+        holdTimer = nil
+        // Push-to-talk owns the microphone while the key is down.
+        listener.stop()
+        do {
+            try voice.start { [weak self] partial in
+                guard let self, self.listening else { return }
+                self.ui.showListening(partial)
+            }
+            listening = true
+            ui.showListening("Listening")
+        } catch {
+            if Prefs.handsFree { try? listener.start() }
+            ui.flash(error.localizedDescription, seconds: 5)
+        }
+    }
+
+    // MARK: Esc twice stops
+
+    private func installEscapeMonitor() {
+        keyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, event.keyCode == 53,
+                  event.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) != Int64(getpid())
+            else { return }
+            MainActor.assumeIsolated {
+                guard self.working else { return }
+                if Date().timeIntervalSince(self.lastEscape) < 0.8 { self.stopTask(by: "escape") }
+                self.lastEscape = Date()
+            }
+        }
+    }
+
+    // MARK: Menus
+
+    private func installMenus() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem.button?.image = NSImage(systemSymbolName: "paperplane.fill", accessibilityDescription: "Glide")
+        let menu = NSMenu()
+        menu.delegate = self
+        statusItem.menu = menu
+
+        // An accessory app has no Edit menu, and without one ⌘V and ⌘A do nothing in the input field.
+        let main = NSMenu()
+        let editItem = NSMenuItem()
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = edit
+        main.addItem(editItem)
+        NSApp.mainMenu = main
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        func item(_ title: String, _ action: Selector) -> NSMenuItem {
+            let i = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            i.target = self
+            return i
+        }
+        let hint = NSMenuItem(title: "Hold \(shortcut.label) to talk, tap it to type", action: nil, keyEquivalent: "")
+        hint.isEnabled = false
+        menu.addItem(hint)
+        let handsFree = item("Hands-free", #selector(toggleHandsFree))
+        handsFree.state = Prefs.handsFree ? .on : .off
+        menu.addItem(handsFree)
+        menu.addItem(item("Ask Glide…", #selector(ask)))
+        menu.addItem(item("New conversation", #selector(newConversation)))
+        menu.addItem(.separator())
+        menu.addItem(item("Settings…", #selector(openSettings)))
+        menu.addItem(item("Quit Glide", #selector(quit)))
+    }
+
+    @objc private func ask() {
+        MainActor.assumeIsolated { ui.showInput() }
+    }
+
+    @objc private func newConversation() {
+        MainActor.assumeIsolated {
+            ui.cancelConfirm()
+            agent?.reset()
+            safety?.end()
+            working = false
+            pointer.hide()
+            ui.hide()
+            ui.flash("New conversation", seconds: 2)
+        }
+    }
+
+    @objc private func openSettings() {
+        MainActor.assumeIsolated { showSettings(.general) }
+    }
+
+    @MainActor private func showSettings(_ tab: SettingsTab) {
+        if settings == nil {
+            let w = SettingsWindow()
+            w.model.changeShortcut = { [weak self] in self?.changeShortcut() }
+            w.model.newConversation = { [weak self] in self?.newConversation() }
+            w.model.improve = { [weak self] arguments in self?.improve(arguments) }
+            w.model.isImproving = { [weak self] in self?.improver?.isRunning == true }
+            w.model.setHandsFree = { [weak self] on in
+                MainActor.assumeIsolated { self?.setHandsFree(on) }
+            }
+            settings = w
+        }
+        settings?.show(tab)
+    }
+
+    @objc private func quit() { NSApp.terminate(nil) }
+}
