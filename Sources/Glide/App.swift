@@ -72,6 +72,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var keyMonitor: Any?
     private var listener: Listener!
     private let gate = Gate(recordsUsage: true)
+    private struct Heard: Equatable {
+        let text: String
+        let working: Bool
+    }
+    private let earlyVerdict = Ahead<Heard, Verdict>()
     private var pointer: GlidePointer!
     private var safety: SafetyGate!
     private var takeover: Takeover!
@@ -97,13 +102,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings?.model.tick += 1
     }
 
+    /// Starts the "is this for Glide?" check and the screen capture during the end-of-speech wait.
+    /// Nothing is acted on until the full wait has passed with the same words.
+    @MainActor private func paused(_ text: String) {
+        let busy = working
+        earlyVerdict.start(Heard(text: text, working: busy)) { [gate] in
+            await gate.judge(text, working: busy, remember: false)
+        }
+        if !busy {
+            stopStreamWhenIdle()
+            Task { try? await desktop.followPointer() }
+        }
+    }
+
     @MainActor private func heard(_ text: String) {
         if !working, Instant.match(text) != nil {
             run("(heard hands-free) " + text)
             return
         }
+        let early = earlyVerdict.take(Heard(text: text, working: working))
         Task { @MainActor in
-            let verdict = await gate.judge(text, working: working)
+            let verdict: Verdict
+            if let early {
+                verdict = await early.value
+                gate.remember(text, verdict)
+            } else {
+                verdict = await gate.judge(text, working: working)
+            }
             guard listener.running else { return }
             switch verdict {
             case .ignore: break
@@ -164,6 +189,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         desktop.pointer = pointer
         listener = Listener()
         listener.onUtterance = { [weak self] text in self?.heard(text) }
+        listener.onPause = { [weak self] text in self?.paused(text) }
         listener.onFailure = { [weak self] why in
             self?.setHandsFree(false)
             self?.ui.flash(why, seconds: 6)

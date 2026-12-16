@@ -52,12 +52,24 @@ final class Gate {
         }
     }
 
-    func judge(_ utterance: String, working: Bool) async -> Verdict {
+    /// A guess made before the speaker has finished passes `remember: false`, so it stays out of the history
+    /// unless `remember(_:_:)` confirms it.
+    func judge(_ utterance: String, working: Bool, remember: Bool = true) async -> Verdict {
         await withCheckedContinuation { c in
             queue.async {
-                c.resume(returning: self.ask(utterance, working: working))
+                let verdict = self.ask(utterance, working: working)
+                if remember { self.note(utterance, verdict) }
+                c.resume(returning: verdict)
             }
         }
+    }
+
+    func remember(_ utterance: String, _ verdict: Verdict) {
+        queue.async { self.note(utterance, verdict) }
+    }
+
+    private func note(_ utterance: String, _ verdict: Verdict) {
+        recent = (recent + ["\(utterance)  -> \(verdict.rawValue)"]).suffix(6)
     }
 
     func shutdown() {
@@ -97,9 +109,7 @@ final class Gate {
                       event["type"] as? String == "result" else { continue }
                 if recordsUsage, let tokens = Tokens(event: event) { Usage.record("hands-free", tokens) }
                 let reply = (event["result"] as? String ?? "").uppercased()
-                let verdict = [Verdict.ignore, .stop, .exit, .act].first { reply.contains($0.rawValue) } ?? .ignore
-                recent = (recent + ["\(utterance)  -> \(verdict.rawValue)"]).suffix(6)
-                return verdict
+                return [Verdict.ignore, .stop, .exit, .act].first { reply.contains($0.rawValue) } ?? .ignore
             }
             let chunk = output.availableData
             if chunk.isEmpty {
@@ -155,6 +165,8 @@ final class Gate {
 @MainActor
 final class Listener {
     var onUtterance: ((String) -> Void)?
+    /// What has been said so far, as soon as the speaker pauses. They may still go on.
+    var onPause: ((String) -> Void)?
     var onFailure: ((String) -> Void)?
 
     private final class Feed {
@@ -173,6 +185,7 @@ final class Listener {
     private var partial = ""
     private var lastSegment = ""
     private var silence: Timer?
+    private var early: Timer?
     private var observer: NSObjectProtocol?
     private(set) var running = false
 
@@ -205,6 +218,7 @@ final class Listener {
         if let observer { NotificationCenter.default.removeObserver(observer) }
         observer = nil
         silence?.invalidate()
+        early?.invalidate()
         task?.cancel()
         task = nil
         request = nil
@@ -319,6 +333,7 @@ final class Listener {
     /// sends something waits longest: acting on half of it cannot be taken back.
     nonisolated static func pause(after text: String) -> TimeInterval {
         let words = text.lowercased().split { !$0.isLetter && $0 != "'" }.map(String.init)
+        if Instant.match(text) != nil { return 0.55 }
         if let first = words.first, ["stop", "cancel"].contains(first) { return 1.1 }
         let sending: Set<String> = ["send", "message", "text", "tell", "reply", "email", "mail", "post", "share", "bhej", "bhejo"]
         if words.contains(where: sending.contains) { return 3.0 }
@@ -332,13 +347,24 @@ final class Listener {
 
     private func armSilence() {
         silence?.invalidate()
-        silence = Timer.scheduledTimer(withTimeInterval: Self.pause(after: partial), repeats: false) { [weak self] _ in
+        early?.invalidate()
+        let wait = Self.pause(after: partial)
+        silence = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.deliver() }
+        }
+        guard wait > 1 else { return }
+        early = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let text = self.partial.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty { self.onPause?(text) }
+            }
         }
     }
 
     private func deliver() {
         silence?.invalidate()
+        early?.invalidate()
         let text = partial.trimmingCharacters(in: .whitespacesAndNewlines)
         renew()
         if !text.isEmpty { onUtterance?(text) }

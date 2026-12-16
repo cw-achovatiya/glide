@@ -4,13 +4,25 @@ import Testing
 
 struct UtterancePauseTests {
     @Test(arguments: [
-        ("open my calendar", 1.1), ("Scroll down.", 1.1), ("stop", 1.1), ("Stop, don't send that", 1.1),
+        ("open my calendar", 1.1), ("Scroll down.", 0.55), ("stop", 1.1), ("Stop, don't send that", 1.1),
         ("Now I want you to ask about something", 2.6), ("Can you properly refine the message, so it seems like?", 3.0),
         ("open the folder and", 2.6), ("Chrome kholo aur", 2.6),
         ("download it as HTML and send it to Keval bhai", 3.0), ("tell Neha the build is done", 3.0),
     ])
     func waitsLongerForUnfinishedSpeechAndForSends(text: String, seconds: Double) {
         #expect(Listener.pause(after: text) == seconds)
+    }
+}
+
+@MainActor
+struct AheadTests {
+    @Test func aResultStartedEarlyIsUsedOnlyForTheSameKey() async {
+        let ahead = Ahead<String, Int>()
+        ahead.start("open chrome") { 1 }
+        #expect(ahead.take("open chrome and search") == nil)
+        ahead.start("open chrome") { 2 }
+        #expect(await ahead.take("open chrome")?.value == 2)
+        #expect(ahead.take("open chrome") == nil)
     }
 }
 
