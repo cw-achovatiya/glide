@@ -314,7 +314,7 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
         switch action {
         case let .click(x, y, button, count, modifiers):
             try await click(at: point(x, y), right: button == "right", count: count, modifiers: modifiers)
-            try? await pause(200)
+            try? await pause(80)
             lock.withLock { keysHeld = false }
             await retarget()
         case let .move(x, y):

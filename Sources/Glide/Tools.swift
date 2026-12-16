@@ -41,7 +41,9 @@ final class Tools {
             "description": """
                 Perform actions on the Mac, in order, then return a fresh frame of the screen taken after it settles. \
                 Put every step you are already sure of into one call (for example: click a field, type, press return); \
-                end the call where you need to see the result before choosing the next step. Actions: \
+                end the call where you need to see the result before choosing the next step. It already waits for the screen \
+                to stop changing before it takes that frame, so never end a call with a wait; use wait only between steps, \
+                or on its own when the frame shows something still loading. Actions: \
                 {"do":"click","x":,"y":,"button":"left|right","count":1|2|3,"modifiers":["cmd","shift"]}, {"do":"type","text":""}, \
                 {"do":"key","keys":"cmd+l","times":1}, \
                 {"do":"open","target":"app name, URL or file path","app":"optional app to open the URL or file in"}, \

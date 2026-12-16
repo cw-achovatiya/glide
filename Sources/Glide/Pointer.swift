@@ -21,7 +21,7 @@ final class GlidePointer {
         let w = appear(at: origin)
         let distance = hypot(w.frame.minX - origin.x, w.frame.minY - origin.y)
         guard distance > 2 else { return }
-        let duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : min(0.38, 0.16 + Double(distance) / 5000)
+        let duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : min(0.22, 0.10 + Double(distance) / 9000)
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = duration
             ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.3, 0.05, 0.15, 1)
