@@ -14,6 +14,8 @@ enum Instant {
         "page down": .key("pagedown"), "page up": .key("pageup"),
         "next tab": .key("ctrl+tab"), "go to the next tab": .key("ctrl+tab"),
         "previous tab": .key("ctrl+shift+tab"), "go to the previous tab": .key("ctrl+shift+tab"),
+        "new tab": .key("cmd+t"), "open a new tab": .key("cmd+t"),
+        "reload the page": .key("cmd+r"), "refresh the page": .key("cmd+r"),
     ]
 
     static func match(_ text: String) -> InstantCommand? {

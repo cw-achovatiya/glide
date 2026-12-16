@@ -11,6 +11,8 @@ struct InstantTests {
         ("page up", .key("pageup")),
         ("next tab", .key("ctrl+tab")),
         ("Go to the previous tab", .key("ctrl+shift+tab")),
+        ("Open a new tab.", .key("cmd+t")),
+        ("reload the page", .key("cmd+r")),
     ])
     func matches(text: String, command: InstantCommand) {
         #expect(Instant.match(text) == command)
