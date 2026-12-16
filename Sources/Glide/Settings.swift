@@ -26,6 +26,19 @@ enum Prefs {
         get { d.string(forKey: "model") ?? "sonnet" }
         set { d.set(newValue, forKey: "model") }
     }
+    /// "auto", or a `Provider` raw value.
+    static var provider: String {
+        get { d.string(forKey: "provider") ?? "auto" }
+        set { d.set(newValue, forKey: "provider") }
+    }
+    static var customURL: String {
+        get { d.string(forKey: "customURL") ?? "" }
+        set { d.set(newValue.trimmingCharacters(in: .whitespaces), forKey: "customURL") }
+    }
+    static var customModel: String {
+        get { d.string(forKey: "customModel") ?? "" }
+        set { d.set(newValue.trimmingCharacters(in: .whitespaces), forKey: "customModel") }
+    }
     static var effort: String {
         get { d.string(forKey: "effort") ?? "low" }
         set { d.set(newValue, forKey: "effort") }
@@ -476,15 +489,44 @@ struct SettingsView: View {
         }
     }
 
+    private var providerNote: String {
+        switch Prefs.provider {
+        case "claude": return "Uses Claude Code. It must be installed and signed in."
+        case "antigravity": return "Uses Google's Antigravity (agy). It must be installed and signed in."
+        case "custom": return "Any server that works like Claude's, such as Ollama, LM Studio or OpenRouter, including open models."
+        default: return "Uses Claude if it is signed in, otherwise Antigravity." + (Providers.lastChoice.map { " Now using \($0.name)." } ?? "")
+        }
+    }
+
+    private var onAntigravity: Bool {
+        Prefs.provider == "antigravity" || (Prefs.provider == "auto" && Providers.lastChoice == .antigravity)
+    }
+
     @ViewBuilder private var brain: some View {
         Section {
-            Picker(selection: model.binding({ Prefs.model }, { Prefs.model = $0 })) {
-                Text("Haiku").tag("haiku")
-                Text("Sonnet (recommended)").tag("sonnet")
-                Text("Opus").tag("opus")
+            Picker(selection: model.binding({ Prefs.provider }, { Prefs.provider = $0 })) {
+                Text("Automatic").tag("auto")
+                Text("Claude").tag("claude")
+                Text("Antigravity (Gemini)").tag("antigravity")
+                Text("Custom endpoint").tag("custom")
             } label: {
-                Text("Model")
-                Text("Sonnet is fast and accurate. Opus for the hardest tasks. Haiku makes more mistakes.")
+                Text("AI")
+                Text(providerNote)
+            }
+            if Prefs.provider == "custom" {
+                TextField("Server address", text: model.binding({ Prefs.customURL }, { Prefs.customURL = $0 }), prompt: Text("http://localhost:11434"))
+                TextField("Model name", text: model.binding({ Prefs.customModel }, { Prefs.customModel = $0 }), prompt: Text("qwen3-coder"))
+                SecureField("Key", text: model.binding({ Providers.customToken }, { Providers.customToken = $0 }), prompt: Text("Leave empty if it needs none"))
+            }
+            if Prefs.provider == "auto" || Prefs.provider == "claude" {
+                Picker(selection: model.binding({ Prefs.model }, { Prefs.model = $0 })) {
+                    Text("Haiku").tag("haiku")
+                    Text("Sonnet (recommended)").tag("sonnet")
+                    Text("Opus").tag("opus")
+                } label: {
+                    Text("Claude model")
+                    Text("Sonnet is fast and accurate. Opus for the hardest tasks. Haiku makes more mistakes.")
+                }
             }
             Picker(selection: model.binding({ Prefs.effort }, { Prefs.effort = $0 })) {
                 Text("Fast").tag("low")
@@ -495,10 +537,18 @@ struct SettingsView: View {
                 Text("More thinking means slower steps.")
             }
         }
-        Section("Glide can") {
+        Section {
             Toggle("Run terminal commands and edit files", isOn: model.binding({ Prefs.terminalAndFiles }, { Prefs.terminalAndFiles = $0 }))
+                .disabled(onAntigravity)
             Toggle("Search the web", isOn: model.binding({ Prefs.web }, { Prefs.web = $0 }))
             Toggle("Use helper agents for long jobs", isOn: model.binding({ Prefs.helpers }, { Prefs.helpers = $0 }))
+                .disabled(onAntigravity)
+        } header: {
+            Text("Glide can")
+        } footer: {
+            if onAntigravity {
+                Text("With Antigravity, terminal commands, file edits and helpers are always off. With web search off, it is asked not to search but can't be fully stopped.")
+            }
         }
         Section {
             Toggle(isOn: model.binding({ Prefs.askBeforeSending }, { Prefs.askBeforeSending = $0 })) {
@@ -520,7 +570,7 @@ struct SettingsView: View {
         Section {
             Toggle(isOn: model.binding({ Prefs.handsFree }, { [model] on in model.setHandsFree(on) })) {
                 Text("Hands-free")
-                Text("Just talk. Glide acts when you speak to it and ignores the rest. Say \"that's all Glide\" to turn it off. Audio stays on your Mac; what it hears goes to Claude as text to decide.")
+                Text("Just talk. Glide acts when you speak to it and ignores the rest. Say \"that's all Glide\" to turn it off. Audio stays on your Mac; what it hears goes to the AI picked in Brain as text to decide.")
             }
         }
         Section {

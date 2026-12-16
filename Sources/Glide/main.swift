@@ -43,7 +43,7 @@ if let i = arguments.firstIndex(of: "--shot") {
 } else if arguments.contains("--eval-gate") {
     app.setActivationPolicy(.prohibited)
     Task {
-        exit(await runGateEval() ? 0 : 1)
+        exit(await runGateEval(provider: arguments.last.flatMap(Provider.init)) ? 0 : 1)
     }
     app.run()
 } else if let i = arguments.firstIndex(of: "--eval") {

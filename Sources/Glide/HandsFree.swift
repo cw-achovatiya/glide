@@ -39,9 +39,14 @@ final class Gate {
     private var recent: [String] = []
     private var question: (text: String, at: Date)?
     private let recordsUsage: Bool
+    private let fixedProvider: Provider?
+    /// The agy ACP session, when hands-free runs on Antigravity.
+    private var session: String?
+    private var log: StderrLog?
 
-    init(recordsUsage: Bool = false) {
+    init(recordsUsage: Bool = false, provider: Provider? = nil) {
         self.recordsUsage = recordsUsage
+        fixedProvider = provider
     }
 
     /// Records Glide's last message if it was a question, so a short reply to it is not mistaken for chatter.
@@ -89,33 +94,56 @@ final class Gate {
             state += " Glide just asked the user: \"\(q.text)\""
         }
         let text = "Recent utterances:\n\(history)\n\(state)\nNew utterance: \(utterance)"
-        let message: [String: Any] = ["type": "user", "message": ["role": "user", "content": [["type": "text", "text": text]]]]
-        guard var data = try? JSONSerialization.data(withJSONObject: message), let input, let output, let p = process else { return .ignore }
-        data.append(0x0A)
-        do { try input.write(contentsOf: data) } catch {
+        var message: [String: Any] = ["type": "user", "message": ["role": "user", "content": [["type": "text", "text": text]]]]
+        if let session { message = ACP.request(3 + served, "session/prompt", ["sessionId": session, "prompt": [["type": "text", "text": text]]]) }
+        guard let p = process, send(message) else {
             kill()
             return .ignore
         }
         served += 1
         // A hung request must not wedge listening; terminating ends the blocking read below.
         let timeout = DispatchWorkItem { p.terminate() }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 12, execute: timeout)
+        DispatchQueue.global().asyncAfter(deadline: .now() + (session == nil ? 12 : 20), execute: timeout)
         defer { timeout.cancel() }
+        var said = ""
+        while let line = nextMessage() {
+            var event = line
+            if session != nil {
+                // agy: refuse every tool, collect the reply text, and read the prompt's answer as a result.
+                if line["method"] as? String == "session/request_permission" { _ = send(ACP.permissionReply(line)) }
+                let update = (line["params"] as? [String: Any])?["update"] as? [String: Any]
+                if update?["sessionUpdate"] as? String == "agent_message_chunk" {
+                    said += (update?["content"] as? [String: Any])?["text"] as? String ?? ""
+                }
+                guard line["id"] as? Int == 2 + served, line["method"] == nil else { continue }
+                event = ACP.result(line, text: said)
+            }
+            guard event["type"] as? String == "result" else { continue }
+            if recordsUsage, let tokens = Tokens(event: event) { Usage.record("hands-free", tokens) }
+            let reply = (event["result"] as? String ?? "").uppercased()
+            return [Verdict.ignore, .stop, .exit, .act].first { reply.contains($0.rawValue) } ?? .ignore
+        }
+        kill()
+        return .ignore
+    }
+
+    private func send(_ message: [String: Any]) -> Bool {
+        guard var data = try? JSONSerialization.data(withJSONObject: message), let input else { return false }
+        data.append(0x0A)
+        return (try? input.write(contentsOf: data)) != nil
+    }
+
+    /// The next JSON line from the process, or nil once it has exited.
+    private func nextMessage() -> [String: Any]? {
+        guard let output else { return nil }
         while true {
             while let nl = buffer.firstIndex(of: 0x0A) {
                 let line = Data(buffer[..<nl])
                 buffer = Data(buffer[buffer.index(after: nl)...])
-                guard let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                      event["type"] as? String == "result" else { continue }
-                if recordsUsage, let tokens = Tokens(event: event) { Usage.record("hands-free", tokens) }
-                let reply = (event["result"] as? String ?? "").uppercased()
-                return [Verdict.ignore, .stop, .exit, .act].first { reply.contains($0.rawValue) } ?? .ignore
+                if let message = try? JSONSerialization.jsonObject(with: line) as? [String: Any] { return message }
             }
             let chunk = output.availableData
-            if chunk.isEmpty {
-                kill()
-                return .ignore
-            }
+            if chunk.isEmpty { return nil }
             buffer.append(chunk)
         }
     }
@@ -127,37 +155,63 @@ final class Gate {
         output = nil
         buffer = Data()
         served = 0
+        session = nil
     }
 
     private func ensure() throws {
         if let process, process.isRunning { return }
         kill()
-        guard let claude = Agent.findClaude() else { throw GlideError("claude not found") }
+        let (provider, command) = try Providers.resolve(fixedProvider)
         let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".glide")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let prompt = dir.appendingPathComponent("gate-prompt.txt")
         try gatePrompt(language: Prefs.language).write(to: prompt, atomically: true, encoding: .utf8)
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: claude)
-        p.arguments = [
+        p.executableURL = URL(fileURLWithPath: command)
+        p.arguments = provider == .antigravity ? ACP.arguments : [
             "-p", "--input-format=stream-json", "--output-format=stream-json", "--verbose",
             "--tools=", "--safe-mode", "--no-chrome", "--strict-mcp-config", "--no-session-persistence",
-            "--disable-slash-commands", "--effort=low", "--model=sonnet", "--system-prompt-file=\(prompt.path)",
+            "--disable-slash-commands", "--effort=low", "--model=\(provider == .custom ? Prefs.customModel : "sonnet")",
+            "--system-prompt-file=\(prompt.path)",
         ]
-        p.currentDirectoryURL = dir
-        let parent = ProcessInfo.processInfo.environment
-        var env: [String: String] = [:]
-        for key in ["HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "CLAUDE_CONFIG_DIR"] { env[key] = parent[key] }
-        env["PATH"] = "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        p.currentDirectoryURL = provider == .antigravity ? URL(fileURLWithPath: ACP.workspace) : dir
+        var env = Providers.environment(for: command)
+        if provider == .custom {
+            env.merge(Providers.customEnvironment(url: Prefs.customURL, model: Prefs.customModel, token: Providers.customToken)) { $1 }
+        }
         p.environment = env
         let inPipe = Pipe(), outPipe = Pipe()
         p.standardInput = inPipe
         p.standardOutput = outPipe
-        p.standardError = FileHandle.nullDevice
+        let log = StderrLog("hands-free")
+        self.log = log
+        p.standardError = log.pipe
         try p.run()
         process = p
         input = inPipe.fileHandleForWriting
         output = outPipe.fileHandleForReading
+        if provider == .antigravity { try startSession(p) }
+    }
+
+    private func startSession(_ p: Process) throws {
+        let timeout = DispatchWorkItem { p.terminate() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 30, execute: timeout)
+        defer { timeout.cancel() }
+        _ = send(ACP.request(1, "initialize", ["protocolVersion": 1, "clientCapabilities": [String: Any]()]))
+        while let line = nextMessage() {
+            if line["id"] as? Int == 1, line["result"] != nil {
+                _ = send(ACP.request(2, "session/new", ["cwd": ACP.workspace,
+                                                        "mcpServers": [Any](), "_meta": ["antigravity": ["systemPrompt": ["append": gatePrompt]]]]))
+                continue
+            }
+            guard line["id"] as? Int == 2 || line["id"] as? Int == 1, line["method"] == nil else { continue }
+            guard let id = (line["result"] as? [String: Any])?["sessionId"] as? String else { break }
+            session = id
+            _ = send(ACP.request(-1, "session/set_config_option", ["sessionId": id, "configId": "thought_level", "value": "low"]))
+            return
+        }
+        kill()
+        throw GlideError("Antigravity could not start: \(log?.lastLine ?? "")")
     }
 }
 

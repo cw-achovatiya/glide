@@ -69,8 +69,9 @@ final class MCPServer {
                     return
                 }
                 let id = UUID()
+                let normalized = lines.first?.hasPrefix("POST /mcp/normalized ") == true
                 calls[id] = Task {
-                    let reply = await self.handle(body)
+                    let reply = await self.handle(body, normalized: normalized)
                     self.queue.async {
                         self.calls[id] = nil
                         self.send(c, status: reply == nil ? "202 Accepted" : "200 OK", body: reply ?? Data()) {
@@ -97,7 +98,8 @@ final class MCPServer {
         })
     }
 
-    private func handle(_ body: Data) async -> Data? {
+    /// `normalized`: the client (Gemini through agy) gives coordinates on a 0-1000 scale; Tools converts them.
+    private func handle(_ body: Data, normalized: Bool) async -> Data? {
         guard let msg = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
               let id = msg["id"], let method = msg["method"] as? String
         else { return nil }
@@ -115,7 +117,7 @@ final class MCPServer {
         case "tools/list":
             response["result"] = ["tools": Tools.definitions]
         case "tools/call":
-            let content = await tools.call(params["name"] as? String ?? "", params["arguments"] as? [String: Any] ?? [:])
+            let content = await tools.call(params["name"] as? String ?? "", params["arguments"] as? [String: Any] ?? [:], normalized: normalized)
             response["result"] = content
         default:
             response["error"] = ["code": -32601, "message": "method not found"] as [String: Any]

@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import ImageIO
 
 protocol Presenter: AnyObject {
     func show(_ text: String) async
@@ -99,13 +100,43 @@ final class Tools {
         ["type": "image", "data": d.base64EncodedString(), "mimeType": "image/jpeg"]
     }
 
-    func call(_ name: String, _ args: [String: Any]) async -> [String: Any] {
+    func call(_ name: String, _ args: [String: Any], normalized: Bool = false) async -> [String: Any] {
         do {
-            return ["content": try await run(name, args)]
+            return ["content": try await run(name, normalized ? Self.scaled(args, to: try await frameSize()) : args)]
         } catch {
             let message = error is CancellationError ? "Stopped by the user." : error.localizedDescription
             return ["content": [Self.text(message)], "isError": true]
         }
+    }
+
+    private var size: CGSize?
+
+    /// shortcut: measured once, so a display change mid-session skews Gemini's clicks until Glide restarts.
+    private func frameSize() async throws -> CGSize {
+        if let size = lock.withLock({ size }) { return size }
+        let frame = try await desktop.frame()
+        guard let source = CGImageSourceCreateWithData(frame as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Double, let h = props[kCGImagePropertyPixelHeight] as? Double
+        else { throw GlideError("could not measure the screen") }
+        let measured = CGSize(width: w, height: h)
+        lock.withLock { size = measured }
+        return measured
+    }
+
+    /// Gemini gives positions on a 0-1000 scale of the frame; Glide's actions take frame pixels.
+    static func scaled(_ args: [String: Any], to size: CGSize) -> [String: Any] {
+        func scale(_ d: [String: Any]) -> [String: Any] {
+            var d = d
+            for (key, edge) in [("x", size.width), ("to_x", size.width), ("width", size.width),
+                                ("y", size.height), ("to_y", size.height), ("height", size.height)] {
+                if let v = (d[key] as? NSNumber)?.doubleValue { d[key] = (v * edge / 1000).rounded() }
+            }
+            return d
+        }
+        var out = scale(args)
+        if let actions = args["actions"] as? [[String: Any]] { out["actions"] = actions.map(scale) }
+        return out
     }
 
     private func run(_ name: String, _ args: [String: Any]) async throws -> [[String: Any]] {

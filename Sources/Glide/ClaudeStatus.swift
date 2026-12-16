@@ -17,15 +17,11 @@ enum ClaudeStatus: Equatable {
     }
 
     private static func run() -> ClaudeStatus {
-        guard let claude = Agent.findClaude() else { return .missing }
+        guard let claude = Providers.find("claude") else { return .missing }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: claude)
         p.arguments = ["auth", "status"]
-        let parent = ProcessInfo.processInfo.environment
-        var env: [String: String] = [:]
-        for key in ["HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "CLAUDE_CONFIG_DIR"] { env[key] = parent[key] }
-        env["PATH"] = "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-        p.environment = env
+        p.environment = Providers.environment(for: claude)
         let out = Pipe()
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice

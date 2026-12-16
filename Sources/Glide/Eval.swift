@@ -319,7 +319,7 @@ func runGuardEval() async -> Bool {
 }
 
 /// `Glide --eval-gate`: does hands-free tell speech for Glide apart from speech for people?
-func runGateEval() async -> Bool {
+func runGateEval(provider: Provider? = nil) async -> Bool {
     let cases: [(String, Bool, Verdict)] = [
         ("open my calendar", false, .act),
         ("can you search for flights to Goa", false, .act),
@@ -344,7 +344,7 @@ func runGateEval() async -> Bool {
     ]
     var passed = 0
     var times: [Double] = []
-    let gate = Gate()
+    let gate = Gate(provider: provider)
     _ = await gate.judge("hello", working: false)
     for (text, working, want) in cases {
         let begin = Date()
@@ -377,7 +377,8 @@ func runEval(model: String, filter: String?) async -> Bool {
         print("server failed: \(error)")
         return false
     }
-    let agent = Agent(desktop: desktop, server: server, model: model)
+    // `--eval antigravity` or `--eval custom` picks the provider; any other word is a Claude model.
+    let agent = Agent(desktop: desktop, server: server, model: model, provider: Provider(rawValue: model) ?? .claude)
     var passed = 0, total = 0
     var times: [Double] = []
     for c in cases where filter == nil || c.name.contains(filter!) {

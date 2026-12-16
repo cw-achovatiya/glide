@@ -1,0 +1,300 @@
+import Foundation
+import Security
+
+/// Which agent CLI does the work. Custom is the claude CLI pointed at another Anthropic-compatible server.
+enum Provider: String {
+    case claude, antigravity, custom
+
+    var name: String {
+        switch self {
+        case .claude: return "Claude"
+        case .antigravity: return "Antigravity"
+        case .custom: return "The custom model"
+        }
+    }
+
+    var command: String { self == .antigravity ? "agy" : "claude" }
+}
+
+enum Providers {
+    private static let lock = NSLock()
+    private static var cached: (provider: Provider, path: String, at: Date)?
+
+    /// The provider picked in Settings, or for Automatic the first one that is installed and working.
+    /// Runs commands, so never call it on the main thread.
+    static func resolve(_ fixed: Provider? = nil) throws -> (Provider, String) {
+        if let fixed = fixed ?? Provider(rawValue: Prefs.provider) {
+            if fixed == .custom, Prefs.customURL.isEmpty || Prefs.customModel.isEmpty {
+                throw GlideError("Enter your custom server's address and model name in Settings > Brain.")
+            }
+            guard let path = find(fixed.command) else {
+                throw GlideError(fixed == .antigravity
+                    ? "The agy command was not found. Install Antigravity and sign in, or pick another AI in Settings > Brain."
+                    : "The claude command was not found. Install Claude Code and sign in.")
+            }
+            return (fixed, path)
+        }
+        if let c = lock.withLock({ cached }), Date().timeIntervalSince(c.at) < 600 { return (c.provider, c.path) }
+        for provider in [Provider.claude, .antigravity] {
+            guard let path = find(provider.command), works(provider, path) else { continue }
+            lock.withLock { cached = (provider, path, Date()) }
+            return (provider, path)
+        }
+        throw GlideError("Glide has no AI to work with. Install Claude Code and sign in (run `claude` in Terminal), or install Antigravity and sign in with Google. If one is installed, it may be signed out or out of quota.")
+    }
+
+    /// What Automatic last picked, for Settings to show without running anything.
+    static var lastChoice: Provider? { lock.withLock { cached?.provider } }
+
+    /// After an unexpected failure, so the next request checks again.
+    static func forget() { lock.withLock { cached = nil } }
+
+    private static func works(_ provider: Provider, _ path: String) -> Bool {
+        if provider == .antigravity {
+            guard let data = run(path, ["usage", "--json"]),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { return false }
+            return hasQuota(json)
+        }
+        guard let data = run(path, ["auth", "status"]),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return false }
+        return json["loggedIn"] as? Bool == true
+    }
+
+    /// Every quota bucket of `agy usage --json` must have something left: an empty 5-hour bucket blocks too.
+    static func hasQuota(_ usage: [String: Any]) -> Bool {
+        let groups = ((usage["command"] as? [String: Any])?["data"] as? [String: Any])?["groups"] as? [[String: Any]] ?? []
+        let left = groups.flatMap { $0["buckets"] as? [[String: Any]] ?? [] }.compactMap { $0["remaining_fraction"] as? Double }
+        return !left.isEmpty && left.allSatisfy { $0 > 0 }
+    }
+
+    private static func run(_ path: String, _ arguments: [String]) -> Data? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = arguments
+        p.environment = environment(for: path)
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        p.standardInput = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return nil }
+        let timeout = DispatchWorkItem { p.terminate() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 20, execute: timeout)
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        timeout.cancel()
+        return data
+    }
+
+    // MARK: Finding the commands
+
+    static func find(_ command: String) -> String? {
+        let home = NSHomeDirectory()
+        let known = ["\(home)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"] + (command == "claude" ? ["\(home)/.claude/local"] : [])
+        return (known + loginPath.split(separator: ":").map(String.init))
+            .map { "\($0)/\(command)" }
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    /// The PATH an interactive login shell sets up, so installs through nvm, volta or asdf are found.
+    /// Glide is started by launchd and inherits none of it.
+    static let loginPath: String = {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh")
+        p.arguments = ["-ilc", "printf '<<glide>>%s<<glide>>' \"$PATH\""]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        p.standardInput = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return "" }
+        // A shell profile that waits for input must not hold up Glide.
+        let timeout = DispatchWorkItem { p.terminate() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5, execute: timeout)
+        let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        timeout.cancel()
+        let parts = text.components(separatedBy: "<<glide>>")
+        return parts.count >= 3 ? parts[1] : ""
+    }()
+
+    /// What a CLI child gets: only what it needs from Glide's own environment, and a PATH that finds node and friends.
+    static func environment(for path: String) -> [String: String] {
+        var env: [String: String] = [:]
+        let parent = ProcessInfo.processInfo.environment
+        for key in ["HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "CLAUDE_CONFIG_DIR"] {
+            env[key] = parent[key]
+        }
+        let own = (path as NSString).deletingLastPathComponent
+        env["PATH"] = [own, "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", loginPath]
+            .filter { !$0.isEmpty }.joined(separator: ":")
+        return env
+    }
+
+    /// The claude CLI sent to the custom server. A token is always set: without one claude would send the
+    /// user's own Claude sign-in to that server.
+    static func customEnvironment(url: String, model: String, token: String) -> [String: String] {
+        [
+            "ANTHROPIC_BASE_URL": url,
+            "ANTHROPIC_AUTH_TOKEN": token.isEmpty ? "none" : token,
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": model,
+            "ANTHROPIC_SMALL_FAST_MODEL": model,
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        ]
+    }
+
+    // MARK: The custom server's key, kept in the Keychain
+
+    private static let keychainQuery: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: "Glide custom endpoint",
+        kSecAttrAccount as String: "token",
+    ]
+
+    static var customToken: String {
+        get {
+            var query = keychainQuery
+            query[kSecReturnData as String] = true
+            var item: CFTypeRef?
+            guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data else { return "" }
+            return String(decoding: data, as: UTF8.self)
+        }
+        set {
+            SecItemDelete(keychainQuery as CFDictionary)
+            guard !newValue.isEmpty else { return }
+            var query = keychainQuery
+            query[kSecValueData as String] = Data(newValue.utf8)
+            SecItemAdd(query as CFDictionary, nil)
+        }
+    }
+}
+
+/// A CLI's stderr, kept in ~/Library/Logs/Glide so failures can be looked into, with the last line for messages.
+final class StderrLog {
+    let pipe = Pipe()
+    private let url: URL
+    private let lock = NSLock()
+    private var tail = ""
+
+    init(_ name: String) {
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Glide")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        url = dir.appendingPathComponent("\(name).log")
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil } else { self?.append(data) }
+        }
+    }
+
+    var lastLine: String {
+        lock.withLock {
+            tail.split(separator: "\n").last.map { String($0.trimmingCharacters(in: .whitespaces).prefix(200)) } ?? ""
+        }
+    }
+
+    private func append(_ data: Data) {
+        lock.withLock {
+            tail = String((tail + String(decoding: data, as: UTF8.self)).suffix(2000))
+            let fm = FileManager.default
+            // Capped at about 2 MB: one older file is kept beside the current one.
+            if let size = (try? fm.attributesOfItem(atPath: url.path))?[.size] as? Int, size > 1_000_000 {
+                let old = url.deletingPathExtension().appendingPathExtension("old.log")
+                try? fm.removeItem(at: old)
+                try? fm.moveItem(at: url, to: old)
+            }
+            if !fm.fileExists(atPath: url.path) {
+                fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
+            }
+            guard let handle = try? FileHandle(forWritingTo: url) else { return }
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: data)
+        }
+    }
+}
+
+/// Agent Client Protocol (JSON-RPC over stdio), as `agy acp` speaks it, translated to and from the claude
+/// stream-json events the rest of Glide already handles.
+enum ACP {
+    static let arguments = ["acp", "--include-default-customizations=false"]
+
+    /// agy reads files in its workspace without asking, so it gets an empty folder rather than ~/.glide.
+    static var workspace: String {
+        let dir = Journal.home.appendingPathComponent("antigravity")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        return dir.path
+    }
+
+    static func request(_ id: Int, _ method: String, _ params: [String: Any]) -> [String: Any] {
+        ["jsonrpc": "2.0", "id": id, "method": method, "params": params]
+    }
+
+    static func newSession(cwd: String, port: UInt16, token: String, prompt: String) -> [String: Any] {
+        [
+            "cwd": cwd,
+            "mcpServers": [["type": "http", "name": "glide", "url": "http://127.0.0.1:\(port)/mcp/normalized",
+                            "headers": [["name": "Authorization", "value": "Bearer \(token)"]]] as [String: Any]],
+            "_meta": ["antigravity": ["systemPrompt": ["append": prompt]]],
+        ]
+    }
+
+    /// Claude message content blocks to ACP prompt blocks.
+    static func prompt(_ content: [[String: Any]]) -> [[String: Any]] {
+        content.compactMap { block in
+            if let source = block["source"] as? [String: Any] {
+                return ["type": "image", "mimeType": source["media_type"] ?? "image/jpeg", "data": source["data"] ?? ""]
+            }
+            return block["type"] as? String == "text" ? block : nil
+        }
+    }
+
+    /// Only Glide's own tools may run. Everything else agy asks about (shell, edits, reading outside its folder) is refused.
+    static func permissionReply(_ message: [String: Any]) -> [String: Any] {
+        let params = message["params"] as? [String: Any] ?? [:]
+        let call = params["toolCall"] as? [String: Any] ?? [:]
+        let glide = call["name"] as? String == "call_mcp_tool" && (call["rawInput"] as? [String: Any])?["ServerName"] as? String == "glide"
+        let options = params["options"] as? [[String: Any]] ?? []
+        let pick = options.first { ($0["kind"] as? String ?? "") == (glide ? "allow_once" : "reject_once") }
+        let outcome: [String: Any] = pick.map { ["outcome": "selected", "optionId": $0["optionId"] ?? ""] } ?? ["outcome": "cancelled"]
+        return ["jsonrpc": "2.0", "id": message["id"] ?? NSNull(), "result": ["outcome": outcome]]
+    }
+
+    /// A `session/update` as the claude event Agent.handle understands, or nil.
+    static func event(_ update: [String: Any]) -> [String: Any]? {
+        switch update["sessionUpdate"] as? String {
+        case "tool_call":
+            let raw = update["rawInput"] as? [String: Any] ?? [:]
+            let glide = raw["ServerName"] as? String == "glide"
+            let name = glide ? "mcp__glide__\(raw["ToolName"] as? String ?? "")" : update["name"] as? String ?? update["title"] as? String ?? "tool"
+            let block: [String: Any] = ["type": "tool_use", "id": update["toolCallId"] ?? "", "name": name,
+                                        "input": glide ? raw["Arguments"] ?? [:] : raw]
+            return ["type": "assistant", "message": ["content": [block]]]
+        case "tool_call_update" where update["status"] as? String == "failed":
+            let text = (update["content"] as? [[String: Any]] ?? [])
+                .compactMap { ($0["content"] as? [String: Any])?["text"] as? String }.joined(separator: " ")
+            return ["type": "user", "message": ["content": [["type": "tool_result", "tool_use_id": update["toolCallId"] ?? "",
+                                                             "is_error": true, "content": text.isEmpty ? "failed" : text] as [String: Any]]]]
+        case "usage_update":
+            return ["type": "assistant", "message": ["content": [[String: Any]](), "usage": ["input_tokens": update["used"] ?? 0]]]
+        default:
+            return nil
+        }
+    }
+
+    /// The reply to a `session/prompt` as a claude result event.
+    static func result(_ response: [String: Any], text: String) -> [String: Any] {
+        if let error = response["error"] as? [String: Any] {
+            let why = error["message"] as? String ?? "unknown error"
+            return ["type": "result", "is_error": true, "result": "Antigravity could not finish: \(why)"]
+        }
+        let result = response["result"] as? [String: Any] ?? [:]
+        let u = result["usage"] as? [String: Any] ?? [:]
+        let reason = result["stopReason"] as? String ?? ""
+        let failed = ["refusal", "max_tokens", "max_turn_requests"].contains(reason)
+        return [
+            "type": "result", "is_error": failed, "subtype": reason,
+            "result": failed && text.isEmpty ? "Antigravity could not finish (\(reason))." : text,
+            "usage": ["input_tokens": u["inputTokens"] ?? 0, "output_tokens": u["outputTokens"] ?? 0,
+                      "cache_read_input_tokens": u["cachedReadTokens"] ?? 0, "cache_creation_input_tokens": u["cachedWriteTokens"] ?? 0],
+        ]
+    }
+}

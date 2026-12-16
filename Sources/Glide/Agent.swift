@@ -79,11 +79,22 @@ final class Agent {
 
     /// Set by the eval runner; the app uses the model picked in Settings.
     private let fixedModel: String?
+    private let fixedProvider: Provider?
     private var launchedWith: [String] = []
     private var settings: [String] {
         // Test runs get no shell, files or web: they must not be able to touch the real Mac.
-        [fixedModel ?? Prefs.model, Prefs.effort, fixedModel == nil ? Prefs.tools : "", systemPrompt + Prefs.promptAdditions]
+        [fixedModel ?? Prefs.model, Prefs.effort, fixedModel == nil ? Prefs.tools : "", systemPrompt + Prefs.promptAdditions,
+         fixedProvider?.rawValue ?? Prefs.provider, Prefs.customURL, Prefs.customModel, Providers.customToken]
     }
+    private var provider = Provider.claude
+    private var stderr: StderrLog?  // kept so the log keeps reading after the process is let go
+    // The ACP session (agy): its id once created, prompts waiting for it, prompts not yet answered.
+    private var session: String?
+    private var waiting: [[String: Any]] = []
+    private var prompts: [Int] = []
+    private var nextID = 0
+    private var reply = ""
+    private var newSession: [String: Any]?
 
     private let desktop: Desktop
     private let server: MCPServer
@@ -100,17 +111,12 @@ final class Agent {
     private lazy var journal: Journal? = fixedModel == nil ? Journal() : nil
     private let workdir: URL
 
-    init(desktop: Desktop, server: MCPServer, model: String? = nil) {
+    init(desktop: Desktop, server: MCPServer, model: String? = nil, provider: Provider? = nil) {
         self.desktop = desktop
         self.server = server
         fixedModel = model
+        fixedProvider = provider
         workdir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".glide")
-    }
-
-    static func findClaude() -> String? {
-        let home = NSHomeDirectory()
-        return ["\(home)/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude", "\(home)/.claude/local/claude"]
-            .first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
     func warm() {
@@ -201,6 +207,10 @@ final class Agent {
         process = nil
         input = nil
         buffer = Data()
+        session = nil
+        waiting = []
+        prompts = []
+        reply = ""
         let wasStopping = stopping
         journal?.end(wasStopping ? "stopped by the user" : "interrupted", "", stoppedBy: stopReason)
         pending = 0
@@ -224,17 +234,33 @@ final class Agent {
     }
 
     private func write(_ object: [String: Any]) throws {
+        var object = object
+        if provider == .antigravity, object["jsonrpc"] == nil {
+            // Callers speak claude stream-json; agy gets the same as ACP.
+            if object["type"] as? String == "control_request" {
+                guard let session else { return }
+                object = ["jsonrpc": "2.0", "method": "session/cancel", "params": ["sessionId": session]]
+            } else {
+                let content = ((object["message"] as? [String: Any])?["content"] as? [[String: Any]]) ?? []
+                guard let session else {
+                    waiting.append(object)
+                    return
+                }
+                nextID += 1
+                prompts.append(nextID)
+                object = ACP.request(nextID, "session/prompt", ["sessionId": session, "prompt": ACP.prompt(content)])
+            }
+        }
         var data = try JSONSerialization.data(withJSONObject: object)
         data.append(0x0A)
-        guard let input else { throw GlideError("Claude is not running") }
+        guard let input else { throw GlideError("\(provider.name) is not running") }
         try input.write(contentsOf: data)
     }
 
     private func ensureProcess() throws {
         if let p = process, p.isRunning { return }
-        guard let claude = Self.findClaude() else {
-            throw GlideError("The claude command was not found. Install Claude Code and sign in.")
-        }
+        let (provider, command) = try Providers.resolve(fixedProvider)
+        self.provider = provider
         let fm = FileManager.default
         try fm.createDirectory(at: workdir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         Self.removeStaleTokenFiles(in: workdir)
@@ -253,31 +279,30 @@ final class Agent {
         try (current[3] + notes).write(to: prompt, atomically: true, encoding: .utf8)
 
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: claude)
-        p.arguments = [
+        p.executableURL = URL(fileURLWithPath: command)
+        p.arguments = provider == .antigravity ? ACP.arguments : [
             "-p", "--input-format=stream-json", "--output-format=stream-json", "--verbose",
             "--setting-sources=", "--disable-slash-commands", "--no-chrome", "--no-session-persistence",
             "--strict-mcp-config", "--mcp-config=\(config.path)",
             "--tools=\(current[2])",
             "--allowedTools=\(Prefs.web ? "mcp__glide,WebSearch" : "mcp__glide")",
             "--permission-mode=auto", "--permission-prompts=none",
-            "--effort=\(current[1])", "--model=\(current[0])", "--system-prompt-file=\(prompt.path)",
+            "--effort=\(current[1])", "--model=\(provider == .custom ? current[6] : current[0])", "--system-prompt-file=\(prompt.path)",
         ]
-        p.currentDirectoryURL = workdir
-        let home = NSHomeDirectory()
-        var env: [String: String] = [:]
-        let parent = ProcessInfo.processInfo.environment
-        for key in ["HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "CLAUDE_CONFIG_DIR"] {
-            env[key] = parent[key]
-        }
-        env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        p.currentDirectoryURL = provider == .antigravity ? URL(fileURLWithPath: ACP.workspace) : workdir
+        var env = Providers.environment(for: command)
         env["MCP_TOOL_TIMEOUT"] = "600000"
         env["ENABLE_TOOL_SEARCH"] = "false"
+        if provider == .custom {
+            env.merge(Providers.customEnvironment(url: current[5], model: current[6], token: current[7])) { $1 }
+        }
         p.environment = env
         let inPipe = Pipe(), outPipe = Pipe()
         p.standardInput = inPipe
         p.standardOutput = outPipe
-        p.standardError = FileHandle.nullDevice
+        let log = StderrLog("agent")
+        stderr = log
+        p.standardError = log.pipe
         outPipe.fileHandleForReading.readabilityHandler = { [weak self, weak p] handle in
             let data = handle.availableData
             guard let self else { return }
@@ -297,7 +322,11 @@ final class Agent {
                 let wasStopping = self.stopping
                 self.kill()
                 if busy && !wasStopping {
-                    self.emit(.failed("Claude stopped unexpectedly. Check that `claude` is signed in, then try again."))
+                    Providers.forget()
+                    let reason = log.lastLine.isEmpty ? "" : " It said: \(log.lastLine)"
+                    self.emit(.failed(self.provider == .custom
+                        ? "The custom model stopped unexpectedly. Check its address, model name and key in Settings > Brain.\(reason)"
+                        : "\(self.provider.name) stopped unexpectedly. Check that `\(self.provider.command)` is signed in\(self.provider == .antigravity ? " and has quota left" : ""), then try again.\(reason)"))
                 }
             }
         }
@@ -305,6 +334,15 @@ final class Agent {
         process = p
         launchedWith = current
         input = inPipe.fileHandleForWriting
+        if provider == .antigravity {
+            nextID = 2
+            try write(ACP.request(1, "initialize", ["protocolVersion": 1, "clientCapabilities": [String: Any]()]))
+            let text = (current[3] + notes) + (Prefs.web && fixedModel == nil ? "" : "\n\nDo not search the web: the user has turned that off.")
+                + "\n\nIn this session only Glide's tools are allowed; shell commands and file edits are refused."
+                + "\n\nGive every x, y, to_x, to_y, width and height for Glide's tools on a 0-1000 scale of the frame's width and height, not in pixels."
+            // agy drops a session/new that arrives before initialize is answered.
+            newSession = ACP.request(2, "session/new", ACP.newSession(cwd: ACP.workspace, port: server.port, token: server.token, prompt: text))
+        }
     }
 
     private func consume(_ data: Data) {
@@ -317,7 +355,52 @@ final class Agent {
         }
     }
 
+    private func handleACP(_ message: [String: Any]) {
+        if message["method"] as? String == "session/request_permission" {
+            try? write(ACP.permissionReply(message))
+        } else if let update = (message["params"] as? [String: Any])?["update"] as? [String: Any] {
+            if update["sessionUpdate"] as? String == "agent_message_chunk" {
+                reply += (update["content"] as? [String: Any])?["text"] as? String ?? ""
+            } else if let event = ACP.event(update) {
+                handle(event)
+            }
+        } else if let id = message["id"] as? Int, message["method"] == nil {
+            if id == 1, message["result"] != nil, let newSession {
+                try? write(newSession)
+            } else if id <= 2 {
+                guard let created = (message["result"] as? [String: Any])?["sessionId"] as? String else {
+                    let why = (message["error"] as? [String: Any])?["message"] as? String ?? "no session"
+                    if pending > 0 { emit(.failed("Antigravity could not start: \(why). Check that `agy` is signed in.")) }
+                    stopping = false
+                    kill()
+                    return
+                }
+                session = created
+                nextID += 1
+                try? write(ACP.request(nextID, "session/set_config_option", ["sessionId": created, "configId": "thought_level", "value": launchedWith[1]]))
+                let queued = waiting
+                waiting = []
+                for prompt in queued { try? write(prompt) }
+            } else if prompts.contains(id) {
+                prompts.removeAll { $0 == id }
+                let event = ACP.result(message, text: reply)
+                reply = ""
+                // A message sent while agy works ends the running turn and carries on in the new one.
+                if !prompts.isEmpty {
+                    pending = max(0, pending - 1)
+                    if fixedModel == nil, let tokens = Tokens(event: event) {
+                        Usage.record("task", tokens)
+                        journal?.spent(tokens)
+                    }
+                    return
+                }
+                handle(event)
+            }
+        }
+    }
+
     private func handle(_ event: [String: Any]) {
+        if provider == .antigravity, event["jsonrpc"] != nil { return handleACP(event) }
         switch event["type"] as? String {
         case "assistant":
             guard event["parent_tool_use_id"] as? String == nil,
