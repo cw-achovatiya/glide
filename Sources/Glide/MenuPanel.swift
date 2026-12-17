@@ -47,6 +47,7 @@ final class MenuModel: ObservableObject {
 struct MenuPanel: View {
     @ObservedObject var model: MenuModel
     @ObservedObject var store: SpeechModelStore
+    @AppStorage(Theme.key) private var theme = Theme.graphite
     var power: () -> Power = { Power.saved }
 
     var body: some View {
@@ -54,25 +55,24 @@ struct MenuPanel: View {
         let paused = p.paused()
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                Image(systemName: "paperplane.fill")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 30, height: 30)
-                    .background(LinearGradient(colors: [.teal, Color(red: 0.05, green: 0.42, blue: 0.55)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .saturation(on(p) ? 1 : 0)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Glide").font(.system(size: 14, weight: .semibold))
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 7) {
+                        Text("Glide").font(.system(size: 15, weight: .semibold))
+                        Circle().fill(on(p) ? Theme.on : Color.primary.opacity(0.25)).frame(width: 7, height: 7)
+                    }
                     Text(status(p)).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer()
                 Toggle("Glide", isOn: Binding(get: { on(p) }, set: { _ in model.setPower(p.toggledAll()) }))
-                    .toggleStyle(.switch)
+                    .toggleStyle(ThemedSwitch())
                     .labelsHidden()
+                    .fixedSize()
             }
-            .padding(14)
+            .padding(.horizontal, 16)
+            .frame(height: 58)
+            Divider()
 
-            VStack(spacing: 6) {
+            VStack(spacing: 0) {
                 mode("Assistant", "Does tasks on your screen", icon: "sparkles", key: Prefs.shortcutLabel,
                      isOn: p.assistant, enabled: !paused) { value in
                     var next = p
@@ -88,7 +88,8 @@ struct MenuPanel: View {
                 mode("Hands-free", "Assistant without holding a key", icon: "waveform", key: nil,
                      isOn: Prefs.handsFree, enabled: p.assistantActive()) { model.setHandsFree($0) }
             }
-            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            Divider()
 
             HStack(spacing: 8) {
                 Text("Voice model").font(.system(size: 12)).foregroundStyle(.secondary)
@@ -126,8 +127,8 @@ struct MenuPanel: View {
             }
             .padding(6)
         }
-        .frame(width: 320)
-        .tint(.teal)
+        .frame(width: 310)
+        .tint(.primary)
     }
 
     private func on(_ p: Power) -> Bool { p.assistantActive() || p.dictationActive() }
@@ -144,10 +145,9 @@ struct MenuPanel: View {
         let lit = isOn && enabled
         return HStack(spacing: 10) {
             Image(systemName: icon)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(lit ? Color.white : Color.secondary)
-                .frame(width: 30, height: 30)
-                .background(Circle().fill(lit ? Color.teal : Color.primary.opacity(0.07)))
+                .font(.system(size: 13))
+                .foregroundStyle(lit ? theme.ink : Color.primary.opacity(0.4))
+                .frame(width: 18)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(title).font(.system(size: 12.5, weight: .medium))
@@ -157,14 +157,13 @@ struct MenuPanel: View {
             }
             Spacer(minLength: 4)
             Toggle(title, isOn: Binding(get: { isOn }, set: set))
-                .toggleStyle(.switch)
-                .controlSize(.small)
+                .toggleStyle(ThemedSwitch())
                 .labelsHidden()
+                .fixedSize()
                 .disabled(!enabled)
         }
-        .padding(.horizontal, 8)
-        .frame(height: 50)
-        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(lit ? Color.teal.opacity(0.10) : Color.primary.opacity(0.035)))
+        .padding(.horizontal, 16)
+        .frame(height: 46)
     }
 
     private func row(_ title: String, icon: String, enabled: Bool = true, action: @escaping () -> Void) -> some View {

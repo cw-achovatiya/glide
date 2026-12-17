@@ -182,18 +182,6 @@ struct Permission: Identifiable {
 enum SettingsTab: String, CaseIterable, Identifiable {
     case general = "General", voice = "Voice", models = "Models", brain = "Brain", displays = "Displays", activity = "Activity", learning = "Learning", permissions = "Permissions"
     var id: String { rawValue }
-    var color: Color {
-        switch self {
-        case .general: return Color(red: 0.45, green: 0.48, blue: 0.52)
-        case .voice: return Color(red: 0.07, green: 0.58, blue: 0.62)
-        case .models: return Color(red: 0.42, green: 0.38, blue: 0.78)
-        case .brain: return Color(red: 0.80, green: 0.45, blue: 0.16)
-        case .displays: return Color(red: 0.20, green: 0.47, blue: 0.82)
-        case .activity: return Color(red: 0.26, green: 0.60, blue: 0.34)
-        case .learning: return Color(red: 0.75, green: 0.31, blue: 0.48)
-        case .permissions: return Color(red: 0.62, green: 0.50, blue: 0.14)
-        }
-    }
     var icon: String {
         switch self {
         case .general: return "gearshape.fill"
@@ -238,6 +226,7 @@ final class SettingsModel: ObservableObject {
 
 struct SettingsView: View {
     @ObservedObject var model: SettingsModel
+    @AppStorage(Theme.key) private var theme = Theme.graphite
 
     var body: some View {
         HStack(spacing: 0) {
@@ -256,7 +245,8 @@ struct SettingsView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(width: 760, height: 560)
-        .tint(.teal)
+        .toggleStyle(ThemedSwitch())
+        .tint(theme.accent ?? .gray)
     }
 
     private var sidebar: some View {
@@ -264,10 +254,8 @@ struct SettingsView: View {
             HStack(spacing: 10) {
                 Image(systemName: "paperplane.fill")
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.white)
                     .frame(width: 34, height: 34)
-                    .background(LinearGradient(colors: [.teal, Color(red: 0.05, green: 0.42, blue: 0.55)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background(Color.primary.opacity(0.09), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 Text("Glide").font(.system(size: 17, weight: .semibold))
             }
             .padding(.horizontal, 8)
@@ -278,10 +266,9 @@ struct SettingsView: View {
                 } label: {
                     HStack(spacing: 10) {
                         Image(systemName: tab.icon)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(.white)
+                            .font(.system(size: 13))
+                            .foregroundStyle(model.tab == tab ? theme.ink : Color.primary.opacity(0.55))
                             .frame(width: 24, height: 24)
-                            .background(RoundedRectangle(cornerRadius: 6.5, style: .continuous).fill(tab.color.gradient))
                         Text(tab.rawValue)
                         Spacer()
                     }
@@ -400,7 +387,7 @@ struct SettingsView: View {
                             ForEach(Array(steps.enumerated()), id: \.offset) { _, step in
                                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                                     Image(systemName: step.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                        .foregroundStyle(step.ok ? Color.teal : Color.red)
+                                        .foregroundStyle(step.ok ? Theme.on : Color.red)
                                     VStack(alignment: .leading, spacing: 1) {
                                         Text(step.action)
                                         if let note = step.note {
@@ -422,7 +409,7 @@ struct SettingsView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(task.request).lineLimit(2)
                             HStack(spacing: 6) {
-                                Circle().fill(task.outcome == "finished" && failures == 0 ? Color.teal : task.outcome == "finished" ? Color.orange : Color.red)
+                                Circle().fill(task.outcome == "finished" && failures == 0 ? Theme.on : task.outcome == "finished" ? Color.orange : Color.red)
                                     .frame(width: 6, height: 6)
                                 Text([Self.when(task.at), task.outcome, "\(task.seconds ?? 0)s",
                                       task.tokens.map { "\(Usage.short($0)) tokens" },
@@ -499,7 +486,7 @@ struct SettingsView: View {
                         HStack {
                             Text(e.date)
                             Spacer()
-                            Text(e.code ?? "\(e.tasks ?? 0) tasks reviewed").foregroundStyle(e.code == "fixed" ? Color.teal : Color.secondary)
+                            Text(e.code ?? "\(e.tasks ?? 0) tasks reviewed").foregroundStyle(e.code == "fixed" ? Theme.on : Color.secondary)
                         }
                         if let s = e.summary, !s.isEmpty {
                             Text(s).font(.caption).foregroundStyle(.secondary)
@@ -547,6 +534,9 @@ struct SettingsView: View {
             } label: {
                 Text("Stop what Glide is doing")
             }
+        }
+        Section("Theme") {
+            ThemePicker()
         }
         Section {
             Toggle("Open Glide when I log in", isOn: model.openAtLogin)
@@ -695,16 +685,16 @@ struct SettingsView: View {
                     ForEach(Permission.all) { p in
                         HStack(spacing: 12) {
                             Image(systemName: p.icon)
-                                .foregroundStyle(.teal)
+                                .foregroundStyle(theme.ink)
                                 .frame(width: 28, height: 28)
-                                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.teal.opacity(0.14)))
+                                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(theme.ink.opacity(0.12)))
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(p.title)
                                 Text(p.why).font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
                             if p.granted() {
-                                Label("Allowed", systemImage: "checkmark.circle.fill").foregroundStyle(.teal)
+                                Label("Allowed", systemImage: "checkmark.circle.fill").foregroundStyle(Theme.on)
                             } else {
                                 Button("Allow", action: p.request)
                             }
@@ -743,6 +733,7 @@ final class SettingsWindow {
 
 struct SpeechModelSections: View {
     @ObservedObject var store: SpeechModelStore
+    @AppStorage(Theme.key) private var theme = Theme.graphite
 
     var body: some View {
         Section {
@@ -771,7 +762,7 @@ struct SpeechModelSections: View {
         let state = store.state(model)
         return HStack(spacing: 10) {
             Image(systemName: isSelected(model) ? "checkmark.circle.fill" : "circle")
-                .foregroundStyle(isSelected(model) ? Color.accentColor : Color.secondary)
+                .foregroundStyle(isSelected(model) ? theme.ink : Color.secondary)
                 .opacity(state == .installed ? 1 : 0.35)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
@@ -869,8 +860,8 @@ struct DisplaysSettings: View {
                 ForEach(screens, id: \.info.uuid) { screen in
                     LabeledContent {
                         Toggle("Glide can use it", isOn: allowed(screen))
-                            .toggleStyle(.switch)
                             .labelsHidden()
+                            .fixedSize()
                             .disabled(screen.allowed && screens.filter(\.allowed).count == 1)
                             .help("Glide can use this display")
                     } label: {

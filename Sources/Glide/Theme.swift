@@ -1,0 +1,100 @@
+import SwiftUI
+
+/// The colour of switches and highlights, picked in Settings > General. Graphite uses no colour at all.
+enum Theme: String, CaseIterable, Identifiable {
+    case graphite, indigo, blue, teal, rose, amber
+
+    static let key = "theme"
+    /// Status colour for "on" and "worked". The same in every theme.
+    static let on = Color(red: 0.24, green: 0.78, blue: 0.48)
+
+    var id: String { rawValue }
+    var name: String { rawValue.capitalized }
+
+    /// Nil for graphite, which draws in the system's text colour.
+    var accent: Color? {
+        switch self {
+        case .graphite: return nil
+        case .indigo: return Color(red: 0.55, green: 0.49, blue: 0.96)
+        case .blue: return Color(red: 0.04, green: 0.52, blue: 1.00)
+        case .teal: return Color(red: 0.07, green: 0.66, blue: 0.70)
+        case .rose: return Color(red: 0.91, green: 0.36, blue: 0.56)
+        case .amber: return Color(red: 0.93, green: 0.56, blue: 0.13)
+        }
+    }
+
+    var ink: Color { accent ?? .primary }
+}
+
+/// A switch in the current theme's colour.
+struct ThemedSwitch: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        LabeledContent {
+            Track(isOn: configuration.$isOn)
+                .accessibilityRepresentation {
+                    Toggle(isOn: configuration.$isOn) { configuration.label }
+                }
+        } label: {
+            configuration.label
+        }
+    }
+
+    private struct Track: View {
+        @Binding var isOn: Bool
+        @AppStorage(Theme.key) private var theme = Theme.graphite
+        @Environment(\.isEnabled) private var enabled
+        @Environment(\.colorScheme) private var scheme
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+        var body: some View {
+            let dark = scheme == .dark
+            // On a white track a white knob would disappear.
+            let knob = isOn && theme.accent == nil && dark ? Color(white: 0.11) : !isOn && dark ? Color(white: 0.72) : .white
+            Capsule()
+                .fill(isOn ? theme.ink.opacity(theme.accent == nil && !dark ? 0.88 : 1) : Color.primary.opacity(0.15))
+                .frame(width: 34, height: 20)
+                .overlay(alignment: isOn ? .trailing : .leading) {
+                    Circle()
+                        .fill(knob)
+                        .shadow(color: .black.opacity(dark ? 0 : 0.18), radius: 1, y: 0.5)
+                        .padding(2)
+                }
+                .opacity(enabled ? 1 : 0.4)
+                .contentShape(Capsule())
+                .onTapGesture {
+                    guard enabled else { return }
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { isOn.toggle() }
+                }
+        }
+    }
+}
+
+struct ThemePicker: View {
+    @AppStorage(Theme.key) private var theme = Theme.graphite
+
+    var body: some View {
+        LabeledContent {
+            HStack(spacing: 10) {
+                ForEach(Theme.allCases) { option in
+                    Button {
+                        theme = option
+                    } label: {
+                        Circle()
+                            .fill(option.ink)
+                            .frame(width: 20, height: 20)
+                            .padding(3)
+                            .overlay(Circle().strokeBorder(Color.primary.opacity(theme == option ? 0.8 : 0), lineWidth: 1.5))
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(option.name)
+                    .accessibilityLabel(option.name)
+                    .accessibilityAddTraits(theme == option ? .isSelected : [])
+                }
+            }
+        } label: {
+            Text("Colour")
+            Text(theme == .graphite ? "Black and white" : theme.name)
+        }
+    }
+}

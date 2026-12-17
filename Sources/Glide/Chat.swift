@@ -47,6 +47,7 @@ struct ChatView: View {
     var send: (String) -> Void
     var newConversation: () -> Void
     @StateObject private var draft = Draft()
+    @AppStorage(Theme.key) private var theme = Theme.graphite
 
     final class Draft: ObservableObject { @Published var text = "" }
 
@@ -98,14 +99,14 @@ struct ChatView: View {
                     Image(systemName: "arrow.up.circle.fill").font(.system(size: 26))
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(empty ? Color.secondary : Color.teal)
+                .foregroundStyle(empty ? Color.secondary : theme.ink)
                 .disabled(empty)
                 .accessibilityLabel("Send")
             }
             .padding(12)
         }
         .frame(minWidth: 340, minHeight: 360)
-        .tint(.teal)
+        .tint(.gray)
     }
 
     private var empty: Bool { draft.text.trimmingCharacters(in: .whitespaces).isEmpty }
@@ -120,6 +121,7 @@ struct ChatView: View {
 
 private struct TurnView: View {
     let turn: ChatLog.Turn
+    @AppStorage(Theme.key) private var theme = Theme.graphite
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -132,10 +134,10 @@ private struct TurnView: View {
                     Text(turn.request).textSelection(.enabled)
                 }
                 .font(.system(size: 13))
-                .foregroundStyle(.white)
+                .foregroundStyle(theme.accent == nil ? Color.primary : .white)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .background(Color.teal.opacity(0.85), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .background(theme.accent ?? Color.primary.opacity(0.10), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
             if !turn.steps.isEmpty {
                 // The path Glide took: a line, because these happened one after another.
@@ -146,7 +148,7 @@ private struct TurnView: View {
                 }
                 .padding(.leading, 12)
                 .overlay(alignment: .leading) {
-                    Capsule().fill(Color.teal.opacity(0.35)).frame(width: 2)
+                    Capsule().fill(theme.ink.opacity(0.3)).frame(width: 2)
                 }
                 .padding(.leading, 4)
             }
