@@ -180,11 +180,24 @@ struct Permission: Identifiable {
 }
 
 enum SettingsTab: String, CaseIterable, Identifiable {
-    case general = "General", displays = "Displays", brain = "Brain", voice = "Voice", activity = "Activity", learning = "Learning", permissions = "Permissions"
+    case general = "General", voice = "Voice", models = "Models", brain = "Brain", displays = "Displays", activity = "Activity", learning = "Learning", permissions = "Permissions"
     var id: String { rawValue }
+    var color: Color {
+        switch self {
+        case .general: return Color(red: 0.45, green: 0.48, blue: 0.52)
+        case .voice: return Color(red: 0.07, green: 0.58, blue: 0.62)
+        case .models: return Color(red: 0.42, green: 0.38, blue: 0.78)
+        case .brain: return Color(red: 0.80, green: 0.45, blue: 0.16)
+        case .displays: return Color(red: 0.20, green: 0.47, blue: 0.82)
+        case .activity: return Color(red: 0.26, green: 0.60, blue: 0.34)
+        case .learning: return Color(red: 0.75, green: 0.31, blue: 0.48)
+        case .permissions: return Color(red: 0.62, green: 0.50, blue: 0.14)
+        }
+    }
     var icon: String {
         switch self {
         case .general: return "gearshape.fill"
+        case .models: return "square.and.arrow.down.fill"
         case .displays: return "display.2"
         case .brain: return "sparkles"
         case .voice: return "waveform"
@@ -201,6 +214,7 @@ final class SettingsModel: ObservableObject {
     var changeShortcut: () -> Void = {}
     var newConversation: () -> Void = {}
     var setHandsFree: (Bool) -> Void = { _ in }
+    var setPower: (Power) -> Void = { Power.saved = $0 }
     var improve: ([String]) -> Void = { _ in }
     var isImproving: () -> Bool = { false }
 
@@ -229,12 +243,19 @@ struct SettingsView: View {
         HStack(spacing: 0) {
             sidebar
             Divider()
-            Form { content }
-                .formStyle(.grouped)
-                .scrollContentBackground(.hidden)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(model.tab.rawValue)
+                    .font(.system(size: 20, weight: .semibold))
+                    .padding(.horizontal, 22)
+                    .padding(.top, 26)
+                    .padding(.bottom, 2)
+                Form { content }
+                    .formStyle(.grouped)
+                    .scrollContentBackground(.hidden)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 700, height: 470)
+        .frame(width: 760, height: 560)
         .tint(.teal)
     }
 
@@ -256,15 +277,18 @@ struct SettingsView: View {
                     model.tab = tab
                 } label: {
                     HStack(spacing: 10) {
-                        Image(systemName: tab.icon).frame(width: 18)
+                        Image(systemName: tab.icon)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 24, height: 24)
+                            .background(RoundedRectangle(cornerRadius: 6.5, style: .continuous).fill(tab.color.gradient))
                         Text(tab.rawValue)
                         Spacer()
                     }
                     .font(.system(size: 13, weight: model.tab == tab ? .semibold : .regular))
-                    .foregroundStyle(model.tab == tab ? Color.teal : Color.primary)
-                    .padding(.horizontal, 10)
-                    .frame(height: 32)
-                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.teal.opacity(model.tab == tab ? 0.14 : 0)))
+                    .padding(.horizontal, 8)
+                    .frame(height: 34)
+                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(model.tab == tab ? 0.09 : 0)))
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -282,6 +306,7 @@ struct SettingsView: View {
         case .displays: DisplaysSettings()
         case .brain: brain
         case .voice: voice
+        case .models: SpeechModelSections(store: .shared)
         case .activity: activity
         case .learning: learning
         case .permissions: permissions
@@ -488,17 +513,42 @@ struct SettingsView: View {
 
     @ViewBuilder private var general: some View {
         Section {
+            Toggle(isOn: power(\.assistant)) {
+                Text("Assistant")
+                Text("Give Glide a task and it does it on your screen.")
+            }
+            Toggle(isOn: power(\.dictation)) {
+                Text("Voice typing")
+                Text("Glide types what you say and nothing else. It works with the assistant off.")
+            }
+        } header: {
+            Text("What's on")
+        }
+        Section("Keys") {
             LabeledContent {
                 Button(Prefs.shortcutLabel) { model.changeShortcut() }
             } label: {
-                Text("Shortcut")
+                Text("Ask Glide")
                 Text("Hold it to talk, tap it to type. Click to change.")
             }
-            LabeledContent {
-                Text("Esc  Esc").foregroundStyle(.secondary)
+            Picker(selection: model.binding({ Prefs.dictationKey }, { Prefs.dictationKey = $0 })) {
+                ForEach(DictationKey.allCases) { Text($0.name).tag($0) }
             } label: {
-                Text("Stop Glide")
+                Text("Voice typing")
+                Text("Hold it, speak, let go. Double-tap to keep it on.")
             }
+            LabeledContent {
+                Keycap(text: "⌃ ⌥ G")
+            } label: {
+                Text("Turn Glide off or on")
+            }
+            LabeledContent {
+                Keycap(text: "esc  esc")
+            } label: {
+                Text("Stop what Glide is doing")
+            }
+        }
+        Section {
             Toggle("Open Glide when I log in", isOn: model.openAtLogin)
         }
         Section {
@@ -508,6 +558,15 @@ struct SettingsView: View {
                 Text("Conversation")
                 Text("Glide remembers what you just asked. Start fresh to clear that.")
             }
+        }
+    }
+
+    private func power(_ key: WritableKeyPath<Power, Bool>) -> Binding<Bool> {
+        model.binding({ Power.saved[keyPath: key] }) { [model] on in
+            var next = Power.saved
+            next[keyPath: key] = on
+            next.pausedUntil = nil
+            model.setPower(next)
         }
     }
 
@@ -595,8 +654,19 @@ struct SettingsView: View {
                 Text("Just talk. Glide acts when you speak to it and ignores the rest. Say \"that's all Glide\" to turn it off. Audio stays on your Mac; what it hears goes to the AI picked in Brain as text to decide.")
             }
         }
-        SpeechModelSection(store: .shared)
-        Section {
+        Section("Voice typing") {
+            Toggle(isOn: model.binding({ Prefs.dictationCleanup }, { Prefs.dictationCleanup = $0 })) {
+                Text("Clean up what I say")
+                Text("Removes \"um\" and fixes punctuation before typing. Takes a second or two longer and uses your AI account. Hindi is always written in Roman letters.")
+            }
+        }
+        Section("Replies") {
+            Toggle(isOn: model.binding({ Prefs.speakReplies }, { Prefs.speakReplies = $0 })) {
+                Text("Answer out loud")
+                Text("When you ask by voice and Glide has an answer or a question for you. Press the Ask Glide key to cut it short.")
+            }
+        }
+        Section("Language") {
             Picker(selection: model.binding({ Prefs.language }, { Prefs.language = $0 })) {
                 ForEach(Self.languages, id: \.id) { Text($0.name).tag($0.id) }
             } label: {
@@ -604,12 +674,6 @@ struct SettingsView: View {
                 Text(SFSpeechRecognizer(locale: Locale(identifier: Prefs.language))?.supportsOnDeviceRecognition == true
                      ? "Used to turn your voice into text, on this Mac."
                      : "Used to turn your voice into text. This Mac can't do that for this language by itself, so what you say while holding the shortcut is sent to Apple.")
-            }
-            LabeledContent {
-                Text(Prefs.shortcutLabel).foregroundStyle(.secondary)
-            } label: {
-                Text("Hold to talk")
-                Text("Speak while holding, let go to send.")
             }
         }
     }
@@ -677,25 +741,37 @@ final class SettingsWindow {
     }
 }
 
-struct SpeechModelSection: View {
+struct SpeechModelSections: View {
     @ObservedObject var store: SpeechModelStore
 
     var body: some View {
         Section {
-            ForEach(SpeechModel.allCases) { row($0) }
+            ForEach(SpeechModel.listening) { row($0) }
         } header: {
-            Text("Voice engine")
+            Text("Speech to text")
         } footer: {
-            Text("Downloaded once, then runs on this Mac. If a model isn't ready, Glide uses the built-in one.")
+            Text("Used for everything you say: asking Glide, hands-free and voice typing. If a model isn't ready, Glide uses the built-in one.")
                 .foregroundStyle(.secondary)
         }
+        Section {
+            ForEach(SpeechModel.speaking) { row($0) }
+        } header: {
+            Text("Text to speech")
+        } footer: {
+            Text("The voice Glide answers in. Models are downloaded once and run on this Mac.")
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func isSelected(_ model: SpeechModel) -> Bool {
+        store.selected == model || store.selectedVoice == model
     }
 
     private func row(_ model: SpeechModel) -> some View {
         let state = store.state(model)
         return HStack(spacing: 10) {
-            Image(systemName: store.selected == model ? "checkmark.circle.fill" : "circle")
-                .foregroundStyle(store.selected == model ? Color.accentColor : Color.secondary)
+            Image(systemName: isSelected(model) ? "checkmark.circle.fill" : "circle")
+                .foregroundStyle(isSelected(model) ? Color.accentColor : Color.secondary)
                 .opacity(state == .installed ? 1 : 0.35)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
@@ -748,12 +824,12 @@ struct SpeechModelSection: View {
             ProgressView().controlSize(.small)
         case .installed:
             HStack(spacing: 6) {
-                if store.selected == model {
+                if isSelected(model) {
                     Text("In use").foregroundStyle(.secondary)
                 } else {
                     Button("Use") { store.select(model) }
                 }
-                if model != .apple {
+                if !model.builtIn {
                     Button { store.delete(model) } label: { Image(systemName: "trash") }
                         .buttonStyle(.borderless)
                         .help("Delete download")

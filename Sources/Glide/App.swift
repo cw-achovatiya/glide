@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import SwiftUI
 
 private struct Shortcut {
     let code: UInt32
@@ -43,13 +44,16 @@ private struct Shortcut {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate {
     private let desktop = MacDesktop()
     private var ui: ScreenUI!
     private var server: MCPServer!
     private var agent: Agent!
     private var voice: Voice!
     private var statusItem: NSStatusItem!
+    private let menuModel = MenuModel()
+    private var popover: NSPopover?
+    private var chat: ChatWindow?
     private var settings: SettingsWindow?
     private var hotKey: EventHotKeyRef?
     private var powerKey: EventHotKeyRef?
@@ -164,6 +168,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Prefs.handsFree = on
         ui.handsFree = on
         updateIcon()
+        menuModel.tick += 1
         // At launch this would replace the message saying the shortcut could not be registered.
         if !on || hotKey != nil { ui.flash(on ? "Hands-free is on. Just talk." : "Hands-free is off", seconds: 2.5) }
         settings?.model.tick += 1
@@ -178,6 +183,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Power.saved = power
         applyPower()
         settings?.model.tick += 1
+        menuModel.tick += 1
         guard announce else { return }
         let message: String
         switch (power.assistantActive(), power.dictationActive()) {
@@ -330,10 +336,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         improve([])
     }
 
-    @objc private func toggleHandsFree() {
-        MainActor.assumeIsolated { setHandsFree(!listener.running) }
-    }
-
     func applicationDidFinishLaunching(_ notification: Notification) {
         MainActor.assumeIsolated { setUp() }
     }
@@ -427,6 +429,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         // A task and dictation must not both be typing.
         if dictating { endDictation("Dictation is off.") }
+        // A request that fell through from a shortcut is already in the chat.
+        if allowInstant { ChatLog.shared.asked(text) }
         if allowInstant, !working, let command = Instant.match(text) {
             runInstant(command, otherwise: text)
             return
@@ -462,6 +466,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Task { @MainActor in
             do {
                 try await Instant.run(command, on: desktop)
+                ChatLog.shared.ended(.replied("Done"))
                 stopStreamWhenIdle()
             } catch {
                 run(text, allowInstant: false)
@@ -483,6 +488,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     await desktop.settle()
                 }
                 ui.flash("Done", seconds: 2)
+                ChatLog.shared.ended(.replied("Done"))
                 stopStreamWhenIdle()
             } catch {
                 Routines.shared.forget(text)
@@ -528,6 +534,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .working(let what):
             if working {
                 lastStep = what
+                ChatLog.shared.step(what)
                 ui.showWorking(what)
                 pointer.say(what)
             }
@@ -536,6 +543,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let text = stuckMessage ?? text
             stuckMessage = nil
             ending = text
+            ChatLog.shared.ended(.replied(text))
             pointer.hide()
             ui.finishTask(text)
             // So the hands-free filter lets the answer to a question through.
@@ -545,6 +553,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         case .failed(let why):
             stuckMessage = nil
+            ChatLog.shared.ended(.failed(why))
             pointer.hide()
             ui.cancelConfirm()
             ui.showCard(why)
@@ -737,9 +746,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func installMenus() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.button?.image = NSImage(systemSymbolName: "paperplane.fill", accessibilityDescription: "Glide")
-        let menu = NSMenu()
-        menu.delegate = self
-        statusItem.menu = menu
+        statusItem.button?.target = self
+        statusItem.button?.action = #selector(togglePanel)
+        menuModel.setPower = { [weak self] power in MainActor.assumeIsolated { self?.setPower(power) } }
+        menuModel.setHandsFree = { [weak self] on in MainActor.assumeIsolated { self?.setHandsFree(on) } }
+        func closing(_ action: @escaping @MainActor (AppDelegate) -> Void) -> () -> Void {
+            { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.popover?.performClose(nil)
+                    action(self)
+                }
+            }
+        }
+        menuModel.openChat = closing { $0.showChat() }
+        menuModel.typeRequest = closing { $0.ui.showInput() }
+        menuModel.newConversation = closing { $0.newConversation() }
+        menuModel.openSettings = closing { $0.showSettings(.general) }
+        menuModel.quit = closing { _ in NSApp.terminate(nil) }
 
         // An accessory app has no Edit menu, and without one ⌘V and ⌘A do nothing in the input field.
         let main = NSMenu()
@@ -755,28 +779,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.mainMenu = main
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.removeAllItems()
-        func item(_ title: String, _ action: Selector) -> NSMenuItem {
-            let i = NSMenuItem(title: title, action: action, keyEquivalent: "")
-            i.target = self
-            return i
+    @objc private func togglePanel() {
+        MainActor.assumeIsolated {
+            if let popover, popover.isShown { return popover.performClose(nil) }
+            guard let button = statusItem.button else { return }
+            let p = NSPopover()
+            p.behavior = .transient
+            p.animates = false
+            let host = NSHostingController(rootView: MenuPanel(model: menuModel, store: .shared))
+            host.sizingOptions = .preferredContentSize
+            p.contentViewController = host
+            popover = p
+            NSApp.activate(ignoringOtherApps: true)
+            p.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            p.contentViewController?.view.window?.makeKey()
         }
-        let hint = NSMenuItem(title: "Hold \(shortcut.label) to talk, tap it to type", action: nil, keyEquivalent: "")
-        hint.isEnabled = false
-        menu.addItem(hint)
-        let handsFree = item("Hands-free", #selector(toggleHandsFree))
-        handsFree.state = Prefs.handsFree ? .on : .off
-        menu.addItem(handsFree)
-        menu.addItem(item("Ask Glide…", #selector(ask)))
-        menu.addItem(item("New conversation", #selector(newConversation)))
-        menu.addItem(.separator())
-        menu.addItem(item("Settings…", #selector(openSettings)))
-        menu.addItem(item("Quit Glide", #selector(quit)))
     }
 
-    @objc private func ask() {
-        MainActor.assumeIsolated { ui.showInput() }
+    @MainActor private func showChat() {
+        if chat == nil {
+            chat = ChatWindow(send: { [weak self] text in self?.run(text) },
+                              newConversation: { [weak self] in self?.newConversation() })
+        }
+        chat?.show()
     }
 
     @objc private func newConversation() {
@@ -785,6 +810,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             agent?.reset()
             safety?.end()
             requests.clear()
+            ChatLog.shared.clear()
             currentTask = nil
             gate.workingOn(nil)
             patience.end()
@@ -793,10 +819,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ui.hide()
             ui.flash("New conversation", seconds: 2)
         }
-    }
-
-    @objc private func openSettings() {
-        MainActor.assumeIsolated { showSettings(.general) }
     }
 
     @MainActor private func showSettings(_ tab: SettingsTab) {
@@ -809,10 +831,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             w.model.setHandsFree = { [weak self] on in
                 MainActor.assumeIsolated { self?.setHandsFree(on) }
             }
+            w.model.setPower = { [weak self] power in
+                MainActor.assumeIsolated { self?.setPower(power) }
+            }
             settings = w
         }
         settings?.show(tab)
     }
-
-    @objc private func quit() { NSApp.terminate(nil) }
 }

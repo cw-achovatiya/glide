@@ -14,7 +14,7 @@ if let i = arguments.firstIndex(of: "--shot") {
             let m = SettingsModel()
             m.tab = tab
             let host = NSHostingView(rootView: SettingsView(model: m).background(Color(red: 0.13, green: 0.13, blue: 0.14)).environment(\.colorScheme, .dark))
-            let w = NSWindow(contentRect: NSRect(x: -5000, y: -5000, width: 700, height: 470), styleMask: [.borderless], backing: .buffered, defer: false)
+            let w = NSWindow(contentRect: NSRect(x: -5000, y: -5000, width: 760, height: 560), styleMask: [.borderless], backing: .buffered, defer: false)
             w.appearance = NSAppearance(named: .darkAqua)
             w.backgroundColor = .windowBackgroundColor
             w.contentView = host
@@ -23,6 +23,32 @@ if let i = arguments.firstIndex(of: "--shot") {
             if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
                 host.cacheDisplay(in: host.bounds, to: rep)
                 try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(arguments[i + 1])/settings-\(tab.rawValue).png"))
+            }
+            w.orderOut(nil)
+        }
+        let log = ChatLog()
+        log.asked("(spoken) open Chrome and search for the weather in Surat")
+        log.step("Opening Chrome")
+        log.step("Typing the search")
+        log.ended(.replied("It's 27° and clear in Surat right now."))
+        log.asked("reply to the last email saying I'll join at four")
+        log.step("Opening the message")
+        let views: [(String, NSSize, AnyView)] = [
+            ("menu", NSSize(width: 320, height: 470), AnyView(MenuPanel(model: MenuModel(), store: .shared))),
+            ("chat", NSSize(width: 400, height: 560), AnyView(ChatView(log: log, send: { _ in }, newConversation: {}))),
+            ("chat-empty", NSSize(width: 400, height: 560), AnyView(ChatView(log: ChatLog(), send: { _ in }, newConversation: {}))),
+        ]
+        for (name, size, view) in views {
+            let host = NSHostingView(rootView: view.frame(maxHeight: .infinity, alignment: .top).background(Color(red: 0.13, green: 0.13, blue: 0.14)).environment(\.colorScheme, .dark))
+            let w = NSWindow(contentRect: NSRect(origin: NSPoint(x: -5000, y: -5000), size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+            w.appearance = NSAppearance(named: .darkAqua)
+            w.contentView = host
+            w.setContentSize(size)
+            w.orderBack(nil)
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+                host.cacheDisplay(in: host.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(arguments[i + 1])/\(name).png"))
             }
             w.orderOut(nil)
         }
