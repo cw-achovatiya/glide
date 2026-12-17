@@ -13,19 +13,25 @@ final class Tools {
     private let presenter: Presenter
     private let playbook: Playbook
     private let gate: SafetyGate
+    private let patience: Patience
     private let lock = NSLock()
     private var confirming = false
 
-    init(desktop: Desktop, presenter: Presenter, playbook: Playbook = Playbook(), gate: SafetyGate = SafetyGate()) {
+    init(desktop: Desktop, presenter: Presenter, playbook: Playbook = Playbook(), gate: SafetyGate = SafetyGate(), patience: Patience = Patience()) {
         self.desktop = CarefulDesktop(desktop)
         self.presenter = presenter
         self.playbook = playbook
         self.gate = gate
+        self.patience = patience
     }
 
     private func ask(_ summary: String) async -> Bool {
         lock.withLock { confirming = true }
-        defer { lock.withLock { confirming = false } }
+        patience.pause()
+        defer {
+            lock.withLock { confirming = false }
+            patience.resume()
+        }
         return await gate.asking { await presenter.confirm(summary) }
     }
 
@@ -103,11 +109,17 @@ final class Tools {
 
     func call(_ name: String, _ args: [String: Any], normalized: Bool = false) async -> [String: Any] {
         do {
-            return ["content": try await run(name, normalized ? Self.scaled(args, to: try await frameSize()) : args)]
+            let content = try await run(name, normalized ? Self.scaled(args, to: try await frameSize()) : args)
+            return ["content": content + nudge(for: name)]
         } catch {
             let message = error is CancellationError ? "Stopped by the user." : error.localizedDescription
-            return ["content": [Self.text(message)], "isError": true]
+            return ["content": [Self.text(message)] + nudge(for: name), "isError": true]
         }
+    }
+
+    private func nudge(for name: String) -> [[String: Any]] {
+        guard name == "act" || name == "look", let text = patience.takeNudge() else { return [] }
+        return [Self.text(text)]
     }
 
     private var size: CGSize?

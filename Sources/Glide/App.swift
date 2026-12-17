@@ -80,6 +80,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var pointer: GlidePointer!
     private var safety: SafetyGate!
     private var takeover: Takeover!
+    private let patience = Patience()
+    private var patienceTimer: Timer?
+    private var lastStep: String?
+    /// Set when a task is stopped for taking too long; shown instead of "Stopped."
+    private var stuckMessage: String?
+
+    @MainActor private func giveUpIfStuck() {
+        guard working, stuckMessage == nil, patience.shouldGiveUp else { return }
+        let doing = lastStep.map { " The last thing I tried was: \($0.prefix(1).lowercased() + $0.dropFirst())." } ?? ""
+        stuckMessage = "I got stuck on that, so I stopped.\(doing) How should I go on?"
+        stopTask(by: "stuck")
+    }
 
     @MainActor private func setHandsFree(_ on: Bool) {
         if on {
@@ -210,7 +222,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self, self.working, self.safety.interruptible else { return }
             self.stopTask(by: "takeover: \(kind)")
         })
-        server = MCPServer(tools: Tools(desktop: desktop, presenter: ui, gate: safety))
+        patienceTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.giveUpIfStuck() }
+        }
+        server = MCPServer(tools: Tools(desktop: desktop, presenter: ui, gate: safety, patience: patience))
         Task { @MainActor in
             do {
                 try await server.start()
@@ -253,6 +268,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         safety.begin(request: text)
+        patience.start()
+        if !working {
+            lastStep = nil
+            stuckMessage = nil
+        }
         idleTimer?.invalidate()
         if !working { ui.beginTask() }
         working = true
@@ -299,22 +319,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch event {
         case .working(let what):
             if working {
+                lastStep = what
                 ui.showWorking(what)
                 pointer.say(what)
             }
             return
         case .finished(let text):
+            let text = stuckMessage ?? text
+            stuckMessage = nil
             pointer.hide()
             ui.finishTask(text)
             // So the hands-free filter lets the answer to a question through.
             gate.glideSaid(text)
         case .failed(let why):
+            stuckMessage = nil
             pointer.hide()
             ui.cancelConfirm()
             ui.showCard(why)
             ui.hide()
         }
         working = false
+        patience.end()
         safety.end()
         stopStreamWhenIdle()
     }
