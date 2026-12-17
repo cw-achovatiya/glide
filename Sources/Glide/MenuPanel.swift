@@ -87,13 +87,13 @@ struct MenuPanel: View {
             if !blocked.isEmpty { setup(blocked) }
 
             HStack(spacing: 8) {
-                tile("Assistant", Prefs.shortcutLabel, icon: "sparkles", isOn: p.assistant, enabled: running,
+                tile("Assistant", p.assistant ? "On, \(Prefs.shortcutLabel)" : "Off", icon: "sparkles", isOn: p.assistant, enabled: running,
                      help: "Does tasks on your screen") {
                     var next = p
                     next.assistant.toggle()
                     model.setPower(next)
                 }
-                tile("Voice typing", Prefs.dictationKey.short, icon: "keyboard", isOn: p.dictation, enabled: running,
+                tile("Voice typing", p.dictation ? "On, \(Prefs.dictationKey.short)" : "Off", icon: "keyboard", isOn: p.dictation, enabled: running,
                      help: "Types what you say, where your cursor is") {
                     var next = p
                     next.dictation.toggle()

@@ -118,7 +118,7 @@ final class PillModel: ObservableObject {
 
     static let height: CGFloat = 52
     static let width: CGFloat = 500
-    static let restingSize = NSSize(width: 132, height: 34)
+    static let restingSize = NSSize(width: 112, height: 28)
     static let dictatingHeight: CGFloat = 34
     /// Where the text (and the input field) starts inside the pill.
     static let textX: CGFloat = 64
@@ -585,7 +585,8 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     private func pillFrame(for mode: PillMode, text: String) -> NSRect {
         let size = PillModel.size(for: mode, text: text)
         let area = ((pill.isVisible ? pill.screen : nil) ?? activeScreen()).visibleFrame
-        return NSRect(x: (area.midX - size.width / 2).rounded(), y: area.maxY - size.height - 8, width: size.width, height: size.height)
+        let y = Prefs.barAtBottom ? area.minY + 14 : area.maxY - size.height - 8
+        return NSRect(x: (area.midX - size.width / 2).rounded(), y: y, width: size.width, height: size.height)
     }
 
     private func present(_ mode: PillMode, text: String = "", input: Bool = false) {
@@ -818,7 +819,8 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         let (panel, glass) = makePanel(radius: 18)
         let (content, size) = Self.cardContent(text) { [weak self] in self?.closeCard() }
         let area = activeScreen().visibleFrame
-        panel.setFrame(NSRect(x: area.maxX - size.width - 16, y: area.maxY - size.height - 12, width: size.width, height: size.height), display: false)
+        let y = Prefs.barAtBottom ? area.minY + 62 : area.maxY - size.height - 12
+        panel.setFrame(NSRect(x: area.maxX - size.width - 16, y: y, width: size.width, height: size.height), display: false)
         fill(glass, with: content)
         panel.ignoresMouseEvents = passThrough
         fadeIn(panel, to: panel.frame)
@@ -929,7 +931,8 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
                 let (panel, glass) = makePanel(radius: 20)
                 let (content, size) = Self.confirmContent(summary, target: self, allow: #selector(allowPressed), deny: #selector(denyPressed))
                 let area = activeScreen().visibleFrame
-                let frame = NSRect(x: area.midX - size.width / 2, y: area.maxY - size.height - 8 - PillModel.height - 10, width: size.width, height: size.height)
+                let y = Prefs.barAtBottom ? area.minY + 14 + PillModel.height + 10 : area.maxY - size.height - 8 - PillModel.height - 10
+                let frame = NSRect(x: area.midX - size.width / 2, y: y, width: size.width, height: size.height)
                 panel.setFrame(frame, display: false)
                 fill(glass, with: content)
                 fadeIn(panel, to: frame)

@@ -94,6 +94,11 @@ enum Prefs {
         get { d.string(forKey: "dictationKey").flatMap(DictationKey.init) ?? .rightOption }
         set { d.set(newValue.rawValue, forKey: "dictationKey") }
     }
+    /// Where Glide's bar and answers appear. The top can cover tabs and toolbars.
+    static var barAtBottom: Bool {
+        get { bool("barAtBottom", default: false) }
+        set { d.set(newValue, forKey: "barAtBottom") }
+    }
     static var speakReplies: Bool {
         get { bool("speakReplies", default: true) }
         set { d.set(newValue, forKey: "speakReplies") }
@@ -569,6 +574,17 @@ struct SettingsView: View {
             Text("Shortcuts")
         } footer: {
             Text("Work from any app. Click a key to change it.")
+        }
+        Section {
+            Picker(selection: model.binding({ Prefs.barAtBottom }, { Prefs.barAtBottom = $0 })) {
+                Text("Top of the screen").tag(false)
+                Text("Bottom of the screen").tag(true)
+            } label: {
+                Text("Where Glide shows its bar")
+                Text("The bar and Glide's answers. Pick the bottom if the top covers your tabs or toolbar.")
+            }
+        } header: {
+            Text("Position")
         }
         Section("Theme") {
             ThemePicker()
