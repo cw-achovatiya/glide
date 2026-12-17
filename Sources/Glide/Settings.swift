@@ -685,6 +685,18 @@ struct SettingsView: View {
             }
         }
         Section("Language") {
+            LabeledContent {
+                Button("Copy voice report") {
+                    VoiceLog.copyReport()
+                    let alert = NSAlert()
+                    alert.messageText = "Report copied"
+                    alert.informativeText = "Paste it into a message to whoever is helping you. It says what your microphone did, not what you said."
+                    alert.runModal()
+                }
+            } label: {
+                Text("Glide doesn't hear me")
+                Text("Try to talk to Glide, then copy this and send it to whoever is helping.")
+            }
             Picker(selection: model.binding({ Prefs.language }, { Prefs.language = $0 })) {
                 ForEach(Self.languages, id: \.id) { Text($0.name).tag($0.id) }
             } label: {

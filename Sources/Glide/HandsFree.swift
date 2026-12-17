@@ -301,6 +301,7 @@ final class Listener {
         recognizer = r
         try startEngine()
         running = true
+        VoiceLog.add("hands-free: listening on \(AVCaptureDevice.default(for: .audio)?.localizedName ?? "unknown mic")")
         observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] note in
             MainActor.assumeIsolated {
                 guard let self, self.running, note.object as? AVAudioEngine === self.engine else { return }
@@ -313,6 +314,7 @@ final class Listener {
     /// `keepingPending` still delivers what was fully said before the microphone closed.
     func stop(keepingPending: Bool = false) {
         if !keepingPending { session += 1 }
+        if running { VoiceLog.add("hands-free: microphone closed") }
         running = false
         if let observer { NotificationCenter.default.removeObserver(observer) }
         observer = nil
@@ -379,6 +381,7 @@ final class Listener {
     }
 
     private func restartEngine() {
+        VoiceLog.add("hands-free: audio device changed, restarting")
         stopEngine()
         do {
             try startEngine()
@@ -422,6 +425,7 @@ final class Listener {
                     }
                 }
                 if ended {
+                    if let error { VoiceLog.add("hands-free: Apple speech error: \(VoiceLog.describe(error))") }
                     if self.partial.isEmpty {
                         if let error, self.failures.isBroken(after: Date().timeIntervalSince(began)) {
                             self.stop()

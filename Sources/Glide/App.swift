@@ -289,6 +289,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 verdict = await gate.judge(text, working: working)
             }
+            VoiceLog.add("hands-free: heard \(text.count) characters, decided \(verdict.rawValue)")
             // Not `listener.running`: the microphone also closes for a moment while Glide speaks.
             guard Prefs.handsFree, Power.saved.assistantActive(), !typing.busy else { return }
             switch verdict {

@@ -48,6 +48,7 @@ final class Voice {
             throw error
         }
         recording = true
+        VoiceLog.add("key: listening on \(AVCaptureDevice.default(for: .audio)?.localizedName ?? "unknown mic"), \(Int(format.sampleRate)) Hz\(apple == nil ? ", Apple speech unavailable" : "")")
         if let (recognizer, r) = apple { listen(recognizer, r, onPartial) }
     }
 
@@ -94,7 +95,10 @@ final class Voice {
             let ended = result?.isFinal == true || error != nil
             DispatchQueue.main.async {
                 guard let self, self.request === r else { return }
-                if let error { self.failure = error.localizedDescription }
+                if let error {
+                    self.failure = error.localizedDescription
+                    VoiceLog.add("key: Apple speech error: \(VoiceLog.describe(error))")
+                }
                 if let heard, !heard.isEmpty, heard != self.lastSegment {
                     self.text = self.committed.isEmpty ? heard : self.committed + " " + heard
                     onPartial(self.text)
@@ -124,6 +128,7 @@ final class Voice {
         let samples = audio.take()
         cancel()
         let final = await SpeechModelStore.shared.service.text(for: samples, builtIn: heard)
+        VoiceLog.add("key: \(VoiceLog.peak(samples)), Apple heard \(heard.count) characters, final \(final.count) characters")
         if final.isEmpty { whyNothing = Self.explain(samples: samples, failure: failure) }
         return final
     }
