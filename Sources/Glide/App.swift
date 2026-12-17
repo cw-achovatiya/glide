@@ -52,6 +52,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var settings: SettingsWindow?
     private var hotKey: EventHotKeyRef?
+    private var powerKey: EventHotKeyRef?
+    private var pauseTimer: Timer?
     private var holdTimer: Timer?
     private var listening = false
     private var working = false {
@@ -161,14 +163,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         Prefs.handsFree = on
         ui.handsFree = on
-        statusItem.button?.image = NSImage(systemSymbolName: on ? "paperplane.circle.fill" : "paperplane.fill", accessibilityDescription: "Glide")
+        updateIcon()
         // At launch this would replace the message saying the shortcut could not be registered.
         if !on || hotKey != nil { ui.flash(on ? "Hands-free is on. Just talk." : "Hands-free is off", seconds: 2.5) }
         settings?.model.tick += 1
     }
 
     @MainActor private func resumeHandsFree() {
-        if Prefs.handsFree, Prefs.assistantOn { try? listener.start() }
+        if Prefs.handsFree, Power.saved.assistantActive() { try? listener.start() }
+    }
+
+    @MainActor func setPower(_ power: Power, announce: Bool = true) {
+        let was = Power.saved
+        Power.saved = power
+        applyPower()
+        settings?.model.tick += 1
+        guard announce else { return }
+        let message: String
+        switch (power.assistantActive(), power.dictationActive()) {
+        case _ where power.paused(): message = "Glide is paused for an hour. ⌃⌥G brings it back"
+        case (false, false): message = "Glide is off. ⌃⌥G turns it back on"
+        case (true, true): message = "Glide is on"
+        case (true, false): message = was.dictationActive() ? "Voice typing is off" : "Glide is on, voice typing is off"
+        case (false, true): message = was.assistantActive() ? "Assistant is off. Voice typing still works" : "Voice typing is on"
+        }
+        ui.flash(message, seconds: 2.5)
+    }
+
+    /// Makes the shortcut, the microphone and the menu bar icon match the switches.
+    @MainActor private func applyPower() {
+        let power = Power.saved
+        pauseTimer?.invalidate()
+        if let until = power.pausedUntil, power.paused() {
+            let timer = Timer(fire: until, interval: 0, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated { self?.applyPower() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            pauseTimer = timer
+        }
+        if typing.enabled != power.dictationActive() { typing.setEnabled(power.dictationActive()) }
+        if power.assistantActive() {
+            if hotKey == nil { _ = register(shortcut) }
+            resumeHandsFree()
+            if listener.running { gate.warm() }
+        } else {
+            holdTimer?.invalidate()
+            holdTimer = nil
+            if listening {
+                listening = false
+                voice.cancel()
+            }
+            if working { stopTask(by: "switched off") }
+            requests.clear()
+            unregister()
+            listener.stop()
+            gate.shutdown()
+            dictating = false
+            unfinished = nil
+        }
+        updateIcon()
+    }
+
+    @MainActor private func updateIcon() {
+        let power = Power.saved
+        let on = power.assistantActive() || power.dictationActive()
+        let symbol = listener.running ? "paperplane.circle.fill" : (on ? "paperplane.fill" : "paperplane")
+        statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: on ? "Glide" : "Glide, off")
+        statusItem.button?.appearsDisabled = !on
     }
 
     /// Starts the "is this for Glide?" check and the screen capture during the end-of-speech wait.
@@ -299,7 +360,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.listener.stop()
         }
         typing.onEnd = { [weak self] in self?.resumeHandsFree() }
-        typing.setEnabled(Prefs.dictationOn)
+        typing.setEnabled(Power.saved.dictationActive())
         desktop.onPointer = { [weak self] acting in
             await MainActor.run { self?.ui.setPassThrough(acting) }
         }
@@ -332,7 +393,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 MainActor.assumeIsolated { self?.handle(event) }
             }
             agent.warm()
-            if Prefs.handsFree { setHandsFree(true) }
+            if Prefs.handsFree, Power.saved.assistantActive() { setHandsFree(true) }
+            applyPower()
         }
         if !Permission.allGranted { showSettings(.permissions) }
         working = false
@@ -508,11 +570,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let event, let data else { return noErr }
             let delegate = Unmanaged<AppDelegate>.fromOpaque(data).takeUnretainedValue()
             let pressed = GetEventKind(event) == UInt32(kEventHotKeyPressed)
+            var id = EventHotKeyID()
+            GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                              nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
+            let power = id.id == 2
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { pressed ? delegate.hotKeyDown() : delegate.hotKeyUp() }
+                MainActor.assumeIsolated {
+                    if power {
+                        if pressed { delegate.setPower(Power.saved.toggledAll()) }
+                    } else if pressed {
+                        delegate.hotKeyDown()
+                    } else {
+                        delegate.hotKeyUp()
+                    }
+                }
             }
             return noErr
         }, 2, &specs, me, nil)
+        RegisterEventHotKey(UInt32(kVK_ANSI_G), UInt32(controlKey | optionKey), EventHotKeyID(signature: 0x474C4944, id: 2),
+                            GetApplicationEventTarget(), 0, &powerKey)
+        guard Power.saved.assistantActive() else { return }
         if !register(shortcut) {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { self.ui.flash("Another app is using \(self.shortcut.label). Pick another in Glide's menu.", seconds: 8) }
@@ -583,7 +660,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @MainActor private func hotKeyDown() {
-        guard holdTimer == nil, !listening else { return }
+        guard holdTimer == nil, !listening, Power.saved.assistantActive() else { return }
         let busy = working
         Task { busy ? try? await desktop.start() : try? await desktop.followPointer() }
         holdTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: false) { [weak self] _ in
@@ -599,7 +676,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ui.showListening("…")
             Task { @MainActor in
                 let heard = await voice.finish()
-                if Prefs.handsFree { try? listener.start() }
+                resumeHandsFree()
                 if heard.isEmpty {
                     ui.restore(working: working)
                     ui.flash("I didn't catch that", seconds: 2)
@@ -624,7 +701,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             listening = true
             ui.showListening("Listening")
         } catch {
-            if Prefs.handsFree { try? listener.start() }
+            resumeHandsFree()
             ui.flash(error.localizedDescription, seconds: 5)
         }
     }
