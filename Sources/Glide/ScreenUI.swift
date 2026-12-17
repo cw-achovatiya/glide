@@ -163,7 +163,7 @@ struct PillView: View {
             } else if resting {
                 HStack(spacing: 8) {
                     Waveform(bars: 5, running: model.running).frame(width: 22, height: 14)
-                    Text("Listening").font(.system(size: 12.5, weight: .medium)).foregroundStyle(Look.muted)
+                    Text("Listening").font(.system(size: 11.5, weight: .medium)).foregroundStyle(Look.muted)
                 }
                 .transition(.opacity)
             } else {
