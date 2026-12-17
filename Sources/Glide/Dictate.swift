@@ -30,10 +30,12 @@ final class Dictate {
     /// True from the key going down until the text has been placed.
     var busy: Bool { recording || finishing }
 
-    /// Another use of Glide is starting; whatever is being dictated is dropped.
-    func abandon() {
+    /// Another use of Glide is starting. A locked dictation may hold minutes of speech, so it is finished;
+    /// a held key at this point was only the start of a shortcut.
+    func makeWay() {
+        let locked = press.locked
         press.reset()
-        cancel()
+        if locked { finish() } else { cancel() }
     }
 
     func setEnabled(_ on: Bool) {
@@ -85,7 +87,7 @@ final class Dictate {
             begin()
         case .lock:
             tapTimer?.invalidate()
-            ui.showListening("Dictating. Press \(Prefs.dictationKey.name) to finish")
+            show("Dictating. Press \(Prefs.dictationKey.name) to finish")
         case .waitForSecondTap:
             tapTimer?.invalidate()
             tapTimer = Timer.scheduledTimer(withTimeInterval: DictationPress.doubleTap, repeats: false) { [weak self] _ in
@@ -101,12 +103,25 @@ final class Dictate {
         }
     }
 
+    /// The listening pill replaces Glide's input field, so it stays away while the user is dictating into that.
+    private func show(_ text: String) {
+        if !ui.typingInField { ui.showListening(text) }
+    }
+
+    /// A paste posted while the dictation key is still down can arrive as ⌘⌥V.
+    private func waitForKeyRelease() async {
+        let mask = UInt64(Prefs.dictationKey.mask)
+        for _ in 0..<20 where CGEventSource.flagsState(.hidSystemState).rawValue & mask != 0 {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
     private func begin() {
         onBegin()
         do {
             try voice.start { [weak self] partial in
                 guard let self, self.recording, self.showTimer == nil, !partial.isEmpty else { return }
-                self.ui.showListening(partial)
+                self.show(partial)
             }
         } catch {
             press.reset()
@@ -121,7 +136,7 @@ final class Dictate {
                 guard let self else { return }
                 self.showTimer = nil
                 guard self.recording, !self.press.locked else { return }
-                self.ui.showListening("Dictating")
+                self.show("Dictating")
                 if self.polish == nil, Prefs.dictationCleanup { self.polish = TextPolish(cleanup: true) }
             }
         }
@@ -137,7 +152,7 @@ final class Dictate {
         guard recording else { return }
         recording = false
         voice.cancel()
-        if shown { ui.restore(working: isWorking()) }
+        if shown, !ui.typingInField { ui.restore(working: isWorking()) }
         onEnd()
     }
 
@@ -148,18 +163,23 @@ final class Dictate {
         guard recording else { return }
         recording = false
         finishing = true
-        ui.showListening("…")
+        show("…")
         let warm = polish
         polish = nil
         Task { @MainActor in
             var text = await voice.finish()
             text = await Self.finalText(text, warm: warm)
+            await waitForKeyRelease()
             finishing = false
             onEnd()
-            ui.restore(working: isWorking())
-            guard !text.isEmpty else { return ui.flash("I didn't catch that", seconds: 2) }
+            let ownField = ui.typingInField
+            if !ownField { ui.restore(working: isWorking()) }
+            guard !text.isEmpty else {
+                if !ownField { ui.flash("I didn't catch that", seconds: 2) }
+                return
+            }
             let working = isWorking()
-            let plan = TextInsert.plan(for: working ? nil : TextInsert.currentFocus(), glideIsWorking: working)
+            let plan = ownField ? .paste : TextInsert.plan(for: working ? nil : TextInsert.currentFocus(), glideIsWorking: working)
             switch TextInsert.insert(text, plan: plan) {
             case .paste: break
             case .pasteAndKeep: ui.flash("Typed. It's on your clipboard too", seconds: 2.5)

@@ -545,6 +545,9 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         if pill.isVisible, !pillHiding, !field.isHidden { restore(working: working) } else { showInput() }
     }
 
+    /// The user is writing in Glide's own input field.
+    var typingInField: Bool { model.mode == .input && pill.isVisible && !pillHiding }
+
     func showListening(_ text: String) {
         present(.listening, text: text)
     }

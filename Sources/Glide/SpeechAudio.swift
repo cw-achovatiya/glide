@@ -13,6 +13,8 @@ final class SpeechAudio {
     private let lock = NSLock()
     private var samples: [Float] = []
     private var speaking = false
+    /// The start of this utterance no longer fits, so a model would return only the end of it.
+    private var truncated = false
     private var converter: AVAudioConverter?
 
     func append(_ buffer: AVAudioPCMBuffer) {
@@ -37,7 +39,10 @@ final class SpeechAudio {
             guard error == nil, let data = out.floatChannelData?[0] else { return }
             samples.append(contentsOf: UnsafeBufferPointer(start: data, count: Int(out.frameLength)))
             let keep = speaking ? Self.longest : Self.leadIn
-            if samples.count > keep + Int(Self.rate) { samples.removeFirst(samples.count - keep) }
+            if samples.count > keep + Int(Self.rate) {
+                samples.removeFirst(samples.count - keep)
+                if speaking { truncated = true }
+            }
         }
     }
 
@@ -46,15 +51,17 @@ final class SpeechAudio {
         lock.withLock { speaking = true }
     }
 
-    /// Everything since the last call, leaving nothing behind.
+    /// Everything since the last call, leaving nothing behind. Empty if it was too long to keep whole,
+    /// which leaves the built-in recogniser's full text in use.
     func take() -> [Float] {
         lock.withLock {
             flush()
             defer {
                 samples = []
                 speaking = false
+                truncated = false
             }
-            return samples
+            return truncated ? [] : samples
         }
     }
 

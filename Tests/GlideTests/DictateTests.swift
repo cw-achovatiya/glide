@@ -80,7 +80,7 @@ struct TextInsertTests {
             return true
         }
         #expect(seen == "dictated")
-        try await Task.sleep(nanoseconds: 1_100_000_000)
+        try await Task.sleep(nanoseconds: 2_600_000_000)
         #expect(b.string(forType: .string) == "what I had copied")
     }
 
@@ -89,7 +89,7 @@ struct TextInsertTests {
         TextInsert.insert("dictated", plan: .paste, pasteboard: b) { true }
         b.clearContents()
         b.setString("newer", forType: .string)
-        try await Task.sleep(nanoseconds: 1_100_000_000)
+        try await Task.sleep(nanoseconds: 2_600_000_000)
         #expect(b.string(forType: .string) == "newer")
     }
 

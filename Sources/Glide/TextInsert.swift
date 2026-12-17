@@ -67,8 +67,8 @@ enum TextInsert {
         guard pressPaste() else { return .copy }
         guard plan == .paste else { return plan }
         let ours = pasteboard.changeCount
-        // The app reads the clipboard when it handles the keystroke, a moment after it is posted.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+        // The app reads the clipboard when it handles the keystroke, and a busy app can take a while.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
             guard pasteboard.changeCount == ours else { return }
             pasteboard.clearContents()
             if !saved.isEmpty { pasteboard.writeObjects(saved) }

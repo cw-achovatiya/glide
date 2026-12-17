@@ -259,6 +259,8 @@ final class Listener {
     private let audio = SpeechAudio()
     /// Utterances are handed over in the order they were said, even if one takes longer to transcribe.
     private var handover: Task<Void, Never>?
+    /// Changes when what is still being transcribed should no longer be delivered.
+    private var session = 0
     private var recognizer: SFSpeechRecognizer?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
@@ -294,7 +296,9 @@ final class Listener {
         renew()
     }
 
-    func stop() {
+    /// `keepingPending` still delivers what was fully said before the microphone closed.
+    func stop(keepingPending: Bool = false) {
+        if !keepingPending { session += 1 }
         running = false
         if let observer { NotificationCenter.default.removeObserver(observer) }
         observer = nil
@@ -458,11 +462,11 @@ final class Listener {
         let samples = text.isEmpty ? [] : audio.take()
         renew()
         guard !text.isEmpty else { return }
-        let before = handover
+        let before = handover, session = self.session
         handover = Task { @MainActor [weak self] in
             await before?.value
             let final = await SpeechModelStore.shared.service.text(for: samples, builtIn: text)
-            guard let self, self.running else { return }
+            guard let self, self.session == session else { return }
             self.onUtterance?(final)
         }
     }

@@ -45,6 +45,19 @@ struct SpeechServiceTests {
         #expect(await s.text(for: speech, builtIn: "what macOS heard") == "what macOS heard")
     }
 
+    @Test func aModelThatIgnoresCancellationDoesNotHoldUpTheWords() async throws {
+        let s = service(timeout: 0.2) { samples in
+            if samples.allSatisfy({ $0 == 0 }) { return "" }
+            return await withCheckedContinuation { c in
+                DispatchQueue.global().asyncAfter(deadline: .now() + 4) { c.resume(returning: "late") }
+            }
+        }
+        try await ready(s)
+        let start = Date()
+        #expect(await s.text(for: speech, builtIn: "what macOS heard") == "what macOS heard")
+        #expect(Date().timeIntervalSince(start) < 2.5)
+    }
+
     @Test func silenceIsNeverSentToAModel() async throws {
         let s = service { samples in samples.allSatisfy { $0 == 0 } ? "" : "Thank you." }
         try await ready(s)
@@ -102,6 +115,13 @@ struct SpeechAudioTests {
         audio.speechStarted()
         for _ in 0..<40 { audio.append(buffer(seconds: 0.5, rate: 16_000)) }
         #expect(audio.take().count > 16_000 * 19)
+    }
+
+    @Test func anUtteranceTooLongToKeepWholeIsNotHandedToAModel() {
+        let audio = SpeechAudio()
+        audio.speechStarted()
+        for _ in 0..<130 { audio.append(buffer(seconds: 1, rate: 16_000)) }
+        #expect(audio.take().isEmpty)
     }
 
     @Test func takingLeavesNothingBehind() {

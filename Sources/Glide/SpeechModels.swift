@@ -104,6 +104,18 @@ enum SpeechBackend {
     }
 }
 
+private final class Once: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+
+    func first() -> Bool {
+        lock.withLock {
+            defer { done = true }
+            return !done
+        }
+    }
+}
+
 private final class Unchecked<T>: @unchecked Sendable {
     let value: T
     init(_ value: T) { self.value = value }
@@ -188,6 +200,8 @@ final class SpeechModelStore: ObservableObject {
                 try? FileManager.default.removeItem(at: target)
                 let cancelled = error is CancellationError || Task.isCancelled
                 self?.states[model] = cancelled ? .notInstalled : .failed(Self.explain(error))
+                // Checking the new model may have replaced the one in use.
+                if let selected = self?.selected { await service.use(selected) }
             }
             self?.tasks[model] = nil
         }
@@ -283,15 +297,19 @@ actor SpeechService {
         guard let loaded, loaded.model == wanted, SpeechAudio.worthTranscribing(samples) else { return builtIn }
         // A long dictation takes longer to transcribe than a short command.
         let run = loaded.run, limit = timeout + Double(samples.count) / SpeechAudio.rate * 0.6
-        let heard: String? = await withTaskGroup(of: String?.self) { group in
-            group.addTask { try? await run(samples) }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(limit * 1e9))
-                return nil
+        // Not a task group: that waits for every child, and a stuck model doesn't answer to cancellation.
+        let once = Once()
+        let heard: String? = await withCheckedContinuation { c in
+            let work = Task {
+                let text = try? await run(samples)
+                if once.first() { c.resume(returning: text) }
             }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(limit * 1e9))
+                guard once.first() else { return }
+                work.cancel()
+                c.resume(returning: nil)
+            }
         }
         guard let clean = heard.map(SpeechAudio.clean), !clean.isEmpty else { return builtIn }
         return clean

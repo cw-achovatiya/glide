@@ -157,7 +157,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         if on {
-            do { try listener.start() } catch {
+            // While the microphone is in use for something else, listening starts when that ends.
+            let micBusy = listening || typing.busy || Speaker.shared.speaking
+            do { if !micBusy { try listener.start() } } catch {
                 Prefs.handsFree = false
                 ui.flash(error.localizedDescription, seconds: 6)
                 settings?.model.tick += 1
@@ -277,7 +279,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 verdict = await gate.judge(text, working: working)
             }
-            guard listener.running else { return }
+            // Not `listener.running`: the microphone also closes for a moment while Glide speaks.
+            guard Prefs.handsFree, Power.saved.assistantActive(), !typing.busy else { return }
             switch verdict {
             case .ignore: break
             case .act: run("(heard hands-free) " + text)
@@ -371,7 +374,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // With the microphone open, Glide would hear itself and take it for a request.
         Speaker.shared.onChange = { [weak self] speaking in
             guard let self else { return }
-            if speaking { self.listener.stop() } else if !self.listening { self.resumeHandsFree() }
+            if speaking { self.listener.stop(keepingPending: true) } else { self.resumeHandsFree() }
         }
         typing.onEnd = { [weak self] in self?.resumeHandsFree() }
         typing.setEnabled(Power.saved.dictationActive())
@@ -431,6 +434,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, let agent else {
             ui.restore(working: working)
+            return
+        }
+        guard Power.saved.assistantActive() else {
+            ui.restore(working: false)
+            ui.flash("Glide is off. ⌃⌥G turns it back on", seconds: 3)
             return
         }
         // A task and dictation must not both be typing.
@@ -554,7 +562,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ui.finishTask(text)
             // So the hands-free filter lets the answer to a question through.
             gate.glideSaid(text)
-            if !cancelledByUser, let line = Speaker.line(for: text, request: currentTask, acted: lastStep != nil, enabled: Prefs.speakReplies) {
+            // Never over an open microphone: the reply would end up in what is being said.
+            if !cancelledByUser, !listening, !typing.busy, let line = Speaker.line(for: text, request: currentTask, acted: lastStep != nil, enabled: Prefs.speakReplies) {
                 Speaker.shared.speak(line)
             }
         case .failed(let why):
@@ -681,13 +690,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 _ = register(shortcut)
                 if let picked { ui.flash("\(picked.label) is taken by another app. Kept \(shortcut.label).", seconds: 6) }
             }
+            // Switched off, Glide must not hold the keys.
+            if !Power.saved.assistantActive() { unregister() }
         }
     }
 
     @MainActor private func hotKeyDown() {
         guard holdTimer == nil, !listening, Power.saved.assistantActive() else { return }
         // Right Option is also the Option in ⌥Space.
-        typing.abandon()
+        typing.makeWay()
         Speaker.shared.stop()
         let busy = working
         Task { busy ? try? await desktop.start() : try? await desktop.followPointer() }
