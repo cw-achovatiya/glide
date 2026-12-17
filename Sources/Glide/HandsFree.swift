@@ -213,6 +213,10 @@ final class Gate {
         if provider == .antigravity { try startSession(p) }
     }
 
+    static func sessionParams(language: String) -> [String: Any] {
+        ["cwd": ACP.workspace, "mcpServers": [Any](), "_meta": ["antigravity": ["systemPrompt": ["append": gatePrompt(language: language)]]]]
+    }
+
     private func startSession(_ p: Process) throws {
         let timeout = DispatchWorkItem { p.terminate() }
         DispatchQueue.global().asyncAfter(deadline: .now() + 30, execute: timeout)
@@ -220,8 +224,7 @@ final class Gate {
         _ = send(ACP.request(1, "initialize", ["protocolVersion": 1, "clientCapabilities": [String: Any]()]))
         while let line = nextMessage() {
             if line["id"] as? Int == 1, line["result"] != nil {
-                _ = send(ACP.request(2, "session/new", ["cwd": ACP.workspace,
-                                                        "mcpServers": [Any](), "_meta": ["antigravity": ["systemPrompt": ["append": gatePrompt]]]]))
+                _ = send(ACP.request(2, "session/new", Self.sessionParams(language: Prefs.language)))
                 continue
             }
             guard line["id"] as? Int == 2 || line["id"] as? Int == 1, line["method"] == nil else { continue }
