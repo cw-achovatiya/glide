@@ -12,6 +12,8 @@ final class Voice {
     private var committed = ""
     private var lastSegment = ""
     private var waiter: CheckedContinuation<Void, Never>?
+    /// What was said, as audio, for the speech model picked in Settings.
+    private let audio = SpeechAudio()
 
     func start(onPartial: @escaping (String) -> Void) throws {
         cancel()
@@ -24,8 +26,11 @@ final class Voice {
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { throw GlideError("No microphone found") }
+        let audio = self.audio
+        audio.speechStarted()
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
             r.append(buffer)
+            audio.append(buffer)
             AudioLevel.report(buffer)
         }
         engine.prepare()
@@ -42,11 +47,13 @@ final class Voice {
         let (recognizer, r) = try prepare()
         let file = try AVAudioFile(forReading: url)
         listen(recognizer, r) { _ in }
+        audio.speechStarted()
         let rate = file.processingFormat.sampleRate
         while file.framePosition < file.length {
             guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(rate / 10)) else { break }
             try file.read(into: buffer)
             r.append(buffer)
+            audio.append(buffer)
             try await Task.sleep(nanoseconds: 100_000_000)
         }
         return await finish()
@@ -100,12 +107,14 @@ final class Voice {
             }
         }
         let heard = text
+        let samples = audio.take()
         cancel()
-        return heard
+        return await SpeechModelStore.shared.service.text(for: samples, builtIn: heard)
     }
 
     func cancel() {
         stopAudio()
+        _ = audio.take()
         task?.cancel()
         task = nil
         request = nil

@@ -275,6 +275,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @MainActor private func setUp() {
         ui = ScreenUI(desktop: desktop)
         voice = Voice()
+        SpeechModelStore.shared.warm()
         pointer = GlidePointer()
         desktop.pointer = pointer
         listener = Listener()

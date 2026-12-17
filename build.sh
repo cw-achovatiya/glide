@@ -9,6 +9,10 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp .build/release/Glide "$app/Contents/MacOS/Glide"
 cp Resources/AppIcon.icns "$app/Contents/Resources/"
+# Resource bundles of the Swift packages Glide uses.
+for bundle in .build/release/*.bundle; do
+  [ -e "$bundle" ] && cp -R "$bundle" "$app/Contents/Resources/"
+done
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

@@ -60,6 +60,12 @@ if let i = arguments.firstIndex(of: "--shot") {
         exit(ok ? 0 : 1)
     }
     app.run()
+} else if let i = arguments.firstIndex(of: "--eval-speech"), arguments.count > i + 1 {
+    app.setActivationPolicy(.prohibited)
+    Task { @MainActor in
+        exit(await runSpeechEval(folder: URL(fileURLWithPath: arguments[i + 1])) ? 0 : 1)
+    }
+    app.run()
 } else if let i = arguments.firstIndex(of: "--hear"), arguments.count > i + 1 {
     app.setActivationPolicy(.prohibited)
     Task { @MainActor in

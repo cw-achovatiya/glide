@@ -255,6 +255,10 @@ final class Listener {
 
     private var engine = AVAudioEngine()
     private let feed = Feed()
+    /// What is being said, as audio, for the speech model picked in Settings.
+    private let audio = SpeechAudio()
+    /// Utterances are handed over in the order they were said, even if one takes longer to transcribe.
+    private var handover: Task<Void, Never>?
     private var recognizer: SFSpeechRecognizer?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
@@ -301,6 +305,7 @@ final class Listener {
         request = nil
         feed.set(nil)
         stopEngine()
+        _ = audio.take()
     }
 
     /// Feeds an audio file through the hands-free path at real-time speed (`Glide --hear-stream <file>`).
@@ -317,15 +322,19 @@ final class Listener {
             guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: chunk) else { break }
             try file.read(into: buffer)
             feed.append(buffer)
+            audio.append(buffer)
             try await Task.sleep(nanoseconds: 100_000_000)
         }
         // Trailing silence, as a live microphone would deliver.
         for _ in 0..<35 {
             guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: chunk) else { break }
             buffer.frameLength = chunk
+            memset(buffer.floatChannelData![0], 0, Int(chunk) * MemoryLayout<Float>.size)
             feed.append(buffer)
+            audio.append(buffer)
             try await Task.sleep(nanoseconds: 100_000_000)
         }
+        await handover?.value
     }
 
     private func startEngine() throws {
@@ -333,9 +342,10 @@ final class Listener {
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { throw GlideError("No microphone found") }
-        let feed = self.feed
+        let feed = self.feed, audio = self.audio
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
             feed.append(buffer)
+            audio.append(buffer)
             AudioLevel.report(buffer)
         }
         engine.prepare()
@@ -384,6 +394,7 @@ final class Listener {
                     if full != self.partial {
                         self.partial = full
                         SpeechActivity.shared.heard()
+                        self.audio.speechStarted()
                         self.armSilence()
                     }
                     if segmentDone {
@@ -444,8 +455,16 @@ final class Listener {
         silence?.invalidate()
         early?.invalidate()
         let text = partial.trimmingCharacters(in: .whitespacesAndNewlines)
+        let samples = text.isEmpty ? [] : audio.take()
         renew()
-        if !text.isEmpty { onUtterance?(text) }
+        guard !text.isEmpty else { return }
+        let before = handover
+        handover = Task { @MainActor [weak self] in
+            await before?.value
+            let final = await SpeechModelStore.shared.service.text(for: samples, builtIn: text)
+            guard let self, self.running else { return }
+            self.onUtterance?(final)
+        }
     }
 }
 
