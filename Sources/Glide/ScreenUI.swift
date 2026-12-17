@@ -353,11 +353,26 @@ private func makePanel(radius: CGFloat) -> (KeyPanel, NSVisualEffectView) {
     glass.blendingMode = .behindWindow
     glass.state = .active
     glass.wantsLayer = true
-    glass.layer?.cornerRadius = radius
     glass.layer?.cornerCurve = .continuous
     glass.layer?.masksToBounds = true
+    round(glass, radius: radius)
     panel.contentView = glass
     return (panel, glass)
+}
+
+/// A layer's corner radius does not clip behind-window blur, or the window shadow; the mask image does.
+private func round(_ glass: NSVisualEffectView, radius: CGFloat) {
+    glass.layer?.cornerRadius = radius
+    let side = radius * 2 + 1
+    let mask = NSImage(size: NSSize(width: side, height: side), flipped: false) { rect in
+        NSColor.black.setFill()
+        NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+        return true
+    }
+    mask.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
+    mask.resizingMode = .stretch
+    glass.maskImage = mask
+    glass.window?.invalidateShadow()
 }
 
 private func fill(_ glass: NSView, with content: NSView) {
@@ -480,7 +495,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
             // Give the keyboard back to the app underneath before anything is typed.
             pill.orderOut(nil)
         }
-        (pill.contentView as? NSVisualEffectView)?.layer?.cornerRadius = target.height / 2
+        if let glass = pill.contentView as? NSVisualEffectView { round(glass, radius: target.height / 2) }
         if pill.isVisible {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = Look.reduceMotion ? 0 : 0.3
