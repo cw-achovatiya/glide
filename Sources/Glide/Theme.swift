@@ -51,12 +51,15 @@ extension NSWindow {
         }
         isOpaque = false
         backgroundColor = .clear
-        let blur = NSVisualEffectView(frame: content.bounds)
+        // The blur is the window's own content view and the SwiftUI view sits on it, never the other way round.
+        let blur = NSVisualEffectView(frame: content.frame)
         blur.material = material
         blur.blendingMode = .behindWindow
         blur.state = .followsWindowActiveState
-        blur.autoresizingMask = [.width, .height]
-        content.addSubview(blur, positioned: .below, relativeTo: nil)
+        contentView = blur
+        content.frame = blur.bounds
+        content.autoresizingMask = [.width, .height]
+        blur.addSubview(content)
     }
 }
 

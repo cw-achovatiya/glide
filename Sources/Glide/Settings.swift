@@ -780,8 +780,11 @@ final class SettingsWindow {
     func show(_ tab: SettingsTab) {
         model.tab = tab
         if window == nil {
-            let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(model: model)))
-            w.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
+            let size = NSRect(x: 0, y: 0, width: 760, height: 560)
+            let w = NSWindow(contentRect: size, styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView], backing: .buffered, defer: false)
+            let host = NSHostingView(rootView: SettingsView(model: model))
+            host.frame = size
+            w.contentView = host
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
             w.title = "Glide Settings"

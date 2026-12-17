@@ -420,8 +420,12 @@ final class ChatWindow: NSObject, NSWindowDelegate {
 
     func show() {
         if window == nil {
-            let w = NSWindow(contentViewController: NSHostingController(rootView: ChatView(log: .shared, send: send, newConversation: newConversation, setComplex: setComplex, voice: voice)))
-            w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+            let size = NSRect(x: 0, y: 0, width: 400, height: 560)
+            let w = NSWindow(contentRect: size, styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+            let host = NSHostingView(rootView: ChatView(log: .shared, send: send, newConversation: newConversation, setComplex: setComplex, voice: voice))
+            host.frame = size
+            w.contentView = host
+            w.contentMinSize = NSSize(width: 340, height: 360)
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
             w.title = "Glide Chat"

@@ -486,6 +486,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             applyPower()
         }
         if !Permission.allGranted { showSettings(.permissions) }
+        if CommandLine.arguments.contains("--settings") { showSettings(.general) }
         working = false
         improveTimer = Timer.scheduledTimer(withTimeInterval: 900, repeats: true) { [weak self] _ in
             self?.improveIfDue()
