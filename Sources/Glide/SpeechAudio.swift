@@ -1,0 +1,89 @@
+import AVFoundation
+import Foundation
+
+/// The audio of what is being said right now, as the 16 kHz mono samples the speech models take.
+/// Fed from the audio thread, read from the main one.
+final class SpeechAudio {
+    static let rate = 16_000.0
+    /// Kept from before the recogniser notices speech, so the first word is not clipped.
+    private static let leadIn = Int(rate * 3)
+    private static let longest = Int(rate * 120)
+    private static let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false)!
+
+    private let lock = NSLock()
+    private var samples: [Float] = []
+    private var speaking = false
+    private var converter: AVAudioConverter?
+
+    func append(_ buffer: AVAudioPCMBuffer) {
+        lock.withLock {
+            if converter?.inputFormat != buffer.format {
+                converter = AVAudioConverter(from: buffer.format, to: Self.format)
+            }
+            guard let converter else { return }
+            let capacity = AVAudioFrameCount(Double(buffer.frameLength) * Self.rate / buffer.format.sampleRate) + 1024
+            guard let out = AVAudioPCMBuffer(pcmFormat: Self.format, frameCapacity: capacity) else { return }
+            var given = false
+            var error: NSError?
+            converter.convert(to: out, error: &error) { _, status in
+                if given {
+                    status.pointee = .noDataNow
+                    return nil
+                }
+                given = true
+                status.pointee = .haveData
+                return buffer
+            }
+            guard error == nil, let data = out.floatChannelData?[0] else { return }
+            samples.append(contentsOf: UnsafeBufferPointer(start: data, count: Int(out.frameLength)))
+            let keep = speaking ? Self.longest : Self.leadIn
+            if samples.count > keep + Int(Self.rate) { samples.removeFirst(samples.count - keep) }
+        }
+    }
+
+    /// Call once words are arriving: from here the audio is kept whole.
+    func speechStarted() {
+        lock.withLock { speaking = true }
+    }
+
+    /// Everything since the last call, leaving nothing behind.
+    func take() -> [Float] {
+        lock.withLock {
+            flush()
+            defer {
+                samples = []
+                speaking = false
+            }
+            return samples
+        }
+    }
+
+    /// The converter holds back the newest few milliseconds, which are the end of the last word.
+    private func flush() {
+        guard let converter, let out = AVAudioPCMBuffer(pcmFormat: Self.format, frameCapacity: 8192) else { return }
+        var error: NSError?
+        converter.convert(to: out, error: &error) { _, status in
+            status.pointee = .endOfStream
+            return nil
+        }
+        if error == nil, let data = out.floatChannelData?[0] {
+            samples.append(contentsOf: UnsafeBufferPointer(start: data, count: Int(out.frameLength)))
+        }
+        converter.reset()
+    }
+
+    /// Silence makes speech models invent sentences, so audio with nothing in it is never sent to one.
+    static func worthTranscribing(_ samples: [Float]) -> Bool {
+        guard samples.count >= Int(rate * 0.3) else { return false }
+        var peak: Float = 0
+        for s in samples { peak = max(peak, abs(s)) }
+        return peak > 0.01
+    }
+
+    /// A model's output without the markers it uses for non-speech.
+    static func clean(_ text: String) -> String {
+        text.replacingOccurrences(of: #"\[[^\]]*\]|<\|[^|]*\|>|\((?:music|silence|inaudible|applause|laughter)\)"#,
+                                  with: " ", options: [.regularExpression, .caseInsensitive])
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+}
