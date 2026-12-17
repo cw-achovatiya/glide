@@ -29,7 +29,9 @@ protocol Desktop: AnyObject {
     func context() async -> String
 }
 
-let frameLongEdge = 1280.0
+let frameLongEdge = 1024.0
+/// Zoom keeps more detail than the frame: it is how small text gets read.
+let zoomLongEdge = 1280.0
 private let ciContext = CIContext()
 
 func jpeg(_ image: CIImage, quality: Double = 0.75) throws -> Data {
@@ -190,7 +192,7 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
             .intersection(image.extent)
         guard !rect.isEmpty else { throw GlideError("that region is outside the screen") }
         var crop = image.cropped(to: rect).transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
-        let fit = min(1, frameLongEdge / max(rect.width, rect.height))
+        let fit = min(1, zoomLongEdge / max(rect.width, rect.height))
         if fit < 1 { crop = crop.transformed(by: CGAffineTransform(scaleX: fit, y: fit)) }
         return try jpeg(crop, quality: 0.85)
     }
