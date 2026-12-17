@@ -344,9 +344,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             runInstant(command, otherwise: text)
             return
         }
+        if allowInstant, !working, let steps = Routines.shared.steps(for: text) {
+            replay(steps, otherwise: text)
+            return
+        }
         safety.begin(request: text)
         patience.start()
         if !working {
+            Routines.shared.begin(text)
             lastStep = nil
             stuckMessage = nil
             cancelledByUser = false
@@ -372,6 +377,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 try await Instant.run(command, on: desktop)
                 stopStreamWhenIdle()
             } catch {
+                run(text, allowInstant: false)
+            }
+        }
+    }
+
+    /// Does what this request has needed the last two times. If any step fails, the agent takes it from there.
+    @MainActor private func replay(_ steps: [Routines.Step], otherwise text: String) {
+        idleTimer?.invalidate()
+        if NSApp.isActive { NSApp.deactivate() }
+        ui.restore(working: false)
+        Task { @MainActor in
+            do {
+                try await desktop.followPointer()
+                _ = try await desktop.frame()
+                for step in steps {
+                    try await desktop.perform(step.action)
+                    await desktop.settle()
+                }
+                ui.flash("Done", seconds: 2)
+                stopStreamWhenIdle()
+            } catch {
+                Routines.shared.forget(text)
                 run(text, allowInstant: false)
             }
         }
@@ -403,6 +430,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @MainActor private func handle(_ event: AgentEvent) {
         var ending = ""
+        if case .finished(let text) = event {
+            Routines.shared.end(succeeded: !cancelledByUser && stuckMessage == nil && !text.hasSuffix("?"))
+        } else if case .failed = event {
+            Routines.shared.end(succeeded: false)
+        }
         switch event {
         case .working(let what):
             if working {

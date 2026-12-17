@@ -114,8 +114,10 @@ final class CarefulDesktop: Desktop {
             }
             let note = try await run(action)
             lock.withLock { failing = nil }
+            Routines.shared.performed(action, ok: true)
             ActionLog.shared.add(name, ok: true, since: start, note: note)
         } catch {
+            Routines.shared.performed(action, ok: false)
             if !(error is CancellationError) {
                 lock.withLock { failing = (exact, failing?.action == exact ? (failing?.times ?? 0) + 1 : 1) }
             }

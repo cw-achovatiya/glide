@@ -1,0 +1,114 @@
+import Foundation
+
+/// Requests that Glide has done the same short way more than once, replayed without asking the model.
+/// Only steps that go somewhere are ever replayed: opening things and harmless navigation keys.
+/// Nothing that types, clicks, submits, closes or deletes can become a routine.
+final class Routines {
+    enum Step: Codable, Equatable {
+        case open(String, app: String?)
+        case key(String)
+
+        init?(_ action: Action) {
+            switch action {
+            case let .open(target, app):
+                self = .open(target, app: app)
+            case let .key(combo, times) where times == 1 && Self.navigation.contains(combo.lowercased()):
+                self = .key(combo.lowercased())
+            default:
+                return nil
+            }
+        }
+
+        static let navigation: Set<String> = Set([
+            "cmd+t", "cmd+l", "cmd+r", "cmd+[", "cmd+]", "cmd+shift+[", "cmd+shift+]", "ctrl+tab", "ctrl+shift+tab",
+        ] + (1...9).map { "cmd+\($0)" })
+
+        var action: Action {
+            switch self {
+            case let .open(target, app): return .open(target, app: app)
+            case let .key(combo): return .key(combo, times: 1)
+            }
+        }
+    }
+
+    private struct Entry: Codable {
+        var steps: [Step]
+        var seen: Int
+    }
+
+    static let shared = Routines(url: Journal.home.appendingPathComponent("routines.json"))
+
+    private let url: URL
+    private let lock = NSLock()
+    private var recording: (key: String, steps: [Step], usable: Bool)?
+
+    init(url: URL) { self.url = url }
+
+    /// The request as a lookup key, or nil if what it means depends on the moment.
+    static func key(for request: String) -> String? {
+        let words = spokenText(request, limit: 1000).lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        let situational: Set<String> = [
+            "it", "this", "that", "these", "those", "here", "there", "again", "same", "one", "next", "previous", "last",
+            "current", "him", "her", "them", "back", "now", "today", "tomorrow", "yesterday", "latest", "new",
+        ]
+        guard words.count >= 2, words.count <= 12, !words.contains(where: situational.contains) else { return nil }
+        return words.joined(separator: " ")
+    }
+
+    func begin(_ request: String) {
+        lock.withLock { recording = Self.key(for: request).map { ($0, [], true) } }
+    }
+
+    func performed(_ action: Action, ok: Bool) {
+        lock.withLock {
+            guard recording != nil else { return }
+            if case .wait = action { return }
+            guard ok, let step = Step(action), recording!.steps.count < 4 else {
+                recording!.usable = false
+                return
+            }
+            recording!.steps.append(step)
+        }
+    }
+
+    /// Call when the task ends. It only counts if it finished cleanly.
+    func end(succeeded: Bool) {
+        lock.withLock {
+            defer { recording = nil }
+            guard succeeded, let r = recording, r.usable, !r.steps.isEmpty else { return }
+            var all = load()
+            if var entry = all[r.key], entry.steps == r.steps {
+                entry.seen += 1
+                all[r.key] = entry
+            } else {
+                guard all.count < 300 || all[r.key] != nil else { return }
+                all[r.key] = Entry(steps: r.steps, seen: 1)
+            }
+            guard let data = try? JSONEncoder().encode(all) else { return }
+            FileManager.default.createFile(atPath: url.path, contents: data, attributes: [.posixPermissions: 0o600])
+        }
+    }
+
+    /// The steps for a request that has gone the same way at least twice.
+    func steps(for request: String) -> [Step]? {
+        guard let key = Self.key(for: request) else { return nil }
+        return lock.withLock {
+            guard let entry = load()[key], entry.seen >= 2 else { return nil }
+            return entry.steps
+        }
+    }
+
+    func forget(_ request: String) {
+        guard let key = Self.key(for: request) else { return }
+        lock.withLock {
+            var all = load()
+            guard all.removeValue(forKey: key) != nil, let data = try? JSONEncoder().encode(all) else { return }
+            FileManager.default.createFile(atPath: url.path, contents: data, attributes: [.posixPermissions: 0o600])
+        }
+    }
+
+    private func load() -> [String: Entry] {
+        guard let data = try? Data(contentsOf: url) else { return [:] }
+        return (try? JSONDecoder().decode([String: Entry].self, from: data)) ?? [:]
+    }
+}
