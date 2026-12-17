@@ -195,12 +195,11 @@ struct Permission: Identifiable {
 }
 
 enum SettingsTab: String, CaseIterable, Identifiable {
-    case general = "General", voice = "Voice", models = "Models", brain = "Brain", displays = "Displays", activity = "Activity", learning = "Learning", permissions = "Permissions"
+    case general = "General", voice = "Voice", brain = "Brain", displays = "Displays", activity = "Activity", learning = "Learning", permissions = "Permissions"
     var id: String { rawValue }
     var icon: String {
         switch self {
         case .general: return "gearshape.fill"
-        case .models: return "square.and.arrow.down.fill"
         case .displays: return "display.2"
         case .brain: return "sparkles"
         case .voice: return "waveform"
@@ -300,6 +299,8 @@ struct SettingsView: View {
         .padding(.horizontal, 12)
         .padding(.top, 44)
         .frame(width: 190)
+        .frame(maxHeight: .infinity)
+        .background(.ultraThinMaterial)
     }
 
     @ViewBuilder private var content: some View {
@@ -308,7 +309,6 @@ struct SettingsView: View {
         case .displays: DisplaysSettings()
         case .brain: brain
         case .voice: voice
-        case .models: SpeechModelSections(store: .shared)
         case .activity: activity
         case .learning: learning
         case .permissions: permissions
@@ -545,7 +545,10 @@ struct SettingsView: View {
                 Text("Turn Glide off or on")
             }
             LabeledContent {
-                Keycap(text: "esc  esc")
+                HStack(spacing: 6) {
+                    Keycap(text: "⌃ ⌥ .")
+                    Keycap(text: "esc  esc")
+                }
             } label: {
                 Text("Stop what Glide is doing")
             }
@@ -685,6 +688,16 @@ struct SettingsView: View {
             }
         }
         Section("Language") {
+            Picker(selection: model.binding({ Prefs.language }, { Prefs.language = $0 })) {
+                ForEach(Self.languages, id: \.id) { Text($0.name).tag($0.id) }
+            } label: {
+                Text("I speak")
+                Text(SFSpeechRecognizer(locale: Locale(identifier: Prefs.language))?.supportsOnDeviceRecognition == true
+                     ? "Used to turn your voice into text, on this Mac."
+                     : "Used to turn your voice into text. This Mac can't do that for this language by itself, so what you say while holding the shortcut is sent to Apple.")
+            }
+        }
+        Section("Troubleshooting") {
             LabeledContent {
                 Button("Copy voice report") {
                     VoiceLog.copyReport()
@@ -697,15 +710,8 @@ struct SettingsView: View {
                 Text("Glide doesn't hear me")
                 Text("Try to talk to Glide, then copy this and send it to whoever is helping.")
             }
-            Picker(selection: model.binding({ Prefs.language }, { Prefs.language = $0 })) {
-                ForEach(Self.languages, id: \.id) { Text($0.name).tag($0.id) }
-            } label: {
-                Text("I speak")
-                Text(SFSpeechRecognizer(locale: Locale(identifier: Prefs.language))?.supportsOnDeviceRecognition == true
-                     ? "Used to turn your voice into text, on this Mac."
-                     : "Used to turn your voice into text. This Mac can't do that for this language by itself, so what you say while holding the shortcut is sent to Apple.")
-            }
         }
+        SpeechModelSections(store: .shared)
     }
 
     private static let languages: [(id: String, name: String)] = SFSpeechRecognizer.supportedLocales()
@@ -752,6 +758,7 @@ struct SettingsView: View {
 final class SettingsWindow {
     let model = SettingsModel()
     private var window: NSWindow?
+    var isVisible: Bool { window?.isVisible == true }
 
     func show(_ tab: SettingsTab) {
         model.tab = tab
@@ -763,6 +770,7 @@ final class SettingsWindow {
             w.title = "Glide Settings"
             w.isReleasedWhenClosed = false
             w.isMovableByWindowBackground = true
+            w.makeTranslucent(.underWindowBackground)
             w.center()
             window = w
         }

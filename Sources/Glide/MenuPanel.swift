@@ -38,6 +38,8 @@ final class MenuModel: ObservableObject {
     var newConversation: () -> Void = {}
     var openSettings: () -> Void = {}
     var quit: () -> Void = {}
+    var status: () -> String? = { nil }
+    var stop: () -> Void = {}
 }
 
 /// What opens from the menu bar, laid out like Control Center: tap a tile to switch that mode.
@@ -70,6 +72,17 @@ struct MenuPanel: View {
             }
             .padding(.horizontal, 6)
             .frame(height: 34)
+
+            if let status = model.status() {
+                HStack(spacing: 8) {
+                    Text(status).font(.system(size: 11.5)).lineLimit(1)
+                    Spacer()
+                    Button("Stop") { model.stop() }.controlSize(.small)
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 36)
+                .background(card(14))
+            }
 
             if !blocked.isEmpty { setup(blocked) }
 
@@ -186,7 +199,9 @@ struct MenuPanel: View {
     }
 
     private func card(_ radius: CGFloat) -> some View {
-        RoundedRectangle(cornerRadius: radius, style: .continuous).fill(Color.primary.opacity(0.07))
+        RoundedRectangle(cornerRadius: radius, style: .continuous).fill(.ultraThinMaterial)
+            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(Color.primary.opacity(0.04)))
+            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(Color.primary.opacity(0.10), lineWidth: 1))
     }
 
     private func tile(_ title: String, _ detail: String, icon: String, isOn: Bool, enabled: Bool, help: String,
@@ -213,6 +228,7 @@ struct MenuPanel: View {
         .disabled(!enabled)
         .help(help)
         .accessibilityValue(isOn ? "On" : "Off")
+        .accessibilityHint("Turns it on or off")
     }
 
     private func action(_ title: String, icon: String, enabled: Bool = true, action: @escaping () -> Void) -> some View {

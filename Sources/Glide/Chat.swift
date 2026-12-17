@@ -2,11 +2,11 @@ import AppKit
 import SwiftUI
 
 /// What has happened in the current session: each request, the steps Glide took for it, and how it ended.
-/// Kept in memory only, and cleared by "New conversation".
+/// The shared log is saved to disk so a restart keeps the chat; "New conversation" clears it.
 @MainActor
 final class ChatLog: ObservableObject {
-    struct Turn: Identifiable, Equatable {
-        enum Outcome: Equatable {
+    struct Turn: Identifiable, Equatable, Codable {
+        enum Outcome: Equatable, Codable {
             case working, replied(String), failed(String)
         }
         let id = UUID()
@@ -14,16 +14,51 @@ final class ChatLog: ObservableObject {
         let spoken: Bool
         var steps: [Step] = []
         var outcome = Outcome.working
+
+        private enum CodingKeys: String, CodingKey { case request, spoken, steps, outcome }
     }
 
-    struct Step: Equatable {
+    struct Step: Equatable, Codable {
         let text: String
         /// Written by Glide to the user, as opposed to something it did.
         let said: Bool
     }
 
-    static let shared = ChatLog()
-    @Published private(set) var turns: [Turn] = []
+    static let shared = ChatLog(persistent: true)
+    @Published private(set) var turns: [Turn] = [] {
+        didSet { save() }
+    }
+
+    private static let keep = 100
+    private let persistent: Bool
+    private var saving: Task<Void, Never>?
+    private static var file: URL { Journal.home.appendingPathComponent("chat.json") }
+
+    init(persistent: Bool = false) {
+        self.persistent = persistent
+        guard persistent, let data = try? Data(contentsOf: Self.file),
+              var saved = try? JSONDecoder().decode([Turn].self, from: data) else { return }
+        // The task did not survive the restart.
+        for i in saved.indices where saved[i].outcome == .working { saved[i].outcome = .replied("Interrupted") }
+        turns = Array(saved.suffix(Self.keep))
+    }
+
+    private func save() {
+        guard persistent else { return }
+        saving?.cancel()
+        let snapshot = Array(turns.suffix(Self.keep))
+        saving = Task { [snapshot] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
+            let url = Self.file
+            if snapshot.isEmpty {
+                try? FileManager.default.removeItem(at: url)
+            } else if let data = try? JSONEncoder().encode(snapshot) {
+                try? FileManager.default.createDirectory(at: Journal.home, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+    }
 
     func asked(_ request: String) {
         let text = spokenText(request, limit: 4000)
@@ -72,6 +107,7 @@ struct ChatView: View {
     var setComplex: (Bool) -> Void = { _ in }
     @ObservedObject var voice: ChatVoice
     @StateObject private var draft = Draft()
+    @State private var confirmingClear = false
     @AppStorage(Theme.key) private var theme = Theme.standard
     @AppStorage("complexMode") private var complex = false
 
@@ -92,7 +128,7 @@ struct ChatView: View {
                 .help("Complex is for long jobs: a stronger model, file access, and you can guide it as it works")
                 HStack {
                     Spacer()
-                    Button(action: newConversation) {
+                    Button(action: { if log.turns.count > 1 { confirmingClear = true } else { newConversation() } }) {
                         Image(systemName: "square.and.pencil")
                             .font(.system(size: 13, weight: .medium))
                             .frame(width: 30, height: 30)
@@ -131,7 +167,7 @@ struct ChatView: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 26) {
                             ForEach(log.turns) { turn in
-                                TurnView(turn: turn).id(turn.id)
+                                TurnView(turn: turn, retry: { _ = send(turn.request) }).id(turn.id)
                             }
                             Color.clear.frame(height: 1).id("end")
                         }
@@ -139,13 +175,18 @@ struct ChatView: View {
                         .padding(.vertical, 10)
                     }
                     .onAppear { proxy.scrollTo("end") }
-                    .onChange(of: log.turns) { proxy.scrollTo("end") }
+                    // Only a new request pulls the view down, so scrolling up to read is not undone by every step.
+                    .onChange(of: log.turns.count) { proxy.scrollTo("end") }
                 }
             }
             if voice.on { voiceBar } else { composer }
         }
         .frame(minWidth: 340, minHeight: 360)
         .tint(theme.accent ?? .gray)
+        .confirmationDialog("Clear this conversation?", isPresented: $confirmingClear, titleVisibility: .visible) {
+            Button("Clear", role: .destructive) { newConversation() }
+            Button("Cancel", role: .cancel) {}
+        }
     }
 
     private var voiceBar: some View {
@@ -259,6 +300,7 @@ struct ChatView: View {
 
 private struct TurnView: View {
     let turn: ChatLog.Turn
+    var retry: () -> Void
     @AppStorage(Theme.key) private var theme = Theme.standard
 
     var body: some View {
@@ -315,12 +357,15 @@ private struct TurnView: View {
                     .padding(.horizontal, 4)
                     .frame(maxWidth: .infinity, alignment: .leading)
             case .failed(let why):
-                Label(why, systemImage: "exclamationmark.circle").font(.system(size: 12.5)).foregroundStyle(.red)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(why, systemImage: "exclamationmark.circle").font(.system(size: 12.5)).foregroundStyle(.red)
+                        .textSelection(.enabled)
+                    Button("Try again", action: retry).controlSize(.small)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
         }
     }
@@ -385,6 +430,7 @@ final class ChatWindow: NSObject, NSWindowDelegate {
             w.setContentSize(NSSize(width: 400, height: 560))
             w.center()
             w.setFrameAutosaveName("GlideChat")
+            w.makeTranslucent(.underWindowBackground)
             window = w
         }
         NSApp.activate(ignoringOtherApps: true)

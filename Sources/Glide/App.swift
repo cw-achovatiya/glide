@@ -1,6 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 import SwiftUI
+import UserNotifications
 
 private struct Shortcut {
     let code: UInt32
@@ -57,6 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settings: SettingsWindow?
     private var hotKey: EventHotKeyRef?
     private var powerKey: EventHotKeyRef?
+    private var stopKey: EventHotKeyRef?
     private var pauseTimer: Timer?
     private var holdTimer: Timer?
     private var releaseTimer: Timer?
@@ -75,6 +77,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var chatVoice: ChatVoice?
     private var working = false {
         didSet {
+            if working != oldValue, statusItem != nil, listener != nil { MainActor.assumeIsolated { updateIcon() } }
             // Tells the self-improver not to restart Glide in the middle of a task.
             let marker = Journal.home.appendingPathComponent("busy")
             if working {
@@ -287,7 +290,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor private func updateIcon() {
         let power = Power.saved
         let on = power.assistantActive() || power.dictationActive()
-        let symbol = listener.running ? "paperplane.circle.fill" : (on ? "paperplane.fill" : "paperplane")
+        let symbol = working ? "ellipsis.circle.fill" : (listener.running ? "paperplane.circle.fill" : (on ? "paperplane.fill" : "paperplane"))
         statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: on ? "Glide" : "Glide, off")
         statusItem.button?.appearsDisabled = !on
     }
@@ -523,11 +526,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // A request that fell through from a shortcut is already in the chat.
         if allowInstant { ChatLog.shared.asked(text) }
-        if allowInstant, !working, !ComplexMode.on, let command = Instant.match(text) {
+        if allowInstant, !working, let command = Instant.match(text) {
             runInstant(command, otherwise: text)
             return
         }
-        if allowInstant, !working, !ComplexMode.on, let steps = Routines.shared.steps(for: text) {
+        if allowInstant, !working, let steps = Routines.shared.steps(for: text) {
             replay(steps, otherwise: text)
             return
         }
@@ -627,6 +630,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// A question, or a long job, finished while the user was in another app: the card may have been missed.
+    @MainActor private func notifyIfMissed(_ text: String) {
+        let reply = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !reply.isEmpty, !cancelledByUser, !NSApp.isActive, Bundle.main.bundleIdentifier != nil,
+              reply.hasSuffix("?") || Date().timeIntervalSince(taskBegan) > 20 else { return }
+        let center = UNUserNotificationCenter.current()
+        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            guard granted else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "Glide"
+            content.body = String(reply.prefix(140))
+            center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+        }
+    }
+
     @MainActor private func handle(_ event: AgentEvent) {
         var ending = ""
         if case .finished(let text) = event {
@@ -654,6 +672,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             pointer.hide()
             // The docked chat already shows the reply; a card on top of it would say it twice.
             ui.finishTask(ComplexMode.on && chat?.isVisible == true ? "" : text)
+            notifyIfMissed(text)
             // So the hands-free filter lets the answer to a question through.
             gate.glideSaid(text)
             // Never over an open microphone: the reply would end up in what is being said.
@@ -712,9 +731,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
                               nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
             let power = id.id == 2
+            let stop = id.id == 3
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    if power {
+                    if stop {
+                        if pressed, delegate.working { delegate.stopTask(by: "shortcut") }
+                    } else if power {
                         if pressed { delegate.setPower(Power.saved.toggledAll()) }
                     } else if pressed {
                         delegate.hotKeyDown()
@@ -727,6 +749,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }, 2, &specs, me, nil)
         RegisterEventHotKey(UInt32(kVK_ANSI_G), UInt32(controlKey | optionKey), EventHotKeyID(signature: 0x474C4944, id: 2),
                             GetApplicationEventTarget(), 0, &powerKey)
+        RegisterEventHotKey(UInt32(kVK_ANSI_Period), UInt32(controlKey | optionKey), EventHotKeyID(signature: 0x474C4944, id: 3),
+                            GetApplicationEventTarget(), 0, &stopKey)
         guard Power.saved.assistantActive() else { return }
         if !register(shortcut) {
             DispatchQueue.main.async {
@@ -952,6 +976,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menuModel.newConversation = closing { $0.newConversation() }
         menuModel.openSettings = closing { $0.showSettings(.general) }
         menuModel.quit = closing { _ in NSApp.terminate(nil) }
+        menuModel.stop = closing { $0.stopTask(by: "menu") }
+        menuModel.status = { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.working, let task = self.currentTask else { return nil }
+                return "Working on: " + String(task.prefix(40))
+            }
+        }
 
         // An accessory app has no Edit menu, and without one ⌘V and ⌘A do nothing in the input field.
         let main = NSMenu()
@@ -979,6 +1010,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             p.contentViewController = host
             popover = p
             NSApp.activate(ignoringOtherApps: true)
+            // Hand the keyboard back to the app the user came from once the menu closes.
+            NotificationCenter.default.addObserver(forName: NSPopover.didCloseNotification, object: p, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, NSApp.isActive, self.chat?.isVisible != true, self.settings?.isVisible != true else { return }
+                    NSApp.deactivate()
+                }
+            }
             p.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             p.contentViewController?.view.window?.makeKey()
         }

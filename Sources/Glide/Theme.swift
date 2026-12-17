@@ -24,9 +24,40 @@ enum Theme: String, CaseIterable, Identifiable {
         }
     }
 
+    /// The saved theme, for AppKit code that cannot use @AppStorage.
+    static var current: Theme { UserDefaults.standard.string(forKey: key).flatMap(Theme.init(rawValue:)) ?? standard }
+
+    /// Bright and dark ends of the theme's gradient (pointer, waveform, primary buttons). Graphite is white to grey.
+    var light: NSColor { shade(white: 0.95, mix: .white, by: 0.35) }
+    var deep: NSColor { shade(white: 0.40, mix: .black, by: 0.30) }
+
+    private func shade(white: CGFloat, mix: NSColor, by fraction: CGFloat) -> NSColor {
+        guard let accent, let base = NSColor(accent).usingColorSpace(.sRGB) else { return NSColor(white: white, alpha: 1) }
+        return base.blended(withFraction: fraction, of: mix) ?? base
+    }
+
     var ink: Color { accent ?? .primary }
     /// What reads on top of `ink`.
     var onInk: Color { accent == nil ? Color(nsColor: .windowBackgroundColor) : .white }
+}
+
+extension NSWindow {
+    /// Frosted window: a blur behind the content, or the plain window colour under Reduce Transparency.
+    func makeTranslucent(_ material: NSVisualEffectView.Material) {
+        guard let content = contentView else { return }
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+            backgroundColor = .windowBackgroundColor
+            return
+        }
+        isOpaque = false
+        backgroundColor = .clear
+        let blur = NSVisualEffectView(frame: content.bounds)
+        blur.material = material
+        blur.blendingMode = .behindWindow
+        blur.state = .followsWindowActiveState
+        blur.autoresizingMask = [.width, .height]
+        content.addSubview(blur, positioned: .below, relativeTo: nil)
+    }
 }
 
 /// A switch in the current theme's colour.

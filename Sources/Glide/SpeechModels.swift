@@ -3,7 +3,7 @@ import Foundation
 @preconcurrency import WhisperKit
 
 /// What turns speech into text, and text into speech. `apple` and `systemVoice` are built into macOS;
-/// the others are downloaded in Settings > Models.
+/// the others are downloaded in Settings > Voice.
 enum SpeechModel: String, CaseIterable, Identifiable {
     case apple, whisperSmall, whisperTurbo, parakeet
     case systemVoice, kokoro

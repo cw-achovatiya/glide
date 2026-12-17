@@ -140,7 +140,7 @@ final class Voice {
         }
         if !dictationOn { return "Dictation is off on this Mac. Turn it on in System Settings > Keyboard" }
         if let failure, !failure.localizedCaseInsensitiveContains("no speech") {
-            return "Your Mac couldn't turn that into text (\(failure)). Downloading a model in Settings > Models usually fixes this"
+            return "Your Mac couldn't turn that into text (\(failure)). Downloading a model in Settings > Voice usually fixes this"
         }
         return "I didn't catch that"
     }

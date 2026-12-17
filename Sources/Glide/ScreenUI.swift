@@ -4,9 +4,11 @@ import SwiftUI
 // MARK: Visual system
 
 enum Look {
-    static let tealLight = Color(red: 0x5C / 255, green: 0xD6 / 255, blue: 0xDE / 255)
-    static let tealDeep = Color(red: 0x12 / 255, green: 0x85 / 255, blue: 0x9F / 255)
-    static let accent = LinearGradient(colors: [tealLight, tealDeep], startPoint: .top, endPoint: .bottom)
+    /// The saved theme's bright and dark ends, read each time so a change shows on the next draw.
+    static var light: Color { Color(nsColor: Theme.current.light) }
+    static var deep: Color { Color(nsColor: Theme.current.deep) }
+    static var accent: LinearGradient { LinearGradient(colors: [light, deep], startPoint: .top, endPoint: .bottom) }
+    static var reduceTransparency: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency }
     static let ink = Color.white.opacity(0.92)
     static let muted = Color.white.opacity(0.56)
     static var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
@@ -17,9 +19,11 @@ private struct Chrome: ViewModifier {
     let radius: CGFloat
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let solid = Look.reduceTransparency
         content
-            .background(shape.fill(Color(red: 0.07, green: 0.08, blue: 0.09).opacity(0.62)))
-            .overlay(shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.18), .white.opacity(0.06)], startPoint: .top, endPoint: .bottom), lineWidth: 1))
+            .background(shape.fill(Color(red: 0.07, green: 0.08, blue: 0.09).opacity(solid ? 0.96 : 0.28)))
+            .background(shape.fill(LinearGradient(colors: [.white.opacity(solid ? 0 : 0.10), .clear], startPoint: .top, endPoint: .center)))
+            .overlay(shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.34), .white.opacity(0.07)], startPoint: .top, endPoint: .bottom), lineWidth: 1))
             .clipShape(shape)
     }
 }
@@ -34,7 +38,7 @@ struct Orb: View {
     var body: some View {
         Circle().fill(Look.accent)
             .frame(width: size, height: size)
-            .shadow(color: Look.tealLight.opacity(0.55), radius: 5)
+            .shadow(color: Look.light.opacity(0.55), radius: 5)
     }
 }
 
@@ -70,7 +74,7 @@ struct Waveform: View {
                     let h = max(barWidth, size.height * CGFloat(min(fraction, 1)))
                     let rect = CGRect(x: CGFloat(i) * (barWidth + gap), y: (size.height - h) / 2, width: barWidth, height: h)
                     g.fill(Path(roundedRect: rect, cornerRadius: barWidth / 2),
-                           with: .linearGradient(Gradient(colors: [Look.tealLight, Look.tealDeep]),
+                           with: .linearGradient(Gradient(colors: [Look.light, Look.deep]),
                                                  startPoint: CGPoint(x: 0, y: rect.minY), endPoint: CGPoint(x: 0, y: rect.maxY)))
                 }
             }
@@ -87,7 +91,7 @@ struct Spinner: View {
             ZStack {
                 Circle().stroke(Color.white.opacity(0.1), lineWidth: 2)
                 Circle().trim(from: 0, to: 0.7)
-                    .stroke(AngularGradient(colors: [Look.tealDeep.opacity(0), Look.tealLight], center: .center, startAngle: .zero, endAngle: .degrees(252)),
+                    .stroke(AngularGradient(colors: [Look.deep.opacity(0), Look.light], center: .center, startAngle: .zero, endAngle: .degrees(252)),
                             style: StrokeStyle(lineWidth: 2, lineCap: .round))
                     .rotationEffect(.degrees(Look.reduceMotion ? -90 : turn * 360))
             }
@@ -190,7 +194,7 @@ private struct StopButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hover.on = $0 }
-        .help("Stop (Esc twice)")
+        .help("Stop (Esc twice, or ⌃⌥.)")
         .accessibilityLabel("Stop")
     }
 }
@@ -280,10 +284,10 @@ struct ConfirmBody: View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: "hand.raised.fill")
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(Look.tealLight)
+                .foregroundStyle(Look.light)
                 .frame(width: 30, height: 30)
-                .background(Circle().fill(Look.tealDeep.opacity(0.28)))
-                .overlay(Circle().strokeBorder(Look.tealLight.opacity(0.25), lineWidth: 1))
+                .background(Circle().fill(Look.deep.opacity(0.28)))
+                .overlay(Circle().strokeBorder(Look.light.opacity(0.25), lineWidth: 1))
             Self.summaryText(summary)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, 5)
@@ -323,7 +327,7 @@ final class GlideButton: NSButton {
         let shape = NSBezierPath(roundedRect: rect, xRadius: 9, yRadius: 9)
         if primary {
             let dim: CGFloat = isHighlighted ? 0.85 : (hovering ? 1.08 : 1)
-            NSGradient(colors: [teal(0x5C, 0xD6, 0xDE, dim), teal(0x12, 0x85, 0x9F, dim)])?.draw(in: shape, angle: -90)
+            NSGradient(colors: [shade(Theme.current.light, dim), shade(Theme.current.deep, dim)])?.draw(in: shape, angle: -90)
             NSColor.white.withAlphaComponent(0.22).setStroke()
         } else {
             NSColor.white.withAlphaComponent(isHighlighted ? 0.16 : (hovering ? 0.13 : 0.08)).setFill()
@@ -338,8 +342,9 @@ final class GlideButton: NSButton {
         label.draw(at: NSPoint(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2))
     }
 
-    private func teal(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ k: CGFloat) -> NSColor {
-        NSColor(red: min(1, r / 255 * k), green: min(1, g / 255 * k), blue: min(1, b / 255 * k), alpha: 1)
+    private func shade(_ color: NSColor, _ k: CGFloat) -> NSColor {
+        let c = color.usingColorSpace(.sRGB) ?? color
+        return NSColor(red: min(1, c.redComponent * k), green: min(1, c.greenComponent * k), blue: min(1, c.blueComponent * k), alpha: 1)
     }
 }
 
@@ -356,7 +361,9 @@ private final class KeyPanel: NSPanel {
     override var canBecomeKey: Bool { wantsKey }
 }
 
-private func makePanel(radius: CGFloat) -> (KeyPanel, NSVisualEffectView) {
+/// Returns the panel and the view to put content in. macOS 26 uses real glass, older systems a blur,
+/// and Reduce Transparency a solid fill.
+private func makePanel(radius: CGFloat) -> (KeyPanel, NSView) {
     let panel = KeyPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     panel.level = .statusBar
     panel.isOpaque = false
@@ -365,21 +372,43 @@ private func makePanel(radius: CGFloat) -> (KeyPanel, NSVisualEffectView) {
     panel.hidesOnDeactivate = false
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
     panel.appearance = NSAppearance(named: .vibrantDark)
-    let glass = NSVisualEffectView()
-    glass.material = .hudWindow
-    glass.blendingMode = .behindWindow
-    glass.state = .active
-    glass.wantsLayer = true
-    glass.layer?.cornerCurve = .continuous
-    glass.layer?.masksToBounds = true
-    round(glass, radius: radius)
-    panel.contentView = glass
-    return (panel, glass)
+    let host: NSView
+    if Look.reduceTransparency {
+        host = NSView()
+        host.wantsLayer = true
+        host.layer?.backgroundColor = NSColor(red: 0.07, green: 0.08, blue: 0.09, alpha: 0.96).cgColor
+        panel.contentView = host
+    } else if #available(macOS 26, *) {
+        let glass = NSGlassEffectView()
+        glass.tintColor = NSColor.black.withAlphaComponent(0.12)
+        host = NSView()
+        glass.contentView = host
+        panel.contentView = glass
+    } else {
+        let blur = NSVisualEffectView()
+        blur.material = .hudWindow
+        blur.blendingMode = .behindWindow
+        blur.state = .active
+        host = blur
+        panel.contentView = blur
+    }
+    host.wantsLayer = true
+    host.layer?.cornerCurve = .continuous
+    host.layer?.masksToBounds = true
+    round(panel.contentView, radius: radius)
+    return (panel, host)
 }
 
 /// A layer's corner radius does not clip behind-window blur, or the window shadow; the mask image does.
-private func round(_ glass: NSVisualEffectView, radius: CGFloat) {
-    glass.layer?.cornerRadius = radius
+private func round(_ view: NSView?, radius: CGFloat) {
+    guard let view else { return }
+    if #available(macOS 26, *), let glass = view as? NSGlassEffectView {
+        glass.cornerRadius = radius
+        glass.window?.invalidateShadow()
+        return
+    }
+    view.layer?.cornerRadius = radius
+    guard let glass = view as? NSVisualEffectView else { return }
     let side = radius * 2 + 1
     let mask = NSImage(size: NSSize(width: side, height: side), flipped: false) { rect in
         NSColor.black.setFill()
@@ -453,6 +482,8 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     private var flashTimer: Timer?
     private var shownThisTask = false
     private var isWorking = false
+    /// Text left in the bar when it was closed with Esc; kept until it is sent.
+    private var draft = ""
     private var passThrough = false
     /// Bumped on every show or hide, so a stale fade-out never hides a newer state.
     private var generation = 0
@@ -514,7 +545,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
             // Give the keyboard back to the app underneath before anything is typed.
             pill.orderOut(nil)
         }
-        if let glass = pill.contentView as? NSVisualEffectView { round(glass, radius: target.height / 2) }
+        round(pill.contentView, radius: target.height / 2)
         if pill.isVisible {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = Look.reduceMotion ? 0 : 0.3
@@ -532,7 +563,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         if input {
             pill.makeKey()
             pill.makeFirstResponder(field)
-            (field.currentEditor() as? NSTextView)?.insertionPointColor = NSColor(red: 0x5C / 255, green: 0xD6 / 255, blue: 0xDE / 255, alpha: 1)
+            (field.currentEditor() as? NSTextView)?.insertionPointColor = Theme.current.light
         }
     }
 
@@ -556,7 +587,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     }
 
     func showInput() {
-        field.stringValue = ""
+        field.stringValue = draft
         setPlaceholder(isWorking ? "Add or change something" : "What should I do?")
         present(.input, input: true)
     }
@@ -630,7 +661,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         } else if text.hasSuffix("?") || (!shownThisTask && text.count > 70) {
             // A question stays up as a card: a four-second flash is gone before it can be answered.
             hide()
-            showCard(text)
+            showCard(text, persistent: text.hasSuffix("?"))
         } else {
             flash(text, seconds: 4)
         }
@@ -653,10 +684,12 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         switch selector {
         case #selector(NSResponder.insertNewline(_:)):
             let text = field.stringValue
+            draft = ""
             leaveInput()
             onSubmit?(text)
             return true
         case #selector(NSResponder.cancelOperation(_:)):
+            draft = field.stringValue
             leaveInput()
             if isWorking { restore(working: true) } else if handsFree { showResting() }
             return true
@@ -680,7 +713,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         return (view, size)
     }
 
-    func showCard(_ text: String) {
+    func showCard(_ text: String, persistent: Bool = false) {
         cardTimer?.invalidate()
         card?.orderOut(nil)
         let (panel, glass) = makePanel(radius: 18)
@@ -691,7 +724,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         panel.ignoresMouseEvents = passThrough
         fadeIn(panel, to: panel.frame)
         card = panel
-        scheduleCardDismiss(after: max(10, Double(text.count) / 9))
+        if !persistent { scheduleCardDismiss(after: max(10, Double(text.count) / 9)) }
     }
 
     private func scheduleCardDismiss(after seconds: Double) {
@@ -735,7 +768,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         window.backgroundColor = .clear
         window.ignoresMouseEvents = true
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        let teal = NSColor(red: 0x5C / 255, green: 0xD6 / 255, blue: 0xDE / 255, alpha: 1)
+        let teal = Theme.current.light
         let view = NSView(frame: NSRect(origin: .zero, size: frame.size))
         view.wantsLayer = true
         let ring = NSView(frame: NSRect(x: 0, y: labelHeight, width: box.width, height: box.height).insetBy(dx: 4, dy: 4))
@@ -758,7 +791,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
             // A text field draws from the top of its frame, so it is centred inside the pill at its own height.
             let pill = NSView(frame: NSRect(x: 4, y: 4, width: min(tag.frame.width, frame.width - 4), height: 22))
             pill.wantsLayer = true
-            pill.layer?.backgroundColor = NSColor(red: 0x12 / 255, green: 0x85 / 255, blue: 0x9F / 255, alpha: 1).cgColor
+            pill.layer?.backgroundColor = Theme.current.deep.cgColor
             pill.layer?.cornerRadius = 11
             pill.layer?.cornerCurve = .continuous
             tag.frame = NSRect(x: 0, y: (pill.frame.height - tag.frame.height) / 2, width: pill.frame.width, height: tag.frame.height)

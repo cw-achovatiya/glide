@@ -91,8 +91,8 @@ final class GlidePointer {
         })
     }
 
-    private static let light = NSColor(red: 0x5C / 255, green: 0xD6 / 255, blue: 0xDE / 255, alpha: 1)
-    private static let deep = NSColor(red: 0x12 / 255, green: 0x85 / 255, blue: 0x9F / 255, alpha: 1)
+    private static var light: NSColor { Theme.current.light }
+    private static var deep: NSColor { Theme.current.deep }
 
     private static func origin(for point: CGPoint) -> NSPoint {
         let height = NSScreen.screens.first?.frame.height ?? 0
@@ -168,7 +168,7 @@ final class GlidePointer {
         arrow.shadowOffset = CGSize(width: 0, height: -1)
         root.addSublayer(arrow)
 
-        chip.backgroundColor = NSColor(red: 0.04, green: 0.36, blue: 0.45, alpha: 0.94).cgColor
+        chip.backgroundColor = (Theme.current.deep.blended(withFraction: 0.3, of: .black) ?? Theme.current.deep).withAlphaComponent(0.94).cgColor
         chip.cornerRadius = 12
         chip.borderWidth = 1
         chip.borderColor = NSColor.white.withAlphaComponent(0.2).cgColor
