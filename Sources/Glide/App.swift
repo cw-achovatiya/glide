@@ -85,6 +85,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastStep: String?
     /// Set when a task is stopped for taking too long; shown instead of "Stopped."
     private var stuckMessage: String?
+    private var currentTask: String?
+    private var taskBegan = Date()
+    private var requests = TaskQueue()
+    private var cancelledByUser = false
 
     @MainActor private func giveUpIfStuck() {
         guard working, stuckMessage == nil, patience.shouldGiveUp else { return }
@@ -145,6 +149,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             switch verdict {
             case .ignore: break
             case .act: run("(heard hands-free) " + text)
+            case .next:
+                // The task may have ended while this was being judged.
+                guard working else { return run("(heard hands-free) " + text) }
+                requests.add("(heard hands-free) " + text)
+                ui.showCard("Got it. I'll do this next: \(spokenText(text))")
+            case .status:
+                guard working, let task = currentTask else { return run("(heard hands-free) " + text) }
+                ui.showCard(statusReply(task: task, step: lastStep, seconds: Int(Date().timeIntervalSince(taskBegan)), queued: requests.count))
             case .stop: if working { stopTask(by: "voice") }
             case .exit: setHandsFree(false)
             }
@@ -272,6 +284,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !working {
             lastStep = nil
             stuckMessage = nil
+            cancelledByUser = false
+            currentTask = text
+            taskBegan = Date()
+            gate.workingOn(text)
         }
         idleTimer?.invalidate()
         if !working { ui.beginTask() }
@@ -311,11 +327,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         safety.halt()
+        // Stopping by hand means "leave it"; a task that got stuck says nothing about the requests behind it.
+        if reason != "stuck" {
+            cancelledByUser = true
+            requests.clear()
+        }
         ui.showWorking("Stopping")
         agent?.stop(by: reason)
     }
 
     @MainActor private func handle(_ event: AgentEvent) {
+        var ending = ""
         switch event {
         case .working(let what):
             if working {
@@ -327,6 +349,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .finished(let text):
             let text = stuckMessage ?? text
             stuckMessage = nil
+            ending = text
             pointer.hide()
             ui.finishTask(text)
             // So the hands-free filter lets the answer to a question through.
@@ -339,9 +362,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ui.hide()
         }
         working = false
+        currentTask = nil
+        gate.workingOn(nil)
         patience.end()
         safety.end()
         stopStreamWhenIdle()
+        if !cancelledByUser, let request = requests.next(after: ending) {
+            // A beat, so the result of the last task can be read before the next one takes over the bar.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if self.working { self.requests.add(request) } else { self.run(request) }
+                }
+            }
+        }
     }
 
     // MARK: Hotkey: tap to type, hold to talk
@@ -544,6 +578,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ui.cancelConfirm()
             agent?.reset()
             safety?.end()
+            requests.clear()
+            currentTask = nil
+            gate.workingOn(nil)
+            patience.end()
             working = false
             pointer.hide()
             ui.hide()

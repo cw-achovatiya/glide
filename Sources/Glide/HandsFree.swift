@@ -3,6 +3,8 @@ import Speech
 
 enum Verdict: String {
     case act = "ACT", ignore = "IGNORE", stop = "STOP", exit = "EXIT"
+    /// Only while a task is running: a separate request for afterwards, or a question about the task.
+    case next = "NEXT", status = "STATUS"
 }
 
 func gatePrompt(language: String) -> String {
@@ -20,6 +22,11 @@ func gatePrompt(language: String) -> String {
     him"\(hindi ? #", "gmail kholo""# : "")), even if some words are garbled ("open the cal ender"), or it continues or corrects a request that was \
     just acted on ("no the second one", "and make it shorter"), or it answers a question Glide just asked ("the agent").
     STOP - they want the running task cancelled ("stop", "wait cancel that"\(hindi ? #", "ruk jao""# : "")). Only when Glide is working.
+    NEXT - only when Glide is working: a request for Glide that is a different job from the task it is working on, so it \
+    should wait its turn (working on a flight search: "also check if I have any unread mail"). If it changes, narrows, adds a \
+    detail to or corrects the running task ("make it Friday instead", "no, the cheaper one"), that is ACT.
+    STATUS - only when Glide is working: they are asking Glide about its own progress and want an answer, not an action \
+    ("what are you doing", "are you stuck", "is it done yet", "why is it taking so long"\(hindi ? #", "kya kar rahe ho""# : "")).
     EXIT - they want Glide to stop listening altogether ("that's all Glide", "stop listening", "you can go now").
     IGNORE - anything else: conversation with a person ("I'll call you back", "can you send me the file\(hindi ? " bhai" : "")"), narration, \
     fragments, filler, media audio, musing ("I should clean my desktop someday").
@@ -38,7 +45,13 @@ final class Gate {
     private var served = 0
     private var recent: [String] = []
     private var question: (text: String, at: Date)?
+    private var task: String?
     private let recordsUsage: Bool
+
+    /// What Glide is working on, so speech during it can be told apart from a new request.
+    func workingOn(_ request: String?) {
+        queue.async { self.task = request.map { spokenText($0, limit: 300) } }
+    }
     private let fixedProvider: Provider?
     /// The agy ACP session, when hands-free runs on Antigravity.
     private var session: String?
@@ -89,7 +102,8 @@ final class Gate {
         if served >= 60 { kill() }
         do { try ensure() } catch { return .ignore }
         let history = recent.isEmpty ? "(none)" : recent.joined(separator: "\n")
-        var state = "Glide is \(working ? "working on a task" : "idle")."
+        var state = "Glide is idle."
+        if working { state = task.map { "Glide is working on this task: \"\($0)\"" } ?? "Glide is working on a task." }
         if let q = question, Date().timeIntervalSince(q.at) < 90 {
             state += " Glide just asked the user: \"\(q.text)\""
         }
@@ -121,7 +135,9 @@ final class Gate {
             guard event["type"] as? String == "result" else { continue }
             if recordsUsage, let tokens = Tokens(event: event) { Usage.record("hands-free", tokens) }
             let reply = (event["result"] as? String ?? "").uppercased()
-            return [Verdict.ignore, .stop, .exit, .act].first { reply.contains($0.rawValue) } ?? .ignore
+            let verdict = [Verdict.ignore, .stop, .exit, .status, .next, .act].first { reply.contains($0.rawValue) } ?? .ignore
+            // With nothing running there is nothing to wait behind or report on.
+            return !working && (verdict == .next || verdict == .status) ? .act : verdict
         }
         kill()
         return .ignore

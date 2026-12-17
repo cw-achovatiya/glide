@@ -396,6 +396,24 @@ func runGateEval(provider: Provider? = nil) async -> Bool {
         ("hmm okay", true, .ignore),
         ("let's push the release to next week and see", false, .ignore),
     ]
+    // Said while Glide is busy with `busyWith`: a correction, a different job, a question about progress, or nothing for it.
+    let busyWith = "search for flights to Goa next weekend"
+    let whileBusy: [(String, Verdict)] = [
+        ("make it Friday instead", .act),
+        ("no, only the morning ones", .act),
+        ("and sort them by price", .act),
+        ("also check if I have any unread mail", .next),
+        ("open my notes and add buy batteries", .next),
+        ("can you play some music", .next),
+        ("what are you doing", .status),
+        ("are you stuck", .status),
+        ("why is it taking so long", .status),
+        ("kya kar rahe ho", .status),
+        ("is it done yet", .status),
+        ("stop, leave it", .stop),
+        ("yeah I'll call you back after lunch", .ignore),
+        ("haha that's so funny", .ignore),
+    ]
     var passed = 0
     var times: [Double] = []
     let gate = Gate(provider: provider)
@@ -409,6 +427,16 @@ func runGateEval(provider: Provider? = nil) async -> Bool {
         print(String(format: "%@  %4.1fs  %-7@ %@", got == want ? "PASS" : "FAIL", secs, got.rawValue as NSString, text))
         fflush(stdout)
     }
+    for (text, want) in whileBusy {
+        // Each sentence is judged on its own against the same running task.
+        let fresh = Gate(provider: provider)
+        fresh.workingOn(busyWith)
+        let got = await fresh.judge(text, working: true)
+        fresh.shutdown()
+        if got == want { passed += 1 }
+        print("\(got == want ? "PASS" : "FAIL")  while busy  \(got.rawValue)  \(text)\(got == want ? "" : "  (wanted \(want.rawValue))")")
+        fflush(stdout)
+    }
     let reply = "the agent one"
     gate.glideSaid("Rename the tab or the agent to Backend?")
     let answered = await gate.judge(reply, working: false)
@@ -416,8 +444,8 @@ func runGateEval(provider: Provider? = nil) async -> Bool {
     print("\(answered == .act ? "PASS" : "FAIL")         \(answered.rawValue)     \(reply)   (answer to Glide's question)")
     gate.shutdown()
     times.sort()
-    print(String(format: "\n%d/%d correct, median %.1fs per decision", passed, cases.count + 1, times[times.count / 2]))
-    return passed == cases.count + 1
+    print(String(format: "\n%d/%d correct, median %.1fs per decision", passed, cases.count + whileBusy.count + 1, times[times.count / 2]))
+    return passed == cases.count + whileBusy.count + 1
 }
 
 @MainActor
