@@ -151,6 +151,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor private func setHandsFree(_ on: Bool) {
+        if on, !Power.saved.assistantActive() {
+            ui.flash("Turn the assistant on first", seconds: 3)
+            settings?.model.tick += 1
+            return
+        }
         if on {
             do { try listener.start() } catch {
                 Prefs.handsFree = false
@@ -175,7 +180,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor private func resumeHandsFree() {
-        if Prefs.handsFree, Power.saved.assistantActive() { try? listener.start() }
+        guard Prefs.handsFree, Power.saved.assistantActive(), !listening, !typing.busy, !Speaker.shared.speaking else { return }
+        try? listener.start()
     }
 
     @MainActor func setPower(_ power: Power, announce: Bool = true) {
@@ -680,6 +686,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor private func hotKeyDown() {
         guard holdTimer == nil, !listening, Power.saved.assistantActive() else { return }
+        // Right Option is also the Option in ⌥Space.
+        typing.abandon()
         Speaker.shared.stop()
         let busy = working
         Task { busy ? try? await desktop.start() : try? await desktop.followPointer() }

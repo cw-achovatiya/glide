@@ -31,8 +31,10 @@ final class ChatLog: ObservableObject {
     }
 
     func ended(_ outcome: Turn.Outcome) {
-        guard let i = open else { return }
-        turns[i].outcome = outcome
+        guard let last = open else { return }
+        // A follow-up sent while a task runs joins that task, so one ending closes them all.
+        for i in turns.indices where i != last && turns[i].outcome == .working { turns[i].outcome = .replied("Continued below") }
+        turns[last].outcome = outcome
     }
 
     func clear() { turns = [] }

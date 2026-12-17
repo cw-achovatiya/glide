@@ -27,6 +27,14 @@ final class Dictate {
     }
 
     var enabled: Bool { !monitors.isEmpty }
+    /// True from the key going down until the text has been placed.
+    var busy: Bool { recording || finishing }
+
+    /// Another use of Glide is starting; whatever is being dictated is dropped.
+    func abandon() {
+        press.reset()
+        cancel()
+    }
 
     func setEnabled(_ on: Bool) {
         monitors.forEach(NSEvent.removeMonitor)
@@ -145,9 +153,9 @@ final class Dictate {
         polish = nil
         Task { @MainActor in
             var text = await voice.finish()
-            onEnd()
             text = await Self.finalText(text, warm: warm)
             finishing = false
+            onEnd()
             ui.restore(working: isWorking())
             guard !text.isEmpty else { return ui.flash("I didn't catch that", seconds: 2) }
             let working = isWorking()
