@@ -45,6 +45,9 @@ if let i = arguments.firstIndex(of: "--shot") {
         talking.partial = "Only look at companies in Gujarat"
         let long = String(repeating: "**What I need from you**\n1. **Who should I look for?** Give me the job titles, industry and country.\n\n", count: 10)
         let views: [(String, NSSize, AnyView)] = [
+            ("pill-working", NSSize(width: 500, height: 52), AnyView({ () -> PillView in let m = PillModel(); m.mode = .working; m.text = "Opening the message"; m.running = true; return PillView(model: m) }())),
+            ("pill-paused", NSSize(width: 500, height: 52), AnyView({ () -> PillView in let m = PillModel(); m.mode = .paused; m.text = "Paused. Esc again to stop"; m.running = true; return PillView(model: m) }())),
+
             ("chat-complex", NSSize(width: 380, height: 560), AnyView(ChatView(log: job, send: { _ in true }, newConversation: {}, voice: ChatVoice()))),
             ("chat-voice", NSSize(width: 380, height: 560), AnyView(ChatView(log: job, send: { _ in true }, newConversation: {}, voice: talking))),
             ("card", NSSize(width: 380, height: 552), AnyView(CardView(text: long, textHeight: 520, overflows: true, onClose: {}))),

@@ -102,13 +102,15 @@ struct Spinner: View {
 
 // MARK: Pill
 
-enum PillMode { case input, listening, working, flash, resting }
+enum PillMode { case input, listening, working, paused, flash, resting }
 
 final class PillModel: ObservableObject {
     @Published var mode: PillMode = .flash
     @Published var text = ""
     @Published var running = false
     var onStop: (() -> Void)?
+    var onPause: (() -> Void)?
+    var onResume: (() -> Void)?
 
     static let height: CGFloat = 52
     static let width: CGFloat = 500
@@ -150,12 +152,22 @@ struct PillView: View {
                     }
                     Spacer(minLength: 0)
                     if model.mode == .working {
-                        StopButton { model.onStop?() }
-                            .transition(.opacity.combined(with: .scale(scale: 0.8)))
+                        HStack(spacing: 6) {
+                            PillButton(title: "Pause", primary: false, help: "Pause and take over (Esc)") { model.onPause?() }
+                            PillButton(title: "Stop", primary: true, help: "Stop the task (Esc twice, or ⌃⌥.)") { model.onStop?() }
+                        }
+                        .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                    }
+                    if model.mode == .paused {
+                        HStack(spacing: 6) {
+                            PillButton(title: "Resume", primary: true, help: "Carry on") { model.onResume?() }
+                            PillButton(title: "Stop", primary: false, help: "Stop the task (Esc)") { model.onStop?() }
+                        }
+                        .transition(.opacity.combined(with: .scale(scale: 0.9)))
                     }
                 }
                 .padding(.leading, 16)
-                .padding(.trailing, model.mode == .working ? 11 : 22)
+                .padding(.trailing, model.mode == .working || model.mode == .paused ? 11 : 22)
                 .transition(.opacity)
             }
         }
@@ -172,30 +184,37 @@ struct PillView: View {
         case .working:
             Spinner(running: model.running)
                 .transition(.opacity.combined(with: .scale(scale: 0.6)))
+        case .paused:
+            Image(systemName: "pause.fill").font(.system(size: 13, weight: .semibold)).foregroundStyle(Look.ink)
+                .transition(.opacity.combined(with: .scale(scale: 0.6)))
         default:
             Orb().transition(.opacity)
         }
     }
 }
 
-private struct StopButton: View {
+/// A labelled button for the bar: words, never an icon alone.
+private struct PillButton: View {
+    let title: String
+    let primary: Bool
+    let help: String
     let action: () -> Void
     @StateObject private var hover = HoverState()
 
     var body: some View {
         Button(action: action) {
-            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                .fill(Color.white.opacity(0.9))
-                .frame(width: 9, height: 9)
-                .frame(width: 30, height: 30)
-                .background(Circle().fill(Color.white.opacity(hover.on ? 0.18 : 0.1)))
-                .overlay(Circle().strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
-                .contentShape(Circle())
+            Text(title)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(primary ? Color.black.opacity(0.85) : Look.ink)
+                .padding(.horizontal, 12)
+                .frame(height: 28)
+                .background(Capsule().fill(primary ? Color.white.opacity(hover.on ? 1 : 0.92) : Color.white.opacity(hover.on ? 0.22 : 0.13)))
+                .overlay(Capsule().strokeBorder(Color.white.opacity(primary ? 0 : 0.14), lineWidth: 1))
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .onHover { hover.on = $0 }
-        .help("Stop (Esc twice, or ⌃⌥.)")
-        .accessibilityLabel("Stop")
+        .help(help)
     }
 }
 
@@ -460,6 +479,14 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     var onStop: (() -> Void)? {
         didSet { model.onStop = { [weak self] in self?.onStop?() } }
     }
+    var onPause: (() -> Void)? {
+        didSet { model.onPause = { [weak self] in self?.onPause?() } }
+    }
+    var onResume: (() -> Void)? {
+        didSet { model.onResume = { [weak self] in self?.onResume?() } }
+    }
+    /// While paused, steps from the agent must not replace the Resume bar.
+    private(set) var isPaused = false
     /// Hands-free listening: when nothing else shows, a small "Listening" capsule rests at the bottom.
     var handsFree = false {
         didSet {
@@ -603,13 +630,26 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         present(.listening, text: text)
     }
 
+    func showPaused(_ text: String) {
+        isWorking = true
+        isPaused = true
+        present(.paused, text: text)
+    }
+
     func showWorking(_ text: String) {
         isWorking = true
+        if isPaused { return }
         guard field.isHidden || !pill.isVisible || !pill.isKeyWindow else { return }
         present(.working, text: text)
     }
 
+    func resumeWorking(_ text: String) {
+        isPaused = false
+        present(.working, text: text)
+    }
+
     func restore(working: Bool) {
+        if isPaused { return }
         if working {
             present(.working, text: "Working")
         } else {
@@ -619,6 +659,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
 
     func hide() {
         isWorking = false
+        isPaused = false
         dismissPill()
     }
 
@@ -632,6 +673,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     }
 
     func beginTask() {
+        isPaused = false
         shownThisTask = false
         closeCard()
         clearMarks()

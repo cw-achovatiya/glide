@@ -164,12 +164,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// The user touched the Mac while Glide was acting: Glide waits, then carries on once they have been idle a few seconds.
-    @MainActor private func yieldToUser() {
-        guard hold.take() else { return }
+    /// Glide waits and the bar says so. A pause the user asked for lasts until Resume; one caused by them using the
+    /// Mac ends by itself once they have been idle a few seconds.
+    @MainActor private func yieldToUser(auto: Bool) {
+        guard working else { return }
+        let first = hold.take()
+        if !auto { yieldTimer?.invalidate(); yieldTimer = nil }
+        guard first else { return }
         patience.pause()
-        ui.flash("Paused while you use your Mac. I'll carry on when you stop", seconds: 60)
-        yieldTimer?.invalidate()
+        NSSound(named: "Tink")?.play()
+        ui.showPaused(auto ? "Paused while you use your Mac" : "Paused. Esc again to stop")
+        guard auto else { return }
         yieldTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] timer in
             MainActor.assumeIsolated {
                 guard let self else { return timer.invalidate() }
@@ -188,7 +193,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard hold.on else { return }
         hold.release()
         patience.resume()
-        if working { ui.showWorking(lastStep ?? "On it") } else { ui.hide() }
+        if working { ui.resumeWorking(lastStep ?? "On it") } else { ui.hide() }
     }
 
     @MainActor private func giveUpIfStuck() {
@@ -312,6 +317,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor private func heard(_ utterance: String) {
         if dictating { return dictate(utterance) }
+        let said = utterance.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
+        if working, hold.on, ["continue", "resume", "go on", "carry on", "keep going", "go ahead"].contains(said) { return resumeAfterYield() }
+        if working, !hold.on, ["pause", "pause it", "hold on", "wait a second", "wait a sec"].contains(said) { return yieldToUser(auto: false) }
         // A bare yes or no means nothing to the gate, which would drop it.
         if ui.confirming, ConfirmReply(utterance) != nil { return run("(heard hands-free) " + utterance) }
         if !working, Dictation.command(utterance, dictating: false) == .start { return startDictation() }
@@ -444,6 +452,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         ui.onSubmit = { [weak self] text in self?.run(text) }
         ui.onStop = { [weak self] in self?.stopTask(by: "stop button") }
+        ui.onPause = { [weak self] in self?.yieldToUser(auto: false) }
+        ui.onResume = { [weak self] in self?.resumeAfterYield() }
         installMenus()
         installHotKey()
         installEscapeMonitor()
@@ -452,8 +462,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         takeover.start(hotKey: { [weak self] in
             MainActor.assumeIsolated { self?.shortcut.event ?? (0, []) }
         }, onTouch: { [weak self] kind in
-            guard let self, self.working, self.safety.interruptible else { return }
-            self.yieldToUser()
+            // Escape has its own meaning (see installEscapeMonitor).
+            guard let self, kind != "escape", self.working, self.safety.interruptible else { return }
+            self.yieldToUser(auto: true)
         })
         desktop.hold = hold
         patienceTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
@@ -603,6 +614,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor private func stopTask(by reason: String) {
         resumeAfterYield()
+        if working, reason != "stuck" { NSSound(named: "Pop")?.play() }
         ui.cancelConfirm()
         Speaker.shared.stop()
         guard working else {
@@ -946,7 +958,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             else { return }
             MainActor.assumeIsolated {
                 guard self.working else { return }
-                if Date().timeIntervalSince(self.lastEscape) < 0.8 { self.stopTask(by: "escape") }
+                // Paused: Esc ends the task. Acting: one Esc pauses it, and the bar shows that it did.
+                if self.hold.on || Date().timeIntervalSince(self.lastEscape) < 0.8 {
+                    self.stopTask(by: "escape")
+                } else if self.safety.interruptible {
+                    self.yieldToUser(auto: false)
+                }
                 self.lastEscape = Date()
             }
         }

@@ -11,7 +11,7 @@ final class Takeover {
         let mask: NSEvent.EventTypeMask = [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
         monitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { event in
             guard let e = event.cgEvent, Self.isUserTouch(e, ownPID: Int64(getpid()), hotKey: hotKey()) else { return }
-            let kind = event.type == .keyDown ? "key" : event.type == .scrollWheel ? "scroll" : "click"
+            let kind = event.type == .keyDown ? (event.keyCode == 53 ? "escape" : "key") : event.type == .scrollWheel ? "scroll" : "click"
             MainActor.assumeIsolated { onTouch(kind) }
         }
     }
