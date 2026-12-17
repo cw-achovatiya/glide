@@ -22,7 +22,10 @@ func gatePrompt(language: String) -> String {
     Reply with exactly one word:
     ACT - it is a request or question for the assistant ("open my calendar", "what does this error mean", "Glide reply to \
     him"\(hindi ? #", "gmail kholo""# : "")), even if some words are garbled ("open the cal ender"), or it continues or corrects a request that was \
-    just acted on ("no the second one", "and make it shorter"), or it answers a question Glide just asked ("the agent").
+    just acted on ("no the second one", "and make it shorter"), or it answers a question Glide just asked ("the agent"). The \
+    user also just talks to Glide: a greeting or check-in on its own ("hello", "hey how are you", "are you there"), a \
+    general question, or a question about "this" ("can you tell me this"; "this" is what is on their screen, so it is \
+    complete) is ACT, unless it names another person or is clearly part of a conversation with one.
     STOP - they want the running task cancelled ("stop", "wait cancel that"\(hindi ? #", "ruk jao""# : "")). Only when Glide is working.
     NEXT - only when Glide is working: a request for Glide that is a different job from the task it is working on, so it \
     should wait its turn (working on a flight search: "also check if I have any unread mail"). If it changes, narrows, adds a \

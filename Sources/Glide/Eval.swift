@@ -483,6 +483,17 @@ func runGateEval(provider: Provider? = nil) async -> Bool {
         ("okay so what I need you to do is", false, .wait),
         ("can you go ahead and", false, .wait),
         ("can you open the settings", false, .act),
+        ("hello", false, .act),
+        ("hey, how are you", false, .act),
+        ("can you tell me this", false, .act),
+        ("can you tell me what this is", false, .act),
+        ("tell me something interesting", false, .act),
+        ("what's the capital of Australia", false, .act),
+        ("are you there", false, .act),
+        ("thank you so much", false, .ignore),
+        ("ye kya hai", false, .act),
+        ("Rahul, can you tell me when you'll reach", false, .ignore),
+        ("hello, yes I can hear you, can you hear me on the call", false, .ignore),
     ]
     // Said while Glide is busy with `busyWith`: a correction, a different job, a question about progress, or nothing for it.
     let busyWith = "search for flights to Goa next weekend"

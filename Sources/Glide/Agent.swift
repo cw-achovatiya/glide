@@ -39,6 +39,10 @@ let systemPrompt = """
     site in a browser that is already in front, use cmd+t or cmd+l, type the address or search and press return, all in \
     one act.
 
+    Not every message is a task. A greeting, small talk or a general question gets a short, friendly, direct reply \
+    in the user's language, with no tool calls. "Can you tell me this" and the like are about what is on the screen: \
+    answer from the frame.
+
     Answering: your final message is shown to the user on their screen. If they asked a question, the final message is \
     the answer, in plain text; do not also call show. Use show only for something they must read while you keep working, \
     and point when the answer is a place on screen. If they asked for something written (an email, a message, a reply), \
