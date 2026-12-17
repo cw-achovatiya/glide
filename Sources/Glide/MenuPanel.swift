@@ -68,7 +68,7 @@ struct MenuPanel: View {
                     .toggleStyle(ThemedSwitch())
                     .labelsHidden()
                     .fixedSize()
-                    .help("Turn Glide off or on (⌃⌥G)")
+                    .help("Turn Glide off or on" + (Shortcuts.label(.toggleGlide).map { " (\($0))" } ?? ""))
             }
             .padding(.horizontal, 6)
             .frame(height: 34)
@@ -143,13 +143,13 @@ struct MenuPanel: View {
             .background(card(14))
 
             HStack(spacing: 8) {
-                action("Chat", icon: "bubble.left") { model.openChat() }
-                action("Type", icon: "character.cursor.ibeam", enabled: p.assistantActive()) { model.typeRequest() }
-                action("New chat", icon: "square.and.pencil") { model.newConversation() }
+                action("Chat", icon: "bubble.left", key: .openChat) { model.openChat() }
+                action("Type", icon: "character.cursor.ibeam", enabled: p.assistantActive(), key: .typeRequest) { model.typeRequest() }
+                action("New chat", icon: "square.and.pencil", key: .newChat) { model.newConversation() }
                 if paused {
                     action("Resume", icon: "play") { model.setPower(Power(assistant: p.assistant, dictation: p.dictation)) }
                 } else {
-                    action("Pause 1h", icon: "pause", enabled: on(p)) {
+                    action("Pause 1h", icon: "pause", enabled: on(p), key: .pauseHour) {
                         model.setPower(Power(assistant: p.assistant, dictation: p.dictation, pausedUntil: Date().addingTimeInterval(3600)))
                     }
                 }
@@ -195,7 +195,7 @@ struct MenuPanel: View {
         if let until = p.pausedUntil, p.paused() {
             return "Paused until \(until.formatted(date: .omitted, time: .shortened))"
         }
-        return on(p) ? nil : "Off. ⌃⌥G turns it on"
+        return on(p) ? nil : "Off. " + (Shortcuts.label(.toggleGlide).map { "\($0) turns it on" } ?? "Turn it on here")
     }
 
     private func card(_ radius: CGFloat) -> some View {
@@ -231,7 +231,7 @@ struct MenuPanel: View {
         .accessibilityHint("Turns it on or off")
     }
 
-    private func action(_ title: String, icon: String, enabled: Bool = true, action: @escaping () -> Void) -> some View {
+    private func action(_ title: String, icon: String, enabled: Bool = true, key: GlideAction? = nil, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 6) {
                 Image(systemName: icon).font(.system(size: 15)).frame(height: 18)
@@ -244,6 +244,7 @@ struct MenuPanel: View {
         }
         .buttonStyle(PressStyle())
         .disabled(!enabled)
+        .help(key.flatMap { Shortcuts.label($0) }.map { "\(title) (\($0))" } ?? title)
     }
 
     private func footer(_ title: String, icon: String, action: @escaping () -> Void) -> some View {

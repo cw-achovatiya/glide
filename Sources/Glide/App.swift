@@ -3,7 +3,7 @@ import Carbon.HIToolbox
 import SwiftUI
 import UserNotifications
 
-private struct Shortcut {
+struct Shortcut {
     let code: UInt32
     let modifiers: UInt32
     let label: String
@@ -57,8 +57,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var chat: ChatWindow?
     private var settings: SettingsWindow?
     private var hotKey: EventHotKeyRef?
-    private var powerKey: EventHotKeyRef?
-    private var stopKey: EventHotKeyRef?
+    private var actionKeys: [GlideAction: EventHotKeyRef] = [:]
     private var pauseTimer: Timer?
     private var holdTimer: Timer?
     private var releaseTimer: Timer?
@@ -248,8 +247,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard announce else { return }
         let message: String
         switch (power.assistantActive(), power.dictationActive()) {
-        case _ where power.paused(): message = "Glide is paused for an hour. ⌃⌥G brings it back"
-        case (false, false): message = "Glide is off. ⌃⌥G turns it back on"
+        case _ where power.paused(): message = "Glide is paused for an hour. \(Shortcuts.turnOnHint)"
+        case (false, false): message = "Glide is off. \(Shortcuts.turnOnHint)"
         case (true, true): message = "Glide is on"
         case (true, false): message = was.dictationActive() ? "Voice typing is off" : "Glide is on, voice typing is off"
         case (false, true): message = was.assistantActive() ? "Assistant is off. Voice typing still works" : "Voice typing is on"
@@ -511,7 +510,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         guard Power.saved.assistantActive() else {
             ui.restore(working: false)
-            ui.flash("Glide is off. ⌃⌥G turns it back on", seconds: 3)
+            ui.flash("Glide is off. \(Shortcuts.turnOnHint)", seconds: 3)
             return
         }
         // The task is paused on the card, so an answer must reach the card or nothing moves.
@@ -742,14 +741,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             var id = EventHotKeyID()
             GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
                               nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
-            let power = id.id == 2
-            let stop = id.id == 3
+            let action = GlideAction.from(hotKeyID: id.id)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    if stop {
-                        if pressed, delegate.working { delegate.stopTask(by: "shortcut") }
-                    } else if power {
-                        if pressed { delegate.setPower(Power.saved.toggledAll()) }
+                    if let action {
+                        if pressed { delegate.perform(action) }
                     } else if pressed {
                         delegate.hotKeyDown()
                     } else {
@@ -759,10 +755,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return noErr
         }, 2, &specs, me, nil)
-        RegisterEventHotKey(UInt32(kVK_ANSI_G), UInt32(controlKey | optionKey), EventHotKeyID(signature: 0x474C4944, id: 2),
-                            GetApplicationEventTarget(), 0, &powerKey)
-        RegisterEventHotKey(UInt32(kVK_ANSI_Period), UInt32(controlKey | optionKey), EventHotKeyID(signature: 0x474C4944, id: 3),
-                            GetApplicationEventTarget(), 0, &stopKey)
+        for action in GlideAction.allCases { bind(action) }
         guard Power.saved.assistantActive() else { return }
         if !register(shortcut) {
             DispatchQueue.main.async {
@@ -785,6 +778,108 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             d.set(Int(newValue.modifiers), forKey: "shortcutModifiers")
             d.set(newValue.label, forKey: "shortcutLabel")
         }
+    }
+
+    /// Makes the key for this action match what is saved. False when another app already has it.
+    @discardableResult private func bind(_ action: GlideAction) -> Bool {
+        if let old = actionKeys[action] { UnregisterEventHotKey(old) }
+        actionKeys[action] = nil
+        guard let s = Shortcuts.shortcut(for: action) else { return true }
+        var ref: EventHotKeyRef?
+        guard RegisterEventHotKey(s.code, s.modifiers, EventHotKeyID(signature: 0x474C4944, id: action.hotKeyID),
+                                  GetApplicationEventTarget(), 0, &ref) == noErr, let ref else { return false }
+        actionKeys[action] = ref
+        return true
+    }
+
+    @MainActor private func perform(_ action: GlideAction) {
+        let power = Power.saved
+        let live = power.main && !power.paused()
+        // Only the main switch works while Glide is off.
+        guard action == .toggleGlide || live else {
+            ui.flash("Glide is off. \(Shortcuts.turnOnHint)", seconds: 3)
+            return
+        }
+        switch action {
+        case .toggleGlide: setPower(power.toggledAll())
+        case .stopTask: if working { stopTask(by: "shortcut") }
+        case .pauseTask:
+            guard working else { return }
+            if hold.on { resumeAfterYield() } else { yieldToUser(auto: false) }
+        case .openChat: showChat()
+        case .typeRequest: if power.assistantActive() { ui.showInput() }
+        case .newChat: newConversation()
+        case .toggleComplex: if power.assistantActive() { setComplex(!ComplexMode.on) }
+        case .toggleHandsFree: setHandsFree(!Prefs.handsFree)
+        case .toggleAssistant:
+            var next = power
+            next.assistant.toggle()
+            setPower(next)
+        case .toggleVoiceTyping:
+            var next = power
+            next.dictation.toggle()
+            setPower(next)
+        case .pauseHour:
+            setPower(Power(assistant: power.assistant, dictation: power.dictation, pausedUntil: Date().addingTimeInterval(3600)))
+        }
+    }
+
+    /// Asks for a key combination. Nil if cancelled.
+    @MainActor private func capture(_ message: String, _ info: String) -> Shortcut? {
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.informativeText = info
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        var picked: Shortcut?
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if event.keyCode == 53 { return event }
+            guard let s = Shortcut(event: event) else {
+                NSSound.beep()
+                return nil
+            }
+            picked = s
+            NSApp.abortModal()
+            return nil
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        alert.window.orderOut(nil)
+        NSApp.deactivate()
+        return picked
+    }
+
+    @MainActor private func chooseShortcut(for action: GlideAction) {
+        // Released first, so pressing the current combination is recorded instead of firing.
+        if let old = actionKeys[action] { UnregisterEventHotKey(old) }
+        actionKeys[action] = nil
+        defer { settings?.model.tick += 1; menuModel.tick += 1 }
+        guard let picked = capture("Press the keys for “\(action.title)”",
+                                   "Use ⌘, ⌥ or ⌃ with another key (like ⌃⌥C), or a single F key.") else {
+            bind(action)
+            return
+        }
+        if let owner = Shortcuts.owner(of: picked, besides: action, askKey: shortcut) {
+            bind(action)
+            ui.flash("\(picked.label) already does “\(owner)”. Pick another.", seconds: 5)
+            return
+        }
+        let before = Shortcuts.shortcut(for: action)
+        Shortcuts.set(picked, for: action)
+        if bind(action) {
+            ui.flash("\(picked.label) now: \(action.title)", seconds: 3)
+        } else {
+            Shortcuts.set(before, for: action)
+            bind(action)
+            ui.flash("\(picked.label) is taken by another app. Pick another.", seconds: 5)
+        }
+    }
+
+    @MainActor private func clearShortcut(for action: GlideAction) {
+        Shortcuts.set(nil, for: action)
+        bind(action)
+        settings?.model.tick += 1
+        menuModel.tick += 1
     }
 
     private func unregister() {
@@ -885,7 +980,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         guard !listening, !typing.busy, Power.saved.assistantActive() else {
-            ui.flash(Power.saved.assistantActive() ? "The microphone is busy. Try again in a moment" : "Glide is off. ⌃⌥G turns it back on", seconds: 3)
+            ui.flash(Power.saved.assistantActive() ? "The microphone is busy. Try again in a moment" : "Glide is off. \(Shortcuts.turnOnHint)", seconds: 3)
             return
         }
         Speaker.shared.stop()
@@ -1100,6 +1195,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if settings == nil {
             let w = SettingsWindow()
             w.model.changeShortcut = { [weak self] in self?.changeShortcut() }
+            w.model.chooseShortcut = { [weak self] action in MainActor.assumeIsolated { self?.chooseShortcut(for: action) } }
+            w.model.clearShortcut = { [weak self] action in MainActor.assumeIsolated { self?.clearShortcut(for: action) } }
             w.model.newConversation = { [weak self] in self?.newConversation() }
             w.model.improve = { [weak self] arguments in self?.improve(arguments) }
             w.model.isImproving = { [weak self] in self?.improver?.isRunning == true }

@@ -214,6 +214,8 @@ final class SettingsModel: ObservableObject {
     @Published var tab = SettingsTab.general
     @Published var tick = 0
     var changeShortcut: () -> Void = {}
+    var chooseShortcut: (GlideAction) -> Void = { _ in }
+    var clearShortcut: (GlideAction) -> Void = { _ in }
     var newConversation: () -> Void = {}
     var setHandsFree: (Bool) -> Void = { _ in }
     var setPower: (Power) -> Void = { Power.saved = $0 }
@@ -540,18 +542,33 @@ struct SettingsView: View {
                 Text("Hold it, speak, let go. Double-tap to keep it on.")
             }
             LabeledContent {
-                Keycap(text: "⌃ ⌥ G")
+                Keycap(text: "esc")
             } label: {
-                Text("Turn Glide off or on")
+                Text("Pause, then stop")
+                Text("While Glide acts, Esc pauses it. Esc again stops it.")
             }
-            LabeledContent {
-                HStack(spacing: 6) {
-                    Keycap(text: "⌃ ⌥ .")
-                    Keycap(text: "esc  esc")
+        }
+        Section {
+            ForEach(GlideAction.allCases) { action in
+                LabeledContent {
+                    HStack(spacing: 6) {
+                        Button(Shortcuts.label(action) ?? "Set key") { model.chooseShortcut(action) }
+                        if Shortcuts.shortcut(for: action) != nil {
+                            Button { model.clearShortcut(action) } label: { Image(systemName: "xmark.circle.fill") }
+                                .buttonStyle(.borderless)
+                                .foregroundStyle(.secondary)
+                                .help("Remove this shortcut")
+                                .accessibilityLabel("Remove the shortcut for \(action.title)")
+                        }
+                    }
+                } label: {
+                    Text(action.title)
                 }
-            } label: {
-                Text("Stop what Glide is doing")
             }
+        } header: {
+            Text("Shortcuts")
+        } footer: {
+            Text("Work from any app. Click a key to change it.")
         }
         Section("Theme") {
             ThemePicker()
