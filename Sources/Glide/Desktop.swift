@@ -702,19 +702,26 @@ enum Keys {
         "ctrl": .maskControl, "control": .maskControl, "fn": .maskSecondaryFn,
     ]
 
-    static func parse(_ combo: String) throws -> (CGKeyCode, CGEventFlags) {
+    /// Single characters go through the user's keyboard layout; named keys (return, arrows, F-keys) are the
+    /// same physical key everywhere and use the table.
+    static func parse(_ combo: String, layout: KeyboardLayout.Layout? = KeyboardLayout.current) throws -> (CGKeyCode, CGEventFlags) {
         var flags: CGEventFlags = []
-        var code: CGKeyCode?
+        var key: String?
         for part in combo.lowercased().replacingOccurrences(of: "++", with: "+=").split(separator: "+").map({ $0.trimmingCharacters(in: .whitespaces) }) {
             if let m = modifiers[part] {
                 flags.insert(m)
-            } else if let c = codes[part], code == nil {
-                code = c
+            } else if key == nil, part.count == 1 || codes[part] != nil {
+                key = part
             } else {
                 throw GlideError("unknown key '\(part)' in '\(combo)'")
             }
         }
-        guard let code else { throw GlideError("'\(combo)' has no key besides modifiers") }
+        guard let key else { throw GlideError("'\(combo)' has no key besides modifiers") }
+        if key.count == 1, let c = key.first, let found = layout?.key(for: c, command: flags.contains(.maskCommand)) {
+            if found.shift { flags.insert(.maskShift) }
+            return (found.code, flags)
+        }
+        guard let code = codes[key] else { throw GlideError("unknown key '\(key)' in '\(combo)'") }
         return (code, flags)
     }
 }

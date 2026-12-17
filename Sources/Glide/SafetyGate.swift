@@ -21,6 +21,8 @@ enum RiskRules {
     private static let chatApps: Set<String> = [
         "com.apple.MobileSMS", "net.whatsapp.WhatsApp", "com.tinyspeck.slackmacgap", "ru.keepcoder.Telegram",
         "com.hnc.Discord", "com.microsoft.teams2", "com.microsoft.teams", "org.whispersystems.signal-desktop",
+        "com.tencent.xinWeChat", "jp.naver.line.mac", "com.facebook.archon", "us.zoom.xos", "im.riot.app",
+        "com.viber.osx", "com.skype.skype",
     ]
     private static let terminals: Set<String> = [
         "com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "dev.warp.Warp-Stable",
@@ -75,7 +77,8 @@ enum RiskRules {
             return pressing(target)
         }
         if let target, isClaudeCode(target) { return nil }
-        if code == 2, command, flags.contains(.maskShift), target?.app == "com.apple.mail" { return .send }
+        // Mail's ⌘⇧D, by character: the key that types D differs between layouts. Named keys above are physical.
+        if command, flags.contains(.maskShift), target?.app == "com.apple.mail", code == (try? Keys.parse("cmd+d"))?.0 { return .send }
         guard code == 36 else { return nil }
         if command { return .send }
         guard !flags.contains(.maskShift), !flags.contains(.maskAlternate), let target else { return nil }

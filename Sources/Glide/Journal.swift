@@ -23,7 +23,17 @@ struct Playbook {
 /// What happened on each real task, kept on this Mac for the daily self-review. Used from the agent's queue only.
 /// Screen content and typed text are left out on purpose.
 final class Journal {
-    static let home = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".glide")
+    /// Private to this user: folders made by older versions are tightened on first use.
+    static let home: URL = {
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".glide")
+        let fm = FileManager.default
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        for name in ["chat.json", "voice.log", "system-prompt.txt", "usage.jsonl", "journal.jsonl"] {
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dir.appendingPathComponent(name).path)
+        }
+        return dir
+    }()
 
     private var entry: [String: Any]?
     private var steps: [String] = []

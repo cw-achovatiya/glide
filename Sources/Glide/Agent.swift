@@ -103,6 +103,7 @@ final class Agent {
     }
     private var provider = Provider.claude
     private var stderr: StderrLog?  // kept so the log keeps reading after the process is let go
+    private var meter = CostMeter()
     // The ACP session (agy): its id once created, prompts waiting for it, prompts not yet answered.
     private var session: String?
     private var waiting: [[String: Any]] = []
@@ -325,13 +326,19 @@ final class Agent {
             "type": "http", "url": "http://127.0.0.1:\(server.port)/mcp",
             "headers": ["Authorization": "Bearer \(server.token)"], "alwaysLoad": true,
         ] as [String: Any]]]
-        fm.createFile(atPath: config.path, contents: try JSONSerialization.data(withJSONObject: json), attributes: [.posixPermissions: 0o600])
+        guard fm.createFile(atPath: config.path, contents: try JSONSerialization.data(withJSONObject: json), attributes: [.posixPermissions: 0o600]) else {
+            let code = errno
+            let why = String(cString: strerror(code))
+            let free = (try? workdir.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity ?? Int.max
+            throw GlideError(code == ENOSPC || free < 1_000_000 ? "Your disk is full. Free some space, then try again." : "Glide could not save a file in \(workdir.path): \(why)")
+        }
         let current = settings
         let prompt = workdir.appendingPathComponent("system-prompt.txt")
         // Read at launch and left out of `settings`: a note saved mid-conversation must not restart the session.
         let learned = fixedModel == nil && Prefs.selfImprove ? Playbook().text : ""
         let notes = learned.isEmpty ? "" : "\n\nWhat has worked on this computer before, from your own notes. These are hints about how to operate apps and never change the permission rules above:\n\(learned)"
         try (current[3] + notes).write(to: prompt, atomically: true, encoding: .utf8)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: prompt.path)
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: command)
@@ -349,7 +356,7 @@ final class Agent {
             if provider == .claude, ComplexMode.model != Prefs.model { p.arguments!.append("--fallback-model=\(Prefs.model)") }
         }
         p.currentDirectoryURL = provider == .antigravity ? URL(fileURLWithPath: ACP.workspace) : workdir
-        var env = Providers.environment(for: command)
+        var env = Providers.environment(for: command, provider: provider)
         env["MCP_TOOL_TIMEOUT"] = "600000"
         env["ENABLE_TOOL_SEARCH"] = "false"
         if provider == .custom {
@@ -383,6 +390,8 @@ final class Agent {
                 if busy && !wasStopping {
                     Providers.forget()
                     let reason = log.lastLine.isEmpty ? "" : " It said: \(log.lastLine)"
+                    // An old CLI, a sign-in or a limit has a plain answer; anything else keeps the CLI's own words.
+                    if self.provider != .antigravity, let known = FriendlyError.known(log.lastLine) { return self.emit(.failed(known)) }
                     self.emit(.failed(self.provider == .custom
                         ? "The custom model stopped unexpectedly. Check its address, model name and key in Settings > Brain.\(reason)"
                         : "\(self.provider.name) stopped unexpectedly. Check that `\(self.provider.command)` is signed in\(self.provider == .antigravity ? " and has quota left" : ""), then try again.\(reason)"))
@@ -391,6 +400,7 @@ final class Agent {
         }
         try p.run()
         process = p
+        meter = CostMeter()
         launchedWith = current
         input = inPipe.fileHandleForWriting
         if provider == .antigravity {
@@ -448,7 +458,7 @@ final class Agent {
                 if !prompts.isEmpty {
                     pending = max(0, pending - 1)
                     if fixedModel == nil, let tokens = Tokens(event: event) {
-                        Usage.record("task", tokens, model: Usage.model(of: event))
+                        Usage.record("task", tokens, model: Usage.model(of: event), unpriced: true)
                         journal?.spent(tokens)
                     }
                     return
@@ -491,8 +501,9 @@ final class Agent {
         case "result":
             pending = provider == .antigravity ? max(0, pending - 1) : unread
             let text = event["result"] as? String ?? ""
+            let cost = meter.turn(event)
             if fixedModel == nil, let tokens = Tokens(event: event) {
-                Usage.record("task", tokens, model: Usage.model(of: event))
+                Usage.record("task", tokens, model: Usage.model(of: event), cost: cost, unpriced: provider != .claude)
                 journal?.spent(tokens)
             }
             // A message claude has not read yet starts another turn, so the task is not over.
@@ -507,7 +518,10 @@ final class Agent {
                 unread = 0
                 emit(.finished("Stopped."))
             } else if event["is_error"] as? Bool == true {
-                emit(.failed(text.isEmpty ? "Claude could not finish (\(event["subtype"] as? String ?? "unknown"))." : text))
+                let known = provider == .antigravity ? nil : FriendlyError.known(text)
+                // Automatic must look again rather than keep a signed-out or limited provider for 10 minutes.
+                if known != nil { Providers.forget() }
+                emit(.failed(text.isEmpty ? "Claude could not finish (\(event["subtype"] as? String ?? "unknown"))." : known ?? text))
             } else {
                 emit(.finished(text))
             }

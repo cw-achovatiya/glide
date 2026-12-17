@@ -136,6 +136,11 @@ final class PillModel: ObservableObject {
         let textWidth = (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 14.5, weight: .medium)]).width
         return NSSize(width: min(max(width, ceil(textX + textWidth + 26)), 660), height: height)
     }
+
+    static func flashFits(_ text: String) -> Bool {
+        let textWidth = (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 14.5, weight: .medium)]).width
+        return !text.contains("\n") && ceil(textX + textWidth + 26) <= 660
+    }
 }
 
 struct PillView: View {
@@ -334,6 +339,8 @@ struct CardView: View {
 
 struct ConfirmBody: View {
     let summary: String
+    /// Capped height; a longer summary scrolls so all of it can be read before approving.
+    let textHeight: CGFloat
     static let width: CGFloat = 420
     static let textWidth: CGFloat = width - 20 - 30 - 12 - 20
 
@@ -349,9 +356,12 @@ struct ConfirmBody: View {
                 .frame(width: 30, height: 30)
                 .background(Circle().fill(Look.deep.opacity(0.28)))
                 .overlay(Circle().strokeBorder(Look.light.opacity(0.25), lineWidth: 1))
-            Self.summaryText(summary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, 5)
+            ScrollView {
+                Self.summaryText(summary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(height: textHeight)
+            .padding(.top, 5)
         }
         .padding(EdgeInsets(top: 18, leading: 20, bottom: 0, trailing: 20))
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -439,41 +449,62 @@ private func makePanel(radius: CGFloat) -> (KeyPanel, NSView) {
     panel.hidesOnDeactivate = false
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
     panel.appearance = NSAppearance(named: .vibrantDark)
+    let (root, host) = makeBackdrop()
+    panel.contentView = root
+    round(panel.contentView, radius: radius)
+    return (panel, host)
+}
+
+/// The panel's root view and the view to put content in.
+private func makeBackdrop() -> (root: NSView, host: NSView) {
+    let root: NSView
     let host: NSView
     if Look.reduceTransparency {
         host = NSView()
         host.wantsLayer = true
         host.layer?.backgroundColor = NSColor(red: 0.07, green: 0.08, blue: 0.09, alpha: 0.96).cgColor
-        panel.contentView = host
-    } else if #available(macOS 26, *) {
-        let glass = NSGlassEffectView()
-        glass.tintColor = NSColor.black.withAlphaComponent(0.12)
-        host = NSView()
-        glass.contentView = host
-        panel.contentView = glass
+        root = host
+    } else if let glass = glassBackdrop() {
+        root = glass.root
+        host = glass.host
     } else {
         let blur = NSVisualEffectView()
         blur.material = .hudWindow
         blur.blendingMode = .behindWindow
         blur.state = .active
         host = blur
-        panel.contentView = blur
+        root = blur
     }
     host.wantsLayer = true
     host.layer?.cornerCurve = .continuous
     host.layer?.masksToBounds = true
-    round(panel.contentView, radius: radius)
-    return (panel, host)
+    return (root, host)
+}
+
+/// Real glass needs the macOS 26 SDK to compile, and macOS 26 to run.
+private func glassBackdrop() -> (root: NSView, host: NSView)? {
+    #if compiler(>=6.2)
+    if #available(macOS 26, *) {
+        let glass = NSGlassEffectView()
+        glass.tintColor = NSColor.black.withAlphaComponent(0.12)
+        let host = NSView()
+        glass.contentView = host
+        return (glass, host)
+    }
+    #endif
+    return nil
 }
 
 /// A layer's corner radius does not clip behind-window blur, or the window shadow; the mask image does.
 private func round(_ view: NSView?, radius: CGFloat) {
     guard let view else { return }
+    #if compiler(>=6.2)
     if #available(macOS 26, *), let glass = view as? NSGlassEffectView {
         glass.cornerRadius = radius
         glass.window?.invalidateShadow()
         return
     }
+    #endif
     view.layer?.cornerRadius = radius
     guard let glass = view as? NSVisualEffectView else { return }
     let side = radius * 2 + 1
@@ -496,6 +527,11 @@ private func fill(_ glass: NSView, with content: NSView) {
 
 private func activeScreen() -> NSScreen {
     NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main ?? NSScreen.screens[0]
+}
+
+/// Top of the usable area: below the menu bar, and below the notch when the menu bar hides.
+private func topEdge(of screen: NSScreen) -> CGFloat {
+    min(screen.visibleFrame.maxY, screen.frame.maxY - screen.safeAreaInsets.top)
 }
 
 @MainActor
@@ -557,6 +593,8 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
 
     private let desktop: MacDesktop
     private let pill: KeyPanel
+    /// The view inside the bar that holds its content.
+    private var pillHost: NSView
     private let model = PillModel()
     private let field = NSTextField()
     private var card: KeyPanel?
@@ -580,9 +618,24 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         self.desktop = desktop
         let (panel, glass) = makePanel(radius: PillModel.height / 2)
         pill = panel
+        pillHost = glass
         super.init()
         Self.buildPill(into: glass, model: model, field: field)
         field.delegate = self
+        // Reduce Transparency switched while Glide runs: the bar follows at once.
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.rebuildPillBackdrop() }
+        }
+    }
+
+    /// Swaps the bar's glass, blur or solid fill, keeping its content and frame.
+    private func rebuildPillBackdrop() {
+        let (root, host) = makeBackdrop()
+        host.setFrameSize(pillHost.bounds.size)
+        for view in pillHost.subviews { host.addSubview(view) }
+        pill.contentView = root
+        pillHost = host
+        round(root, radius: pill.frame.height / 2)
     }
 
     /// Pill content: SwiftUI visuals with the AppKit input field laid over the text slot.
@@ -610,8 +663,9 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
 
     private func pillFrame(for mode: PillMode, text: String) -> NSRect {
         let size = PillModel.size(for: mode, text: text)
-        let area = ((pill.isVisible ? pill.screen : nil) ?? activeScreen()).visibleFrame
-        let y = Prefs.barAtBottom ? area.minY + 14 : area.maxY - size.height - 8
+        let screen = (pill.isVisible ? pill.screen : nil) ?? activeScreen()
+        let area = screen.visibleFrame
+        let y = Prefs.barAtBottom ? area.minY + 14 : topEdge(of: screen) - size.height - 8
         return NSRect(x: (area.midX - size.width / 2).rounded(), y: y, width: size.width, height: size.height)
     }
 
@@ -762,6 +816,11 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     func flash(_ text: String, seconds: Double) {
         // The bar is busy with the user's own typing; the message goes to a card instead.
         if typingInField { return showCard(text) }
+        // Too long for one line of the widest bar: a card shows all of it.
+        if !PillModel.flashFits(text) {
+            dismissPill()
+            return showCard(text)
+        }
         present(.flash, text: text)
         flashTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.dismissPill() }
@@ -845,7 +904,8 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
 
     static func cardContent(_ text: String, onClose: @escaping () -> Void) -> (NSView, NSSize) {
         let full = measure(CardView.bodyText(text), width: CardView.textWidth)
-        let textHeight = min(full, 520)
+        // Small screens: the card plus its margins and the bar must still fit.
+        let textHeight = min(full, 520, activeScreen().visibleFrame.height - 32 - 74)
         let size = NSSize(width: CardView.width, height: max(textHeight, 22) + 32)
         let view = ClickHost(rootView: CardView(text: text, textHeight: textHeight, overflows: full > textHeight, onClose: onClose))
         return (view, size)
@@ -856,8 +916,9 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         card?.orderOut(nil)
         let (panel, glass) = makePanel(radius: 18)
         let (content, size) = Self.cardContent(text) { [weak self] in self?.closeCard() }
-        let area = activeScreen().visibleFrame
-        let y = Prefs.barAtBottom ? area.minY + 62 : area.maxY - size.height - 12
+        let screen = activeScreen()
+        let area = screen.visibleFrame
+        let y = Prefs.barAtBottom ? area.minY + 62 : topEdge(of: screen) - size.height - 12
         panel.setFrame(NSRect(x: area.maxX - size.width - 16, y: y, width: size.width, height: size.height), display: false)
         fill(glass, with: content)
         panel.ignoresMouseEvents = passThrough
@@ -899,7 +960,11 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         }
         let box = NSRect(x: target.minX, y: primary.frame.height - target.maxY, width: target.width, height: target.height).insetBy(dx: -6, dy: -6)
         let labelHeight: CGFloat = text.isEmpty ? 0 : 32
-        let frame = NSRect(x: box.minX, y: box.minY - labelHeight, width: max(box.width, 240), height: box.height + labelHeight)
+        // The label sits under the box, or above it when under would be off the bottom of the screen.
+        let screenBottom = (NSScreen.screens.first { $0.frame.intersects(box) } ?? primary).frame.minY
+        let labelAbove = box.minY - labelHeight < screenBottom
+        let frame = NSRect(x: box.minX, y: labelAbove ? box.minY : box.minY - labelHeight, width: max(box.width, 240), height: box.height + labelHeight)
+        let ringY: CGFloat = labelAbove ? 0 : labelHeight
         let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.level = .statusBar
@@ -907,16 +972,16 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         window.backgroundColor = .clear
         window.ignoresMouseEvents = true
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        let teal = Theme.current.light
         let view = NSView(frame: NSRect(origin: .zero, size: frame.size))
         view.wantsLayer = true
-        let ring = NSView(frame: NSRect(x: 0, y: labelHeight, width: box.width, height: box.height).insetBy(dx: 4, dy: 4))
+        let ring = NSView(frame: NSRect(x: 0, y: ringY, width: box.width, height: box.height).insetBy(dx: 4, dy: 4))
         ring.wantsLayer = true
-        ring.layer?.borderColor = teal.cgColor
+        // Deep border with a light glow, so a white theme still shows on a light page.
+        ring.layer?.borderColor = Theme.current.deep.cgColor
         ring.layer?.borderWidth = 2.5
         ring.layer?.cornerRadius = 10
         ring.layer?.cornerCurve = .continuous
-        ring.layer?.shadowColor = teal.cgColor
+        ring.layer?.shadowColor = Theme.current.light.cgColor
         ring.layer?.shadowOpacity = 0.7
         ring.layer?.shadowRadius = 6
         ring.layer?.shadowOffset = .zero
@@ -928,7 +993,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
             tag.lineBreakMode = .byTruncatingTail
             tag.sizeToFit()
             // A text field draws from the top of its frame, so it is centred inside the pill at its own height.
-            let pill = NSView(frame: NSRect(x: 4, y: 4, width: min(tag.frame.width, frame.width - 4), height: 22))
+            let pill = NSView(frame: NSRect(x: 4, y: labelAbove ? box.height + 6 : 4, width: min(tag.frame.width, frame.width - 4), height: 22))
             pill.wantsLayer = true
             pill.layer?.backgroundColor = Theme.current.deep.cgColor
             pill.layer?.cornerRadius = 11
@@ -950,7 +1015,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         let textHeight = min(measure(ConfirmBody.summaryText(summary), width: ConfirmBody.textWidth), 300)
         let size = NSSize(width: width, height: max(textHeight + 5, 30) + 18 + 18 + 32 + 16)
         let root = NSView(frame: NSRect(origin: .zero, size: size))
-        fill(root, with: ClickHost(rootView: ConfirmBody(summary: summary)))
+        fill(root, with: ClickHost(rootView: ConfirmBody(summary: summary, textHeight: textHeight)))
         let allowButton = GlideButton(title: "Do it", hint: Prefs.confirmYesKey.glyph, primary: true, target: target, action: allow)
         allowButton.frame = NSRect(x: width - 16 - 112, y: 16, width: 112, height: 32)
         let denyButton = GlideButton(title: "Don't", hint: Prefs.confirmNoKey.glyph, primary: false, target: target, action: deny)
@@ -968,8 +1033,9 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
                 confirmation = c
                 let (panel, glass) = makePanel(radius: 20)
                 let (content, size) = Self.confirmContent(summary, target: self, allow: #selector(allowPressed), deny: #selector(denyPressed))
-                let area = activeScreen().visibleFrame
-                let y = Prefs.barAtBottom ? area.minY + 14 + PillModel.height + 10 : area.maxY - size.height - 8 - PillModel.height - 10
+                let screen = activeScreen()
+                let area = screen.visibleFrame
+                let y = Prefs.barAtBottom ? area.minY + 14 + PillModel.height + 10 : topEdge(of: screen) - size.height - 8 - PillModel.height - 10
                 let frame = NSRect(x: area.midX - size.width / 2, y: y, width: size.width, height: size.height)
                 panel.setFrame(frame, display: false)
                 fill(glass, with: content)

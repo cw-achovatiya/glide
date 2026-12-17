@@ -15,8 +15,9 @@ enum VoiceLog {
             let stamp = at.formatted(.iso8601.dateSeparator(.dash).time(includingFractionalSeconds: false).timeZone(separator: .omitted))
             var lines = ((try? String(contentsOf: url, encoding: .utf8)) ?? "").split(separator: "\n").suffix(keep - 1).map(String.init)
             lines.append("\(stamp)  \(event)")
-            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try? (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         }
     }
 
@@ -35,6 +36,7 @@ enum VoiceLog {
         let recognizer = SFSpeechRecognizer(locale: Locale(identifier: Prefs.language))
         let lines = [
             "Glide voice report",
+            glideVersion,
             "macOS \(ProcessInfo.processInfo.operatingSystemVersionString)",
             "Microphone: \(AVCaptureDevice.default(for: .audio)?.localizedName ?? "none found")",
             "Missing: \(Permission.missing.map(\.title).joined(separator: ", "))",

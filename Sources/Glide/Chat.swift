@@ -430,6 +430,8 @@ final class ChatWindow: NSObject, NSWindowDelegate {
             w.titleVisibility = .hidden
             w.title = "Glide Chat"
             w.isReleasedWhenClosed = false
+            // Opens on the current Space, also over a full-screen app.
+            w.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
             w.delegate = self
             w.setContentSize(NSSize(width: 400, height: 560))
             w.center()

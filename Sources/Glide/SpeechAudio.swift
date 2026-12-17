@@ -21,6 +21,8 @@ final class SpeechAudio {
         lock.withLock {
             if converter?.inputFormat != buffer.format {
                 converter = AVAudioConverter(from: buffer.format, to: Self.format)
+                // Without this a multi-channel microphone is cut to its first channel, which may be the silent one.
+                converter?.downmix = true
             }
             guard let converter, let out = Self.convert(buffer, with: converter), let data = out.floatChannelData?[0] else { return }
             samples.append(contentsOf: UnsafeBufferPointer(start: data, count: Int(out.frameLength)))
@@ -95,6 +97,12 @@ final class SpeechAudio {
         var peak: Float = 0
         for s in samples { peak = max(peak, abs(s)) }
         return peak > 0.01
+    }
+
+    /// What speech models typically invent from noise. Only trusted when the live recogniser heard words too.
+    static func isNoiseHallucination(_ text: String) -> Bool {
+        let said = EchoFilter.words(text).joined(separator: " ")
+        return said.isEmpty || ["thank you", "thanks for watching", "you", "bye"].contains(said)
     }
 
     /// A model's output without the markers it uses for non-speech.

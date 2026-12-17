@@ -133,6 +133,12 @@ if let i = arguments.firstIndex(of: "--shot") {
     }
     app.run()
 } else {
+    // Two copies would both listen, both answer and fight over the same files.
+    if let id = Bundle.main.bundleIdentifier,
+       let other = NSRunningApplication.runningApplications(withBundleIdentifier: id).first(where: { $0.processIdentifier != getpid() }) {
+        _ = other.activate()
+        exit(0)
+    }
     Prefs.pinDefaultsOfExistingInstall()
     let delegate = AppDelegate()
     app.delegate = delegate

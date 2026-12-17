@@ -21,6 +21,10 @@ final class Dictate {
     private var polish: TextPolish?
     private var recording = false
     private var finishing = false
+    /// `onBegin()` has run for this press.
+    private var begun = false
+    /// The microphone failed at key-down; shown only if the key turns out to be held.
+    private var startError: String?
 
     init(ui: ScreenUI) {
         self.ui = ui
@@ -87,6 +91,7 @@ final class Dictate {
             begin()
         case .lock:
             tapTimer?.invalidate()
+            guard engage() else { return }
             show("Press \(Prefs.dictationKey.short) to finish")
         case .waitForSecondTap:
             tapTimer?.invalidate()
@@ -118,41 +123,59 @@ final class Dictate {
         }
     }
 
+    /// Recording starts on key-down so no word is lost, but the key may only be Option for a character (@ € { on many layouts).
     private func begin() {
-        onBegin()
+        startError = nil
         do {
             // What is being said is not shown: a calm capsule with moving bars is all the user needs.
             try voice.start { _ in }
+            recording = true
         } catch {
-            press.reset()
-            onEnd()
-            ui.flash(error.localizedDescription, seconds: 5)
-            return
+            startError = error.localizedDescription
         }
-        recording = true
-        // Shown after a beat, so using the key for a shortcut doesn't flash anything.
+        // Everything the user notices waits a beat, so using the key for a character or shortcut changes nothing.
         showTimer = Timer.scheduledTimer(withTimeInterval: DictationPress.shortest, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.showTimer = nil
-                guard self.recording, !self.press.locked else { return }
+                // A quick tap waits for a possible second one; `.lock` engages then.
+                guard self.press.active, !self.press.locked, self.tapTimer?.isValid != true, self.engage(), self.recording else { return }
                 self.show("")
                 if self.polish == nil, Prefs.dictationCleanup { self.polish = TextPolish(cleanup: true) }
             }
         }
     }
 
+    /// The key is really being used to dictate: Glide stops talking and hands-free stops listening.
+    /// False when the microphone failed to start; the error is shown now, on a real hold only.
+    private func engage() -> Bool {
+        if let startError {
+            self.startError = nil
+            press.reset()
+            ui.flash(startError, seconds: 5)
+            return false
+        }
+        if !begun {
+            begun = true
+            onBegin()
+        }
+        return true
+    }
+
     private func cancel() {
         tapTimer?.invalidate()
-        let shown = showTimer == nil
         showTimer?.invalidate()
         showTimer = nil
+        startError = nil
         polish?.cancel()
         polish = nil
+        let shown = begun
+        begun = false
         guard recording else { return }
         recording = false
         voice.cancel()
         if shown, !ui.typingInField { ui.restore(working: isWorking()) }
+        // Safe when hands-free was never stopped: starting it again is a no-op while it runs.
         onEnd()
     }
 
@@ -160,7 +183,13 @@ final class Dictate {
         tapTimer?.invalidate()
         showTimer?.invalidate()
         showTimer = nil
-        guard recording else { return }
+        guard recording else {
+            // Released right at the hold threshold, before the timer could show the error.
+            if startError != nil { _ = engage() }
+            return
+        }
+        _ = engage()
+        begun = false
         recording = false
         finishing = true
         show("", busy: true)

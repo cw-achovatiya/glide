@@ -70,6 +70,8 @@ final class GlidePointer {
         let width = ceil((short as NSString).size(withAttributes: [.font: font]).width) + 20
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        // Sharp on the screen the pointer is on, Retina or not.
+        label.contentsScale = window?.screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
         label.string = NSAttributedString(string: short, attributes: [.font: font, .foregroundColor: NSColor.white])
         chip.frame = CGRect(x: Self.tip.x + 9, y: Self.tip.y - 37, width: width, height: 24)
         label.frame = CGRect(x: 10, y: 4, width: width - 20, height: 15)
@@ -105,6 +107,8 @@ final class GlidePointer {
             visible = true
             generation += 1
             w.setFrameOrigin(origin)
+            // The theme may have changed since the last show.
+            Self.recolor(arrow: arrow, chip: chip)
             w.alphaValue = 0
             w.orderFrontRegardless()
             NSAnimationContext.runAnimationGroup { ctx in
@@ -148,7 +152,6 @@ final class GlidePointer {
         arrow.position = tip
         let fill = CAGradientLayer()
         fill.frame = arrow.bounds
-        fill.colors = [light.cgColor, deep.cgColor]
         fill.startPoint = CGPoint(x: 0, y: 1)
         fill.endPoint = CGPoint(x: 0.7, y: 0)
         let mask = CAShapeLayer()
@@ -162,19 +165,25 @@ final class GlidePointer {
         outline.lineJoin = .round
         arrow.addSublayer(fill)
         arrow.addSublayer(outline)
-        arrow.shadowColor = deep.cgColor
         arrow.shadowOpacity = 0.35
         arrow.shadowRadius = 3
         arrow.shadowOffset = CGSize(width: 0, height: -1)
         root.addSublayer(arrow)
 
-        chip.backgroundColor = (Theme.current.deep.blended(withFraction: 0.3, of: .black) ?? Theme.current.deep).withAlphaComponent(0.94).cgColor
+        recolor(arrow: arrow, chip: chip)
         chip.cornerRadius = 12
         chip.borderWidth = 1
         chip.borderColor = NSColor.white.withAlphaComponent(0.2).cgColor
         label.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
         chip.addSublayer(label)
         root.addSublayer(chip)
+    }
+
+    /// Theme colours for the arrow and the chip.
+    static func recolor(arrow: CALayer, chip: CALayer) {
+        (arrow.sublayers?.first as? CAGradientLayer)?.colors = [light.cgColor, deep.cgColor]
+        arrow.shadowColor = deep.cgColor
+        chip.backgroundColor = (deep.blended(withFraction: 0.3, of: .black) ?? deep).withAlphaComponent(0.94).cgColor
     }
 }
 

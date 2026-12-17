@@ -59,6 +59,13 @@ struct RoutinesTests {
         #expect(Routines.key(for: text) == nil)
     }
 
+    @Test func onlyARequestThatNamesWhatOpensIsLearned() {
+        for _ in 0..<3 { did("isko kholo yaar", [.open("https://dashboard.example", app: nil)]) }
+        #expect(routines.steps(for: "isko kholo yaar") == nil)
+        #expect(Routines.named([.open("Google Chrome", app: nil)], in: "start chrome please"))
+        #expect(!Routines.named([.open("https://youtube.com/feed", app: "Google Chrome")], in: "start chrome please"))
+    }
+
     @Test func howItWasSaidDoesNotMatter() {
         #expect(Routines.key(for: "(heard hands-free) Show my quarterly dashboard.") == Routines.key(for: request))
     }

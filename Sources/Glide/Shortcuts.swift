@@ -37,10 +37,15 @@ enum GlideAction: String, CaseIterable, Identifiable {
 
     var standard: Shortcut? {
         switch self {
-        case .toggleGlide: return Shortcut(code: UInt32(kVK_ANSI_G), modifiers: UInt32(controlKey | optionKey), label: "⌃⌥G")
-        case .stopTask: return Shortcut(code: UInt32(kVK_ANSI_Period), modifiers: UInt32(controlKey | optionKey), label: "⌃⌥.")
+        case .toggleGlide: return Shortcut(code: UInt32(kVK_ANSI_G), modifiers: UInt32(controlKey | optionKey), label: "⌃⌥" + Self.keyName(kVK_ANSI_G, "G"))
+        case .stopTask: return Shortcut(code: UInt32(kVK_ANSI_Period), modifiers: UInt32(controlKey | optionKey), label: "⌃⌥" + Self.keyName(kVK_ANSI_Period, "."))
         default: return nil
         }
+    }
+
+    /// Hot keys are physical, so the label names what that key types on this layout (⌃⌥. is ⌃⌥: on AZERTY).
+    private static func keyName(_ code: Int, _ us: String, layout: KeyboardLayout.Layout? = KeyboardLayout.current) -> String {
+        layout?.character(for: UInt16(code)).map { String($0).uppercased() } ?? us
     }
 }
 

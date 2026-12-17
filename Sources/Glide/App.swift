@@ -106,6 +106,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var yieldTimer: Timer?
     private let patience = Patience()
     private var patienceTimer: Timer?
+    private var accessibilityTimer: Timer?
+    private var wasTrusted = AXIsProcessTrusted()
+    /// Action keys another app already holds, shown in Settings.
+    private var takenKeys = Set<GlideAction>()
+    /// The "Ask key is taken" message was shown; again only after Glide is switched off and on.
+    private var askKeyWarned = false
     private var lastStep: String?
     /// Set when a task is stopped for taking too long; shown instead of "Stopped."
     private var stuckMessage: String?
@@ -233,10 +239,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings?.model.tick += 1
     }
 
-    @MainActor private func resumeHandsFree() {
+    @MainActor private func resumeHandsFree(retrying: Bool = true) {
         guard Prefs.handsFree, Power.saved.assistantActive(), !listening, !typing.busy,
               !(Speaker.shared.speaking && listener.hearsItself) else { return }
-        try? listener.start()
+        do { try listener.start() } catch {
+            VoiceLog.add("hands-free: could not start listening: \(error.localizedDescription)")
+            guard retrying else { return ui.flash(error.localizedDescription, seconds: 6) }
+            // A microphone that just appeared or woke up is often not ready at once.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                MainActor.assumeIsolated { self?.resumeHandsFree(retrying: false) }
+            }
+        }
     }
 
     @MainActor func setPower(_ power: Power, announce: Bool = true) {
@@ -270,7 +283,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if typing.enabled != power.dictationActive() { typing.setEnabled(power.dictationActive()) }
         if power.assistantActive() {
-            if hotKey == nil { _ = register(shortcut) }
+            if hotKey == nil, !register(shortcut), !askKeyWarned {
+                askKeyWarned = true
+                ui.flash("\(shortcut.label) is already used by another app. Change it in Settings > General.", seconds: 8)
+            }
             resumeHandsFree()
             if listener.running { gate.warm() }
         } else {
@@ -283,6 +299,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if working { stopTask(by: "switched off") }
             requests.clear()
             unregister()
+            askKeyWarned = false
             listener.stop()
             gate.shutdown()
             dictating = false
@@ -357,7 +374,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Not `listener.running`: the microphone also closes for a moment while Glide speaks.
             guard Prefs.handsFree, Power.saved.assistantActive(), !typing.busy else { return }
             switch verdict {
-            case .ignore: break
+            case .ignore: listener.gateIgnored()
             case .act: run("(heard hands-free) " + text)
             case .wait:
                 unfinished = text
@@ -441,8 +458,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         listener.onUtterance = { [weak self] text in self?.heard(text) }
         listener.onPause = { [weak self] text in self?.paused(text) }
+        // Hands-free stays on as the user set it, so listening resumes when the microphone is back.
         listener.onFailure = { [weak self] why in
-            self?.setHandsFree(false)
+            self?.updateIcon()
             self?.ui.flash(why, seconds: 6)
         }
         listener.onEchoTrouble = { [weak self] in
@@ -467,6 +485,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if !speaking { self.resumeHandsFree() } else if self.listener.hearsItself { self.listener.stop(keepingPending: true) }
         }
         typing.onEnd = { [weak self] in self?.resumeHandsFree() }
+        // After sleep the old audio session is often dead even though nothing reported it.
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, Prefs.handsFree else { return }
+                self.listener.stop()
+                self.resumeHandsFree()
+            }
+        }
+        AudioRoute.onInputChange { [weak self] in
+            MainActor.assumeIsolated { self?.resumeHandsFree() }
+        }
         typing.setEnabled(Power.saved.dictationActive())
         desktop.onPointer = { [weak self] acting in
             await MainActor.run {
@@ -487,13 +516,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         installEscapeMonitor()
         safety = SafetyGate(probe: { [desktop] in await AXProbe.target(for: $0, on: desktop) })
         takeover = Takeover()
-        takeover.start(hotKey: { [weak self] in
-            MainActor.assumeIsolated { self?.shortcut.event ?? (0, []) }
-        }, onTouch: { [weak self] kind in
-            // Escape has its own meaning (see installEscapeMonitor).
-            guard let self, kind != "escape", self.working, self.safety.interruptible else { return }
-            self.yieldToUser(auto: true)
-        })
+        startTakeover()
+        // Key monitors set up before Accessibility was granted see no keys; arm them again once it is.
+        accessibilityTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.rearmAfterAccessibilityGrant() }
+        }
         desktop.hold = hold
         patienceTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.giveUpIfStuck() }
@@ -528,8 +555,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        MainActor.assumeIsolated { ui.showInput() }
+        MainActor.assumeIsolated {
+            // The menu bar icon can be hidden behind the notch, so opening Glide again must show a window.
+            if chat?.isVisible == true || settings?.isVisible == true { ui.showInput() } else { showSettings(.general) }
+        }
         return false
+    }
+
+    @MainActor private func startTakeover() {
+        takeover.start(hotKey: { [weak self] in
+            MainActor.assumeIsolated { self?.shortcut.event ?? (0, []) }
+        }, onTouch: { [weak self] kind in
+            // Escape has its own meaning (see installEscapeMonitor).
+            guard let self, kind != "escape", self.working, self.safety.interruptible else { return }
+            self.yieldToUser(auto: true)
+        })
+    }
+
+    @MainActor private func rearmAfterAccessibilityGrant() {
+        let trusted = AXIsProcessTrusted()
+        defer { wasTrusted = trusted }
+        guard trusted, !wasTrusted else { return }
+        typing.setEnabled(Power.saved.dictationActive())
+        installEscapeMonitor()
+        startTakeover()
+        ui.flash("Accessibility is on. Voice typing and Esc now work.", seconds: 4)
     }
 
     @MainActor private func run(_ text: String, allowInstant: Bool = true) {
@@ -785,12 +835,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return noErr
         }, 2, &specs, me, nil)
-        for action in GlideAction.allCases { bind(action) }
-        guard Power.saved.assistantActive() else { return }
-        if !register(shortcut) {
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated { self.ui.flash("Another app is using \(self.shortcut.label). Pick another in Glide's Settings > General.", seconds: 8) }
-            }
+        // One message for every key another app already holds.
+        var taken = GlideAction.allCases.filter { !bind($0) }.compactMap { Shortcuts.label($0) }
+        if Power.saved.assistantActive(), !register(shortcut) {
+            askKeyWarned = true
+            taken.insert(shortcut.label, at: 0)
+        }
+        guard !taken.isEmpty else { return }
+        let message = "\(ListFormatter.localizedString(byJoining: taken)) \(taken.count == 1 ? "is" : "are") already used by another app. Change it in Settings > General."
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { self.ui.flash(message, seconds: 8) }
         }
     }
 
@@ -814,10 +868,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @discardableResult private func bind(_ action: GlideAction) -> Bool {
         if let old = actionKeys[action] { UnregisterEventHotKey(old) }
         actionKeys[action] = nil
+        takenKeys.remove(action)
+        HealthCheck.bindFailures.remove(action.rawValue)
         guard let s = Shortcuts.shortcut(for: action) else { return true }
         var ref: EventHotKeyRef?
         guard RegisterEventHotKey(s.code, s.modifiers, EventHotKeyID(signature: 0x474C4944, id: action.hotKeyID),
-                                  GetApplicationEventTarget(), 0, &ref) == noErr, let ref else { return false }
+                                  GetApplicationEventTarget(), 0, &ref) == noErr, let ref else {
+            takenKeys.insert(action)
+            HealthCheck.bindFailures.insert(action.rawValue)
+            return false
+        }
         actionKeys[action] = ref
         return true
     }
@@ -921,8 +981,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func register(_ s: Shortcut) -> Bool {
         unregister()
-        return RegisterEventHotKey(s.code, s.modifiers, EventHotKeyID(signature: 0x474C4944, id: 1),
-                                   GetApplicationEventTarget(), 0, &hotKey) == noErr
+        let ok = RegisterEventHotKey(s.code, s.modifiers, EventHotKeyID(signature: 0x474C4944, id: 1),
+                                     GetApplicationEventTarget(), 0, &hotKey) == noErr
+        if ok { HealthCheck.bindFailures.remove(HealthCheck.askKeyID) } else { HealthCheck.bindFailures.insert(HealthCheck.askKeyID) }
+        return ok
     }
 
     @objc private func changeShortcut() {
@@ -1079,6 +1141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: Esc twice stops
 
     private func installEscapeMonitor() {
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         keyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, event.keyCode == 53,
                   event.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) != Int64(getpid())
@@ -1233,6 +1296,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             w.model.newConversation = { [weak self] in self?.newConversation() }
             w.model.improve = { [weak self] arguments in self?.improve(arguments) }
             w.model.isImproving = { [weak self] in self?.improver?.isRunning == true }
+            w.model.takenKeys = { [weak self] in self?.takenKeys ?? [] }
             w.model.setHandsFree = { [weak self] on in
                 MainActor.assumeIsolated { self?.setHandsFree(on) }
             }

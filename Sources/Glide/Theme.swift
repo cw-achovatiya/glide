@@ -87,21 +87,23 @@ struct ThemedSwitch: ToggleStyle {
             let dark = scheme == .dark
             // On a white track a white knob would disappear.
             let knob = isOn && theme.accent == nil && dark ? Color(white: 0.11) : !isOn && dark ? Color(white: 0.72) : .white
-            Capsule()
-                .fill(isOn ? theme.ink.opacity(theme.accent == nil && !dark ? 0.88 : 1) : Color.primary.opacity(0.15))
-                .frame(width: 34, height: 20)
-                .overlay(alignment: isOn ? .trailing : .leading) {
-                    Circle()
-                        .fill(knob)
-                        .shadow(color: .black.opacity(dark ? 0 : 0.18), radius: 1, y: 0.5)
-                        .padding(2)
-                }
-                .opacity(enabled ? 1 : 0.4)
-                .contentShape(Capsule())
-                .onTapGesture {
-                    guard enabled else { return }
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { isOn.toggle() }
-                }
+            // A button, so Tab and Space reach it like any other control.
+            Button {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { isOn.toggle() }
+            } label: {
+                Capsule()
+                    .fill(isOn ? theme.ink.opacity(theme.accent == nil && !dark ? 0.88 : 1) : Color.primary.opacity(0.15))
+                    .frame(width: 34, height: 20)
+                    .overlay(alignment: isOn ? .trailing : .leading) {
+                        Circle()
+                            .fill(knob)
+                            .shadow(color: .black.opacity(dark ? 0 : 0.18), radius: 1, y: 0.5)
+                            .padding(2)
+                    }
+                    .opacity(enabled ? 1 : 0.4)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
         }
     }
 }

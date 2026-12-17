@@ -160,6 +160,9 @@ enum Prefs {
     }
 }
 
+/// "Glide 1.<n>", where build.sh stamps n from the commit count.
+let glideVersion = "Glide " + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "(dev build)")
+
 struct Permission: Identifiable {
     let title: String
     let why: String
@@ -213,6 +216,21 @@ struct Permission: Identifiable {
         }
     }
 
+    /// The privacy service a stale entry can be reset for, after an update left it switched on but not working.
+    var tccService: String? {
+        ["Accessibility": "Accessibility", "Screen Recording": "ScreenCapture"][title]
+    }
+
+    /// Clears Glide's entry for this permission, then asks again.
+    func reset() {
+        guard let tccService else { return }
+        let tool = Process()
+        tool.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        tool.arguments = ["reset", tccService, Bundle.main.bundleIdentifier ?? "dev.glide.app"]
+        if (try? tool.run()) != nil { tool.waitUntilExit() }
+        request()
+    }
+
     static var missing: [Permission] { all.filter { !$0.granted() } }
     static var allGranted: Bool { missing.isEmpty }
 }
@@ -244,6 +262,7 @@ final class SettingsModel: ObservableObject {
     var setPower: (Power) -> Void = { Power.saved = $0 }
     var improve: ([String]) -> Void = { _ in }
     var isImproving: () -> Bool = { false }
+    var takenKeys: () -> Set<GlideAction> = { [] }
 
     func binding<T>(_ get: @escaping () -> T, _ set: @escaping (T) -> Void) -> Binding<T> {
         Binding(get: get, set: { [weak self] value in
@@ -266,6 +285,7 @@ final class SettingsModel: ObservableObject {
 struct SettingsView: View {
     @ObservedObject var model: SettingsModel
     @AppStorage(Theme.key) private var theme = Theme.standard
+    @StateObject private var health = HealthCheck()
 
     var body: some View {
         HStack(spacing: 0) {
@@ -283,7 +303,7 @@ struct SettingsView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 760, height: 560)
+        .frame(minWidth: 760, minHeight: 420, idealHeight: 560)
         .toggleStyle(ThemedSwitch())
         .tint(theme.accent ?? .gray)
     }
@@ -357,15 +377,17 @@ struct SettingsView: View {
     }
 
     @ViewBuilder private var tokensUsed: some View {
-        let today = Usage.summary(since: Calendar.current.startOfDay(for: Date()))
-        let all = Usage.summary()
+        let spent = Usage.summaries(sinceToday: Calendar.current.startOfDay(for: Date()))
+        let today = spent.today, all = spent.all
+        // Antigravity and custom servers report no price, so their rows show none.
+        let money = { (spend: (tokens: Tokens, dollars: Double?)?) in spend.map { $0.dollars.map(Usage.dollars) ?? "Unpriced" } ?? Usage.dollars(0) }
         let rows = [("Your requests", "task"), ("Hands-free listening", "hands-free"), ("Voice typing cleanup", "dictation"), ("Learning from tasks", "self-improve")]
         Section {
             ForEach(rows, id: \.1) { name, source in
                 LabeledContent(name) {
                     VStack(alignment: .trailing, spacing: 1) {
-                        Text("\(Usage.dollars(today[source]?.dollars ?? 0)) today  ·  \(Usage.short(today[source]?.tokens.total ?? 0)) tokens")
-                        Text("\(Usage.dollars(all[source]?.dollars ?? 0)) in total  ·  \(Usage.short(all[source]?.tokens.total ?? 0)) tokens")
+                        Text("\(money(today[source])) today  ·  \(Usage.short(today[source]?.tokens.total ?? 0)) tokens")
+                        Text("\(money(all[source])) in total  ·  \(Usage.short(all[source]?.tokens.total ?? 0)) tokens")
                             .foregroundStyle(.secondary)
                     }
                     .font(.system(size: 12.5))
@@ -373,7 +395,7 @@ struct SettingsView: View {
                 }
             }
             LabeledContent("All of Glide") {
-                Text("\(Usage.dollars(today.values.reduce(0) { $0 + $1.dollars })) today  ·  \(Usage.dollars(all.values.reduce(0) { $0 + $1.dollars })) in total")
+                Text("\(Usage.dollars(today.values.reduce(0) { $0 + ($1.dollars ?? 0) })) today  ·  \(Usage.dollars(all.values.reduce(0) { $0 + ($1.dollars ?? 0) })) in total")
                     .font(.system(size: 12.5, weight: .semibold))
                     .monospacedDigit()
             }
@@ -609,6 +631,9 @@ struct SettingsView: View {
                     }
                 } label: {
                     Text(action.title)
+                    if model.takenKeys().contains(action) {
+                        Text("Taken by another app")
+                    }
                 }
             }
         } header: {
@@ -640,6 +665,9 @@ struct SettingsView: View {
                 Text("Conversation")
                 Text("Glide remembers what you just asked. Start fresh to clear that.")
             }
+        }
+        Section("About") {
+            Text(glideVersion).foregroundStyle(.secondary)
         }
     }
 
@@ -823,6 +851,7 @@ struct SettingsView: View {
         .sorted { $0.name < $1.name }
 
     @ViewBuilder private var permissions: some View {
+        HealthCheckSection(health: health)
         Section {
             ClaudeStatusRow()
         }
@@ -843,10 +872,20 @@ struct SettingsView: View {
                             if p.granted() {
                                 Label("Allowed", systemImage: "checkmark.circle.fill").foregroundStyle(Theme.on)
                             } else {
+                                if p.tccService != nil {
+                                    Button("Reset", action: p.reset)
+                                }
                                 Button("Allow", action: p.request)
                             }
                         }
                         .frame(height: 50)
+                        if !p.granted(), p.tccService != nil {
+                            Text("Use Reset if Glide is switched on in System Settings but still asks.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .trailing)
+                                .padding(.bottom, 8)
+                        }
                         if p.id != Permission.all.last?.id { Divider() }
                     }
                 }
@@ -864,11 +903,16 @@ final class SettingsWindow {
     func show(_ tab: SettingsTab) {
         model.tab = tab
         if window == nil {
-            let size = NSRect(x: 0, y: 0, width: 760, height: 560)
-            let w = NSWindow(contentRect: size, styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView], backing: .buffered, defer: false)
+            // Fits small screens: never taller than the space under the menu bar.
+            let room = (NSScreen.main?.visibleFrame.height ?? 560) - 20
+            let size = NSRect(x: 0, y: 0, width: 760, height: max(420, min(560, room)))
+            let w = NSWindow(contentRect: size, styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
             let host = NSHostingView(rootView: SettingsView(model: model))
+            // Only the minimum comes from SwiftUI, so the window stays resizable.
+            host.sizingOptions = [.minSize]
             host.frame = size
             w.contentView = host
+            w.contentMinSize = NSSize(width: 760, height: 420)
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
             w.title = "Glide Settings"

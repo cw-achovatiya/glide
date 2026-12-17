@@ -56,6 +56,11 @@ enum Providers {
             else { return false }
             return hasQuota(json)
         }
+        // Too old for Glide's flags: Automatic moves on rather than failing on every request.
+        if let version = run(path, ["--version"]),
+           HealthCheck.versionAtLeast(String(decoding: version, as: UTF8.self), HealthCheck.minimumClaude) == false {
+            return false
+        }
         guard let data = run(path, ["auth", "status"]),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return false }
@@ -99,30 +104,69 @@ enum Providers {
 
     /// The PATH an interactive login shell sets up, so installs through nvm, volta or asdf are found.
     /// Glide is started by launchd and inherits none of it.
-    static let loginPath: String = {
+    static var loginPath: String { loginEnvironment["PATH"] ?? "" }
+
+    /// The variables an interactive login shell sets up: PATH, and the API keys, cloud and proxy settings
+    /// people export in their profile.
+    static let loginEnvironment: [String: String] = {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh")
-        p.arguments = ["-ilc", "printf '<<glide>>%s<<glide>>' \"$PATH\""]
+        p.arguments = ["-ilc", "printf '<<glide>>'; /usr/bin/env; printf '<<glide>>'"]
         let out = Pipe()
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
         p.standardInput = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return "" }
-        // A shell profile that waits for input must not hold up Glide.
-        let timeout = DispatchWorkItem { p.terminate() }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 5, execute: timeout)
-        let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        timeout.cancel()
-        let parts = text.components(separatedBy: "<<glide>>")
-        return parts.count >= 3 ? parts[1] : ""
+        guard (try? p.run()) != nil else { return [:] }
+        // A shell profile that waits for input, or leaves a child holding the pipe, must not hold up Glide.
+        guard let data = Providers.output(of: p, out, within: 5) else { return [:] }
+        return Providers.parseEnvironment(String(decoding: data, as: UTF8.self))
     }()
 
-    /// What a CLI child gets: only what it needs from Glide's own environment, and a PATH that finds node and friends.
-    static func environment(for path: String) -> [String: String] {
+    /// `env` output between the markers as a dictionary. A value spread over several lines keeps only its first.
+    static func parseEnvironment(_ text: String) -> [String: String] {
+        let parts = text.components(separatedBy: "<<glide>>")
+        guard parts.count >= 3 else { return [:] }
+        var env: [String: String] = [:]
+        for line in parts[1].split(separator: "\n") {
+            guard let eq = line.firstIndex(of: "="), eq != line.startIndex else { continue }
+            env[String(line[..<eq])] = String(line[line.index(after: eq)...])
+        }
+        return env
+    }
+
+    /// Everything the process prints, or nil when that takes longer than `seconds`; the process is then killed.
+    static func output(of p: Process, _ out: Pipe, within seconds: Double) -> Data? {
+        final class Box: @unchecked Sendable { var data = Data() }
+        let box = Box(), done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            box.data = out.fileHandleForReading.readDataToEndOfFile()
+            done.signal()
+        }
+        guard done.wait(timeout: .now() + seconds) == .success else {
+            kill(p.processIdentifier, SIGKILL)
+            return nil
+        }
+        p.waitUntilExit()
+        return box.data
+    }
+
+    /// Sign-in, cloud and proxy settings the CLI needs. Not for the custom server: the user's own Anthropic
+    /// key or cloud account must not be sent there.
+    static func passesThrough(_ key: String, custom: Bool) -> Bool {
+        if key == "NODE_EXTRA_CA_CERTS" || key.uppercased().hasSuffix("_PROXY") { return true }
+        return !custom && ["ANTHROPIC_", "CLAUDE_CODE_", "AWS_", "GOOGLE_"].contains { key.hasPrefix($0) }
+    }
+
+    /// What a CLI child gets: only what it needs from Glide's own environment and the login shell's,
+    /// and a PATH that finds node and friends.
+    static func environment(for path: String, provider: Provider = .claude) -> [String: String] {
         var env: [String: String] = [:]
         let parent = ProcessInfo.processInfo.environment
+        for (key, value) in loginEnvironment.merging(parent, uniquingKeysWith: { $1 }) where passesThrough(key, custom: provider == .custom) {
+            env[key] = value
+        }
         for key in ["HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "CLAUDE_CONFIG_DIR"] {
-            env[key] = parent[key]
+            env[key] = parent[key] ?? loginEnvironment[key]
         }
         let own = (path as NSString).deletingLastPathComponent
         env["PATH"] = [own, "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", loginPath]

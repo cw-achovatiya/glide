@@ -32,6 +32,8 @@ final class TextPolish: @unchecked Sendable {
     private var process: Process?
     private var input: FileHandle?
     private var output: FileHandle?
+    private var log: StderrLog?
+    private var unpriced = false
 
     init(cleanup: Bool) {
         guard let (provider, command) = try? Providers.resolve(nil), provider != .antigravity else { return }
@@ -44,7 +46,7 @@ final class TextPolish: @unchecked Sendable {
             "--system-prompt", Self.prompt(cleanup: cleanup),
         ]
         p.currentDirectoryURL = Journal.home
-        var env = Providers.environment(for: command)
+        var env = Providers.environment(for: command, provider: provider)
         if provider == .custom {
             env.merge(Providers.customEnvironment(url: Prefs.customURL, model: Prefs.customModel, token: Providers.customToken)) { $1 }
         }
@@ -52,8 +54,11 @@ final class TextPolish: @unchecked Sendable {
         let inPipe = Pipe(), outPipe = Pipe()
         p.standardInput = inPipe
         p.standardOutput = outPipe
-        p.standardError = FileHandle.nullDevice
+        let log = StderrLog("dictation")
+        p.standardError = log.pipe
         guard (try? p.run()) != nil else { return }
+        self.log = log
+        unpriced = provider != .claude
         process = p
         input = inPipe.fileHandleForWriting
         output = outPipe.fileHandleForReading
@@ -90,12 +95,18 @@ final class TextPolish: @unchecked Sendable {
                 guard let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
                       event["type"] as? String == "result"
                 else { continue }
-                if let tokens = Tokens(event: event) { Usage.record("dictation", tokens, model: Usage.model(of: event)) }
+                if let tokens = Tokens(event: event) {
+                    Usage.record("dictation", tokens, model: Usage.model(of: event), cost: Usage.cost(of: event), unpriced: unpriced)
+                }
                 guard event["is_error"] as? Bool != true, let result = event["result"] as? String else { return nil }
                 return Self.accept(result, for: text)
             }
             let chunk = output.availableData
-            if chunk.isEmpty { return nil }
+            if chunk.isEmpty {
+                // Dictation falls back to the plain text, so the reason is only kept in the voice report.
+                if let why = log?.lastLine, why.contains("unknown option") { VoiceLog.add(FriendlyError.update) }
+                return nil
+            }
             buffer.append(chunk)
         }
     }

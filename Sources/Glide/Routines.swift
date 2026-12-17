@@ -79,7 +79,7 @@ final class Routines {
         lock.withLock {
             defer { recording = nil }
             // Keys on their own would go to whichever app happens to be in front next time.
-            guard succeeded, let r = recording, r.usable, case .open = r.steps.first else { return }
+            guard succeeded, let r = recording, r.usable, case .open = r.steps.first, Self.named(r.steps, in: r.key) else { return }
             var all = load()
             if var entry = all[r.key], entry.steps == r.steps {
                 entry.seen += 1
@@ -97,8 +97,23 @@ final class Routines {
     func steps(for request: String) -> [Step]? {
         guard let key = Self.key(for: request) else { return nil }
         return lock.withLock {
-            guard let entry = load()[key], entry.seen >= 2 else { return nil }
+            guard let entry = load()[key], entry.seen >= 2, Self.named(entry.steps, in: key) else { return nil }
             return entry.steps
+        }
+    }
+
+    /// True when the request names everything the steps open, by app name or site, so "open it" in any
+    /// language, which means whatever is on screen, is never stored or replayed.
+    static func named(_ steps: [Step], in key: String) -> Bool {
+        let words = Set(key.split(separator: " ").map(String.init))
+        return steps.allSatisfy { step in
+            guard case let .open(target, app) = step else { return true }
+            let host = URL(string: target)?.host ?? ""
+            let generic: Set<String> = ["www", "com", "org", "net", "app", "the", "http", "https", "applications"]
+            let names = (host.isEmpty ? "\(target) \(app ?? "")" : host).lowercased()
+                .split { !$0.isLetter && !$0.isNumber }.map(String.init)
+                .filter { $0.count >= 3 && !generic.contains($0) }
+            return !words.isDisjoint(with: names)
         }
     }
 

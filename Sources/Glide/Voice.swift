@@ -43,38 +43,85 @@ final class Voice {
         backup.begin()
         backingUp = true
         seen.withLock { $0 = 0 }
+        feed.set(r)
         let format: AVAudioFormat
-        do { format = try startEngine(r) } catch {
+        do { format = try startEngine() } catch {
+            feed.set(nil)
             backingUp = false
             backup.discard()
             throw error
         }
         recording = true
+        self.onPartial = onPartial
+        // A Bluetooth headset switching to its call profile, or a mic plugged in, stops the engine.
+        observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard let self, self.recording, !self.ending, note.object as? AVAudioEngine === self.engine else { return }
+                VoiceLog.add("key: the audio device changed, restarting the microphone")
+                self.restartEngine()
+            }
+        }
         // Some audio setups start without delivering any sound. One restart usually clears it.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            guard let self, self.recording, self.seen.withLock({ $0 }) == 0 else { return }
+            guard let self, self.recording, !self.ending, self.seen.withLock({ $0 }) == 0 else { return }
             VoiceLog.add("key: no audio arrived from the microphone, restarting it")
-            self.engine.inputNode.removeTap(onBus: 0)
-            self.engine.stop()
-            do { _ = try self.startEngine(r) } catch { VoiceLog.add("key: restart failed: \(error.localizedDescription)") }
+            self.restartEngine()
         }
         VoiceLog.add("key: listening on \(AVCaptureDevice.default(for: .audio)?.localizedName ?? "unknown mic"), \(Int(format.sampleRate)) Hz\(apple == nil ? ", Apple speech unavailable" : "")")
-        if let (recognizer, r) = apple { listen(recognizer, r, onPartial) }
+        if let (recognizer, r) = apple { listen(recognizer, r) }
     }
 
     /// Counts the buffers the microphone has delivered, to notice one that is silent from the start.
     private let seen = OSAllocatedUnfairLock(initialState: 0)
 
+    /// The request the microphone feeds, swapped from the main thread while the audio thread appends.
+    private final class Feed: @unchecked Sendable {
+        private let lock = NSLock()
+        private var request: SFSpeechAudioBufferRecognitionRequest?
+        func set(_ r: SFSpeechAudioBufferRecognitionRequest?) { lock.withLock { request = r } }
+        func append(_ b: AVAudioPCMBuffer) { lock.withLock { request?.append(b) } }
+    }
+
+    private let feed = Feed()
+    private var observer: NSObjectProtocol?
+    private var onPartial: (String) -> Void = { _ in }
+    /// `finish()` has ended the audio; the recognition task ending now is expected.
+    private var ending = false
+    private var requestStarted = Date.distantPast
+    private var format: AVAudioFormat?
+    /// The chosen language has no recogniser on this Mac, so the system language is in use.
+    private var languageMissing: String?
+
+    /// Stops the microphone and starts it again on whatever device is current, once more after 0.5 s if that fails.
+    private func restartEngine(retry: Bool = true) {
+        // The engine may already be stopped by the change, with its tap still installed.
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        let before = format
+        do {
+            let now = try startEngine()
+            // A new sample rate mid-request can confuse the recogniser, so the words so far are kept and a new one starts.
+            if let before, before.sampleRate != now.sampleRate || before.channelCount != now.channelCount { renew() }
+        } catch {
+            VoiceLog.add("key: restart failed: \(error.localizedDescription)")
+            guard retry else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self, self.recording, !self.ending else { return }
+                self.restartEngine(retry: false)
+            }
+        }
+    }
+
     /// A fresh engine each time: a reused one keeps a stale tap after the microphone changes.
-    private func startEngine(_ r: SFSpeechAudioBufferRecognitionRequest?) throws -> AVAudioFormat {
+    private func startEngine() throws -> AVAudioFormat {
         engine = AVAudioEngine()
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { throw GlideError("No microphone found") }
-        let audio = self.audio, backup = AudioBackup.shared, seen = self.seen
+        let audio = self.audio, backup = AudioBackup.shared, seen = self.seen, feed = self.feed
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
             seen.withLock { $0 += 1 }
-            r?.append(buffer)
+            feed.append(buffer)
             audio.append(buffer)
             backup.append(buffer)
             AudioLevel.report(buffer)
@@ -84,6 +131,7 @@ final class Voice {
             input.removeTap(onBus: 0)
             throw error
         }
+        self.format = format
         return format
     }
 
@@ -93,7 +141,7 @@ final class Voice {
         let (recognizer, r) = try prepare()
         let file = try AVAudioFile(forReading: url)
         recording = true
-        listen(recognizer, r) { _ in }
+        listen(recognizer, r)
         audio.speechStarted()
         let rate = file.processingFormat.sampleRate
         while file.framePosition < file.length {
@@ -110,19 +158,42 @@ final class Voice {
         guard SFSpeechRecognizer.authorizationStatus() == .authorized else {
             throw GlideError("Turn on Speech Recognition in Glide's Settings > Permissions")
         }
-        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: Prefs.language)) ?? SFSpeechRecognizer(),
-              recognizer.isAvailable
+        let chosen = SFSpeechRecognizer(locale: Locale(identifier: Prefs.language))
+        if chosen == nil {
+            languageMissing = Prefs.language
+            VoiceLog.add("key: no Apple recogniser for \(Prefs.language), using the system language")
+        }
+        guard let recognizer = chosen ?? SFSpeechRecognizer(), recognizer.isAvailable
         else { throw GlideError("Speech recognition is not available right now") }
         self.recognizer = recognizer
+        return (recognizer, Self.request(for: recognizer))
+    }
+
+    private static func request(for recognizer: SFSpeechRecognizer) -> SFSpeechAudioBufferRecognitionRequest {
         let r = SFSpeechAudioBufferRecognitionRequest()
         r.shouldReportPartialResults = true
         r.addsPunctuation = true
         r.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
-        return (recognizer, r)
+        return r
     }
 
-    private func listen(_ recognizer: SFSpeechRecognizer, _ r: SFSpeechAudioBufferRecognitionRequest, _ onPartial: @escaping (String) -> Void) {
+    /// Server recognition stops after about a minute, so a long dictation goes on in a new request.
+    /// What was heard so far is kept; the microphone is re-pointed through `feed` without a gap.
+    private func renew() {
+        guard request != nil, let recognizer, recognizer.isAvailable else { return }
+        VoiceLog.add("key: recognition ended mid-dictation, continuing in a new request")
+        let old = task
+        committed = text
+        lastSegment = ""
+        let r = Self.request(for: recognizer)
+        feed.set(r)
+        listen(recognizer, r)
+        old?.cancel()
+    }
+
+    private func listen(_ recognizer: SFSpeechRecognizer, _ r: SFSpeechAudioBufferRecognitionRequest) {
         request = r
+        requestStarted = Date()
         task = recognizer.recognitionTask(with: r) { [weak self] result, error in
             let heard = result?.bestTranscription.formattedString
             // On device, a pause closes a segment and the next result starts again from empty.
@@ -136,19 +207,26 @@ final class Voice {
                 }
                 if let heard, !heard.isEmpty, heard != self.lastSegment {
                     self.text = self.committed.isEmpty ? heard : self.committed + " " + heard
-                    onPartial(self.text)
+                    self.onPartial(self.text)
                     if segmentDone {
                         self.committed = self.text
                         self.lastSegment = heard
                     }
                 }
-                if ended { self.release() }
+                guard ended else { return }
+                // A request that ends within seconds is broken, not timed out; renewing it would only loop.
+                if self.recording, !self.ending, self.engine.isRunning, Date().timeIntervalSince(self.requestStarted) > 5 {
+                    self.renew()
+                } else {
+                    self.release()
+                }
             }
         }
     }
 
     func finish() async -> String {
         guard recording else { return "" }
+        ending = true
         stopAudio()
         if let r = request {
             r.endAudio()
@@ -159,13 +237,15 @@ final class Voice {
                 }
             }
         }
-        let heard = text, failure = self.failure
+        let heard = text, failure = self.failure, languageMissing = self.languageMissing
         let samples = audio.take()
         let backup = backingUp ? AudioBackup.shared.end() : nil
         backingUp = false
         cancel()
+        // Over two minutes the live copy is dropped; the saved file still holds all of it for a downloaded model.
+        let whole = samples.isEmpty && SpeechModelStore.shared.selected != .apple ? backup.flatMap(AudioBackup.samples(of:)) ?? [] : samples
         // `heard` is the newest partial too, so a model that returns nothing falls back to it.
-        var final = await SpeechModelStore.shared.service.text(for: samples, builtIn: heard)
+        var final = await SpeechModelStore.shared.service.text(for: whole, builtIn: heard)
         if final.isEmpty, let backup {
             final = await transcribe(backup)
             VoiceLog.add("key: retried from the saved audio, \(final.count) characters")
@@ -173,6 +253,7 @@ final class Voice {
         VoiceLog.add("key: \(VoiceLog.peak(samples)), Apple heard \(heard.count) characters, final \(final.count) characters")
         if final.isEmpty {
             whyNothing = Self.explain(samples: samples, failure: failure)
+            if let languageMissing { whyNothing += ". Apple speech has no \(languageMissing) on this Mac, so the system language was used" }
             if keepFailed(backup) { whyNothing += Self.savedNote }
         } else if let backup {
             AudioBackup.shared.markSucceeded(backup)
@@ -260,7 +341,10 @@ final class Voice {
         }
     }
 
-    static func explain(samples: [Float], failure: String?, dictationOn: Bool = Permission.dictationOn) -> String {
+    static func explain(samples: [Float], failure: String?, dictationOn: Bool = Permission.dictationOn,
+                        micAllowed: Bool = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized) -> String {
+        // A revoked permission delivers silence, which would otherwise read as the wrong mic.
+        if !micAllowed { return "Glide can't use the microphone. Turn on Microphone in Glide's Settings > Permissions" }
         // Empty samples mean a recording too long to keep, which says nothing about the microphone.
         if !samples.isEmpty, samples.count >= Int(SpeechAudio.rate), !SpeechAudio.worthTranscribing(samples) {
             return "Your microphone is silent. Pick the right one in System Settings > Sound > Input"
@@ -274,6 +358,12 @@ final class Voice {
 
     func cancel() {
         stopAudio()
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = nil
+        feed.set(nil)
+        ending = false
+        onPartial = { _ in }
+        languageMissing = nil
         if backingUp { AudioBackup.shared.discard() }
         backingUp = false
         recording = false

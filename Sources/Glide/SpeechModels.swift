@@ -182,7 +182,7 @@ final class SpeechModelStore: ObservableObject {
         let download = self.download, service = self.service
         tasks[model] = Task { [weak self] in
             do {
-                try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
                 try await download(model, target) { fraction in
                     Task { @MainActor [weak self] in self?.progress(model, fraction) }
                 }

@@ -9,6 +9,8 @@ final class Takeover {
 
     func start(hotKey: @escaping () -> (CGKeyCode, CGEventFlags), onTouch: @escaping (_ kind: String) -> Void) {
         let mask: NSEvent.EventTypeMask = [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
+        // Started again once Accessibility is granted; one monitor only.
+        if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { event in
             guard let e = event.cgEvent, Self.isUserTouch(e, ownPID: Int64(getpid()), hotKey: hotKey()) else { return }
             let kind = event.type == .keyDown ? (event.keyCode == 53 ? "escape" : "key") : event.type == .scrollWheel ? "scroll" : "click"

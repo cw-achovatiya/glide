@@ -87,9 +87,11 @@ enum TextInsert {
     }
 
     static func pressCommandV() -> Bool {
+        // V is not the same physical key on every layout (Dvorak, AZERTY variants).
+        let v = (try? Keys.parse("cmd+v"))?.0 ?? 9
         guard AXIsProcessTrusted(), let source = CGEventSource(stateID: .privateState),
-              let down = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: true),
-              let up = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: false)
+              let down = CGEvent(keyboardEventSource: source, virtualKey: v, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: v, keyDown: false)
         else { return false }
         down.flags = .maskCommand
         up.flags = .maskCommand
