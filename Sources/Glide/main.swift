@@ -45,6 +45,9 @@ if let i = arguments.firstIndex(of: "--shot") {
         talking.partial = "Only look at companies in Gujarat"
         let long = String(repeating: "**What I need from you**\n1. **Who should I look for?** Give me the job titles, industry and country.\n\n", count: 10)
         let views: [(String, NSSize, AnyView)] = [
+            ("pill-dictating", NSSize(width: 92, height: 34), AnyView({ () -> PillView in let m = PillModel(); m.mode = .dictating; m.text = ""; m.busy = false; m.running = true; return PillView(model: m) }())),
+            ("pill-dictating-busy", NSSize(width: 92, height: 34), AnyView({ () -> PillView in let m = PillModel(); m.mode = .dictating; m.text = ""; m.busy = true; m.running = true; return PillView(model: m) }())),
+            ("pill-dictating-locked", NSSize(width: 270, height: 34), AnyView({ () -> PillView in let m = PillModel(); m.mode = .dictating; m.text = "Press right ⌥ to finish"; m.busy = false; m.running = true; return PillView(model: m) }())),
             ("pill-working", NSSize(width: 500, height: 52), AnyView({ () -> PillView in let m = PillModel(); m.mode = .working; m.text = "Opening the message"; m.running = true; return PillView(model: m) }())),
             ("pill-paused", NSSize(width: 500, height: 52), AnyView({ () -> PillView in let m = PillModel(); m.mode = .paused; m.text = "Paused. Esc again to stop"; m.running = true; return PillView(model: m) }())),
 

@@ -102,12 +102,14 @@ struct Spinner: View {
 
 // MARK: Pill
 
-enum PillMode { case input, listening, working, paused, flash, resting }
+enum PillMode { case input, listening, working, paused, dictating, flash, resting }
 
 final class PillModel: ObservableObject {
     @Published var mode: PillMode = .flash
     @Published var text = ""
     @Published var running = false
+    /// Voice typing is turning speech into text: the bars give way to a spinner.
+    @Published var busy = false
     var onStop: (() -> Void)?
     var onPause: (() -> Void)?
     var onResume: (() -> Void)?
@@ -115,12 +117,17 @@ final class PillModel: ObservableObject {
     static let height: CGFloat = 52
     static let width: CGFloat = 500
     static let restingSize = NSSize(width: 132, height: 34)
+    static let dictatingHeight: CGFloat = 34
     /// Where the text (and the input field) starts inside the pill.
     static let textX: CGFloat = 64
 
     /// Fixed width, except a flash grows (up to 660) so a short answer is not cut off.
     static func size(for mode: PillMode, text: String = "") -> NSSize {
         if mode == .resting { return restingSize }
+        if mode == .dictating {
+            let label = (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12.5, weight: .medium)]).width
+            return NSSize(width: text.isEmpty ? 92 : min(ceil(14 + 34 + 8 + label + 16), 360), height: dictatingHeight)
+        }
         guard mode == .flash else { return NSSize(width: width, height: height) }
         let textWidth = (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 14.5, weight: .medium)]).width
         return NSSize(width: min(max(width, ceil(textX + textWidth + 26)), 660), height: height)
@@ -133,7 +140,23 @@ struct PillView: View {
     var body: some View {
         let resting = model.mode == .resting
         Group {
-            if resting {
+            if model.mode == .dictating {
+                HStack(spacing: 8) {
+                    ZStack {
+                        Waveform(bars: 7, running: model.running && !model.busy).frame(width: 34, height: 18)
+                            .opacity(model.busy ? 0 : 1).scaleEffect(model.busy ? 0.6 : 1)
+                        Spinner(running: model.running && model.busy)
+                            .opacity(model.busy ? 1 : 0).scaleEffect(model.busy ? 1 : 0.6)
+                    }
+                    .frame(width: 34, height: 18)
+                    if !model.text.isEmpty {
+                        Text(model.text).font(.system(size: 12.5, weight: .medium)).foregroundStyle(Look.muted).lineLimit(1)
+                            .transition(.opacity)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .transition(.opacity)
+            } else if resting {
                 HStack(spacing: 8) {
                     Waveform(bars: 5, running: model.running).frame(width: 22, height: 14)
                     Text("Listening").font(.system(size: 12.5, weight: .medium)).foregroundStyle(Look.muted)
@@ -172,8 +195,9 @@ struct PillView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .glideChrome(radius: (resting ? PillModel.restingSize.height : PillModel.height) / 2)
+        .glideChrome(radius: (resting ? PillModel.restingSize.height : model.mode == .dictating ? PillModel.dictatingHeight : PillModel.height) / 2)
         .animation(Look.reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.34, dampingFraction: 0.86), value: model.mode)
+        .animation(Look.reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.85), value: model.busy)
     }
 
     @ViewBuilder private var leading: some View {
@@ -564,10 +588,11 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         let target = pillFrame(for: mode, text: text)
         model.mode = mode
         model.text = text
+        if mode != .dictating { model.busy = false }
         model.running = true
         field.isHidden = !input
         pill.wantsKey = input
-        pill.ignoresMouseEvents = passThrough || mode == .resting
+        pill.ignoresMouseEvents = passThrough || mode == .resting || mode == .dictating
         if !input, pill.isKeyWindow {
             // Give the keyboard back to the app underneath before anything is typed.
             pill.orderOut(nil)
@@ -628,6 +653,12 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
 
     func showListening(_ text: String) {
         present(.listening, text: text)
+    }
+
+    /// Voice typing: a small capsule with live bars, and a spinner while the words are being turned into text.
+    func showDictating(_ label: String = "", busy: Bool = false) {
+        model.busy = busy
+        present(.dictating, text: label)
     }
 
     func showPaused(_ text: String) {
@@ -711,7 +742,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
 
     func setPassThrough(_ on: Bool) {
         passThrough = on
-        pill.ignoresMouseEvents = on || model.mode == .resting
+        pill.ignoresMouseEvents = on || model.mode == .resting || model.mode == .dictating
         card?.ignoresMouseEvents = on
     }
 

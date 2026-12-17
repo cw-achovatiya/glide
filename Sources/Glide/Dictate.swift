@@ -87,7 +87,7 @@ final class Dictate {
             begin()
         case .lock:
             tapTimer?.invalidate()
-            show("Dictating. Press \(Prefs.dictationKey.name) to finish")
+            show("Press \(Prefs.dictationKey.short) to finish")
         case .waitForSecondTap:
             tapTimer?.invalidate()
             tapTimer = Timer.scheduledTimer(withTimeInterval: DictationPress.doubleTap, repeats: false) { [weak self] _ in
@@ -106,8 +106,8 @@ final class Dictate {
     }
 
     /// The listening pill replaces Glide's input field, so it stays away while the user is dictating into that.
-    private func show(_ text: String) {
-        if !ui.typingInField { ui.showListening(text) }
+    private func show(_ label: String, busy: Bool = false) {
+        if !ui.typingInField { ui.showDictating(label, busy: busy) }
     }
 
     /// A paste posted while the dictation key is still down can arrive as ⌘⌥V.
@@ -121,10 +121,8 @@ final class Dictate {
     private func begin() {
         onBegin()
         do {
-            try voice.start { [weak self] partial in
-                guard let self, self.recording, self.showTimer == nil, !partial.isEmpty else { return }
-                self.show(partial)
-            }
+            // What is being said is not shown: a calm capsule with moving bars is all the user needs.
+            try voice.start { _ in }
         } catch {
             press.reset()
             onEnd()
@@ -138,7 +136,7 @@ final class Dictate {
                 guard let self else { return }
                 self.showTimer = nil
                 guard self.recording, !self.press.locked else { return }
-                self.show("Dictating")
+                self.show("")
                 if self.polish == nil, Prefs.dictationCleanup { self.polish = TextPolish(cleanup: true) }
             }
         }
@@ -165,7 +163,7 @@ final class Dictate {
         guard recording else { return }
         recording = false
         finishing = true
-        show("…")
+        show("", busy: true)
         let warm = polish
         polish = nil
         Task { @MainActor in
