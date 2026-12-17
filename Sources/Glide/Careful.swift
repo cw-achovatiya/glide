@@ -82,10 +82,15 @@ final class CarefulDesktop: Desktop {
     private let lock = NSLock()
     /// The shortcut that was expected to open or focus something and visibly did nothing.
     private var deadShortcut: String?
+    /// Whether anything has been done since the agent last saw the screen.
+    private var actedSinceFrame = false
 
     init(_ base: Desktop) { self.base = base }
 
-    func frame() async throws -> Data { try await base.frame() }
+    func frame() async throws -> Data {
+        lock.withLock { actedSinceFrame = false }
+        return try await base.frame()
+    }
     func zoom(x: Double, y: Double, width: Double, height: Double) async throws -> Data {
         try await base.zoom(x: x, y: y, width: width, height: height)
     }
@@ -106,6 +111,8 @@ final class CarefulDesktop: Desktop {
     }
 
     private func run(_ action: Action) async throws -> String? {
+        if case .wait(let seconds) = action { return try await wait(upTo: seconds) }
+        lock.withLock { actedSinceFrame = true }
         switch action {
         case let .drag(x, y, toX, toY):
             return try await drag(from: CGPoint(x: x, y: y), to: CGPoint(x: toX, y: toY))
@@ -127,6 +134,32 @@ final class CarefulDesktop: Desktop {
             try await base.perform(action)
         default:
             try await base.perform(action)
+        }
+        return nil
+    }
+
+    /// The requested time is a ceiling. After an action, this returns as soon as the screen has been still for a
+    /// moment. A wait on its own means the agent saw something unfinished, so it first waits for that to change.
+    private func wait(upTo seconds: Double) async throws -> String? {
+        let limit = min(max(seconds, 0), 15)
+        let start = Date()
+        guard var previous = try? await snapshot() else {
+            try await base.perform(.wait(limit))
+            return nil
+        }
+        var changed = lock.withLock { actedSinceFrame }
+        var stillSince = Date()
+        while Date().timeIntervalSince(start) < limit {
+            try await Task.sleep(nanoseconds: 120_000_000)
+            guard let now = try? await snapshot() else { continue }
+            if now.changedCells(from: previous) >= 4 {
+                changed = true
+                stillSince = Date()
+            }
+            previous = now
+            if changed, Date().timeIntervalSince(stillSince) >= 0.45 {
+                return "ready after \(String(format: "%.1f", Date().timeIntervalSince(start)))s of \(String(format: "%.1f", limit))s"
+            }
         }
         return nil
     }

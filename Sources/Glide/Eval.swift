@@ -343,6 +343,25 @@ func runGuardEval() async -> Bool {
     }
     check("a drag that does nothing is reported as a failure", reported)
 
+    func timed(_ action: Action) async -> Double {
+        let start = Date()
+        try? await desktop.perform(action)
+        return Date().timeIntervalSince(start)
+    }
+    await web.load("<div class=pad><button>Ready</button></div>")
+    _ = try? await desktop.frame()
+    try? await desktop.perform(.click(x: 60, y: 40, button: "left", count: 1, modifiers: []))
+    check("a wait after an action ends as soon as the screen is still", await timed(.wait(4)) < 1.5)
+
+    await web.load("""
+        <div class=pad>Loading</div><script>setTimeout(()=>{document.body.style.background='#123';
+        document.body.innerHTML='<div style="width:900px;height:600px;background:#c33"></div>'},1600)</script>
+        """)
+    _ = try? await desktop.frame()
+    let patient = await timed(.wait(6))
+    check("a wait on its own lasts until the awaited change appears", patient > 1.3)
+    check("and ends shortly after it, not at the ceiling", patient < 4)
+
     let log = ActionLog.shared.drain()
     check("every action was recorded", log.count >= 9)
     check("failures were recorded as failures", log.contains { $0["ok"] as? Bool == false })
