@@ -20,7 +20,7 @@ final class Tools {
     private let lock = NSLock()
     private var confirming = false
     /// The last frame handed to the model after an action, to tell it when nothing changed instead of sending the same picture again.
-    private var shown: (raster: Raster, at: Date)?
+    private var shown: (frame: Data, at: Date)?
 
     init(desktop: Desktop, presenter: Presenter, playbook: Playbook = Playbook(), gate: SafetyGate = SafetyGate(), patience: Patience = Patience(), hold: Hold = Hold(), liveSystem: Bool = false) {
         self.hold = hold
@@ -175,16 +175,16 @@ final class Tools {
         return out
     }
 
-    /// Text instead of a picture, when the screen is the same as the frame the model last saw a moment ago.
+    /// Text instead of a picture, only when the new frame is byte for byte the one the model saw a moment ago.
+    /// Anything that changed on screen, however small, changes the bytes, so a step that did something is never mistaken for one that did not.
     private func unchanged(_ frame: Data) -> String? {
-        guard let now = try? Raster(jpeg: frame, width: 160, height: 100) else { return nil }
-        let before = lock.withLock { () -> (raster: Raster, at: Date)? in
+        let before = lock.withLock { () -> (frame: Data, at: Date)? in
             let old = shown
-            shown = (now, Date())
+            shown = (frame, Date())
             return old
         }
-        guard let before, Date().timeIntervalSince(before.at) < 60, now.changedCells(from: before.raster) <= 2 else { return nil }
-        return "The screen looks the same as the last frame you saw, so none was sent. Your last step may have had no effect. Call look if you need to see it again."
+        guard let before, before.frame == frame, Date().timeIntervalSince(before.at) < 60 else { return nil }
+        return "Nothing on the screen changed since the last frame you saw, so no new picture was sent. Call look to see it again."
     }
 
     private func run(_ name: String, _ args: [String: Any]) async throws -> [[String: Any]] {
