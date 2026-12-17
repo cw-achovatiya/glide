@@ -1,4 +1,5 @@
 import AVFoundation
+import os
 import Speech
 
 /// Push-to-talk dictation with Apple's recognizer, on device when the Mac supports it. If that can't run
@@ -19,6 +20,13 @@ final class Voice {
     private let audio = SpeechAudio()
     /// Why the last `finish()` returned nothing, in words for the user.
     private(set) var whyNothing = "I didn't catch that"
+    /// The microphone audio is being copied to `AudioBackup`.
+    private var backingUp = false
+    /// The last utterance that came back empty, still saved.
+    private var failedBackup: URL?
+
+    /// The last `finish()` came back empty and its audio is still saved.
+    var canRetry: Bool { failedBackup.map { FileManager.default.fileExists(atPath: $0.path) } ?? false }
 
     func start(onPartial: @escaping (String) -> Void) throws {
         cancel()
@@ -35,16 +43,21 @@ final class Voice {
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { throw GlideError("No microphone found") }
-        let audio = self.audio
+        let audio = self.audio, backup = AudioBackup.shared
         audio.speechStarted()
+        backup.begin()
+        backingUp = true
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
             r?.append(buffer)
             audio.append(buffer)
+            backup.append(buffer)
             AudioLevel.report(buffer)
         }
         engine.prepare()
         do { try engine.start() } catch {
             input.removeTap(onBus: 0)
+            backingUp = false
+            backup.discard()
             throw error
         }
         recording = true
@@ -126,11 +139,103 @@ final class Voice {
         }
         let heard = text, failure = self.failure
         let samples = audio.take()
+        let backup = backingUp ? AudioBackup.shared.end() : nil
+        backingUp = false
         cancel()
-        let final = await SpeechModelStore.shared.service.text(for: samples, builtIn: heard)
+        // `heard` is the newest partial too, so a model that returns nothing falls back to it.
+        var final = await SpeechModelStore.shared.service.text(for: samples, builtIn: heard)
+        if final.isEmpty, let backup {
+            final = await transcribe(backup)
+            VoiceLog.add("key: retried from the saved audio, \(final.count) characters")
+        }
         VoiceLog.add("key: \(VoiceLog.peak(samples)), Apple heard \(heard.count) characters, final \(final.count) characters")
-        if final.isEmpty { whyNothing = Self.explain(samples: samples, failure: failure) }
+        if final.isEmpty {
+            whyNothing = Self.explain(samples: samples, failure: failure)
+            if keepFailed(backup) { whyNothing += Self.savedNote }
+        } else if let backup {
+            AudioBackup.shared.markSucceeded(backup)
+        }
         return final
+    }
+
+    /// Transcribes the newest saved utterance again. Empty if that fails too.
+    func retryLast() async -> String {
+        guard let url = AudioBackup.shared.latest() else { return "" }
+        let text = await transcribe(url)
+        if text.isEmpty {
+            whyNothing = "I didn't catch that" + (keepFailed(url) ? Self.savedNote : "")
+        } else {
+            AudioBackup.shared.markSucceeded(url)
+            failedBackup = nil
+        }
+        return text
+    }
+
+    private static let savedNote = ". Your audio is saved for 24 hours"
+
+    /// Keeps audio with speech in it for a later retry; silence is deleted.
+    private func keepFailed(_ url: URL?) -> Bool {
+        failedBackup = nil
+        guard let url else { return false }
+        guard let saved = AudioBackup.samples(of: url), SpeechAudio.worthTranscribing(saved) else {
+            AudioBackup.shared.dismiss(url)
+            return false
+        }
+        AudioBackup.shared.markFailed(url)
+        failedBackup = url
+        return true
+    }
+
+    /// Text for a saved utterance from the engine that was not used live, then from the selected one.
+    private func transcribe(_ url: URL) async -> String {
+        guard let samples = AudioBackup.samples(of: url), SpeechAudio.worthTranscribing(samples) else { return "" }
+        let store = SpeechModelStore.shared
+        if store.selected != .apple {
+            let apple = await appleText(url)
+            return apple.isEmpty ? await store.service.text(for: samples, builtIn: "") : apple
+        }
+        if let model = SpeechModel.listening.first(where: { $0 != .apple && store.state($0) == .installed }) {
+            let text = await modelText(samples, model, folder: store.folder(model))
+            if !text.isEmpty { return text }
+        }
+        return await appleText(url)
+    }
+
+    /// Loads a downloaded model just for this one utterance.
+    // shortcut: no timeout and a second copy of the model in memory, fine for a rare rescue; use SpeechService if it gets frequent.
+    private func modelText(_ samples: [Float], _ model: SpeechModel, folder: URL) async -> String {
+        guard let run = try? await SpeechBackend.load(model, from: folder), let text = try? await run(samples) else { return "" }
+        return SpeechAudio.clean(text)
+    }
+
+    /// Apple's recogniser on a saved file, on device when the Mac supports it, as live dictation does.
+    private func appleText(_ url: URL) async -> String {
+        guard SFSpeechRecognizer.authorizationStatus() == .authorized,
+              let recognizer = SFSpeechRecognizer(locale: Locale(identifier: Prefs.language)) ?? SFSpeechRecognizer(),
+              recognizer.isAvailable
+        else { return "" }
+        let r = SFSpeechURLRecognitionRequest(url: url)
+        r.shouldReportPartialResults = false
+        r.addsPunctuation = true
+        r.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
+        let seconds = Double((try? AVAudioFile(forReading: url).length) ?? 0) / SpeechAudio.rate
+        let done = OSAllocatedUnfairLock(initialState: false)
+        return await withCheckedContinuation { c in
+            let finish: @Sendable (String) -> Void = { text in
+                let first = done.withLock { (was: inout Bool) -> Bool in
+                    defer { was = true }
+                    return !was
+                }
+                if first { c.resume(returning: text) }
+            }
+            let task = recognizer.recognitionTask(with: r) { result, error in
+                if error != nil { finish("") } else if let result, result.isFinal { finish(result.bestTranscription.formattedString) }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10 + seconds) {
+                task.cancel()
+                finish("")
+            }
+        }
     }
 
     static func explain(samples: [Float], failure: String?, dictationOn: Bool = Permission.dictationOn) -> String {
@@ -147,6 +252,8 @@ final class Voice {
 
     func cancel() {
         stopAudio()
+        if backingUp { AudioBackup.shared.discard() }
+        backingUp = false
         recording = false
         _ = audio.take()
         task?.cancel()

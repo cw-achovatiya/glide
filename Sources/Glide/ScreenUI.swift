@@ -102,7 +102,7 @@ struct Spinner: View {
 
 // MARK: Pill
 
-enum PillMode { case input, listening, working, paused, dictating, flash, resting }
+enum PillMode { case input, listening, working, paused, dictating, flash, resting, speaking }
 
 final class PillModel: ObservableObject {
     @Published var mode: PillMode = .flash
@@ -115,6 +115,8 @@ final class PillModel: ObservableObject {
     var onStop: (() -> Void)?
     var onPause: (() -> Void)?
     var onResume: (() -> Void)?
+    var onSkipSpeech: (() -> Void)?
+    var onStopSpeech: (() -> Void)?
 
     static let height: CGFloat = 52
     static let width: CGFloat = 500
@@ -192,9 +194,17 @@ struct PillView: View {
                         }
                         .transition(.opacity.combined(with: .scale(scale: 0.9)))
                     }
+                    if model.mode == .speaking {
+                        HStack(spacing: 6) {
+                            PillButton(title: "Skip", primary: false, help: "Skip to the next sentence") { model.onSkipSpeech?() }
+                            PillButton(title: "Stop", primary: true, help: "Stop Glide talking") { model.onStopSpeech?() }
+                        }
+                        .padding(.leading, 8)
+                        .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                    }
                 }
                 .padding(.leading, 16)
-                .padding(.trailing, model.mode == .working || model.mode == .paused ? 11 : 22)
+                .padding(.trailing, [.working, .paused, .speaking].contains(model.mode) ? 11 : 22)
                 .transition(.opacity)
             }
         }
@@ -215,6 +225,9 @@ struct PillView: View {
                 .transition(.opacity.combined(with: .scale(scale: 0.6)))
         case .paused:
             Image(systemName: "pause.fill").font(.system(size: 13, weight: .semibold)).foregroundStyle(Look.ink)
+                .transition(.opacity.combined(with: .scale(scale: 0.6)))
+        case .speaking:
+            Image(systemName: "speaker.wave.2.fill").font(.system(size: 13, weight: .semibold)).foregroundStyle(Look.ink)
                 .transition(.opacity.combined(with: .scale(scale: 0.6)))
         default:
             Orb().transition(.opacity)
@@ -347,13 +360,16 @@ struct ConfirmBody: View {
 }
 
 /// AppKit button for the confirm card, so the approve guard can read the real click event.
-/// No key equivalent: Return never triggers it.
+/// No key equivalent: its answer key is caught globally by `ConfirmKeyCapture` instead.
 final class GlideButton: NSButton {
     private let primary: Bool
+    /// The answer key, drawn dimmer after the title.
+    private let hint: String
     private var hovering = false { didSet { needsDisplay = true } }
 
-    init(title: String, primary: Bool, target: AnyObject, action: Selector) {
+    init(title: String, hint: String = "", primary: Bool, target: AnyObject, action: Selector) {
         self.primary = primary
+        self.hint = hint
         super.init(frame: .zero)
         self.title = title
         self.target = target
@@ -385,7 +401,10 @@ final class GlideButton: NSButton {
         shape.lineWidth = 1
         shape.stroke()
         let color = primary ? NSColor(red: 0.02, green: 0.13, blue: 0.16, alpha: 1) : NSColor.white.withAlphaComponent(0.88)
-        let label = NSAttributedString(string: title, attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: color])
+        let label = NSMutableAttributedString(string: title, attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: color])
+        if !hint.isEmpty {
+            label.append(NSAttributedString(string: "  " + hint, attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: color.withAlphaComponent(0.6)]))
+        }
         let size = label.size()
         label.draw(at: NSPoint(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2))
     }
@@ -519,6 +538,12 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     var onResume: (() -> Void)? {
         didSet { model.onResume = { [weak self] in self?.onResume?() } }
     }
+    var onSkipSpeech: (() -> Void)? {
+        didSet { model.onSkipSpeech = { [weak self] in self?.onSkipSpeech?() } }
+    }
+    var onStopSpeech: (() -> Void)? {
+        didSet { model.onStopSpeech = { [weak self] in self?.onStopSpeech?() } }
+    }
     /// While paused, steps from the agent must not replace the Resume bar.
     private(set) var isPaused = false
     /// Hands-free listening: when nothing else shows, a small "Listening" capsule rests at the bottom.
@@ -539,6 +564,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     private var marks: [(window: NSWindow, target: CGRect)] = []
     private var markTimer: Timer?
     private var confirmPanel: KeyPanel?
+    private let confirmKeys = ConfirmKeyCapture()
     private var confirmation: CheckedContinuation<Bool, Never>?
     private var flashTimer: Timer?
     private var shownThisTask = false
@@ -704,6 +730,18 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     func resumeWorking(_ text: String) {
         isPaused = false
         present(.working, text: text)
+    }
+
+    /// The sentence Glide is saying, with Skip and Stop. Never over a task, typing, listening or voice typing.
+    func showSpeaking(_ text: String) {
+        guard !isWorking, !isPaused else { return }
+        if pill.isVisible, !pillHiding, [.input, .listening, .dictating].contains(model.mode) { return }
+        present(.speaking, text: text)
+    }
+
+    func endSpeaking() {
+        guard model.mode == .speaking, pill.isVisible, !pillHiding else { return }
+        dismissPill()
     }
 
     func restore(working: Bool) {
@@ -913,10 +951,10 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         let size = NSSize(width: width, height: max(textHeight + 5, 30) + 18 + 18 + 32 + 16)
         let root = NSView(frame: NSRect(origin: .zero, size: size))
         fill(root, with: ClickHost(rootView: ConfirmBody(summary: summary)))
-        let allowButton = GlideButton(title: "Do it", primary: true, target: target, action: allow)
-        allowButton.frame = NSRect(x: width - 16 - 96, y: 16, width: 96, height: 32)
-        let denyButton = GlideButton(title: "Don't", primary: false, target: target, action: deny)
-        denyButton.frame = NSRect(x: width - 16 - 96 - 8 - 96, y: 16, width: 96, height: 32)
+        let allowButton = GlideButton(title: "Do it", hint: Prefs.confirmYesKey.glyph, primary: true, target: target, action: allow)
+        allowButton.frame = NSRect(x: width - 16 - 112, y: 16, width: 112, height: 32)
+        let denyButton = GlideButton(title: "Don't", hint: Prefs.confirmNoKey.glyph, primary: false, target: target, action: deny)
+        denyButton.frame = NSRect(x: width - 16 - 112 - 8 - 112, y: 16, width: 112, height: 32)
         root.addSubview(denyButton)
         root.addSubview(allowButton)
         return (root, size)
@@ -937,6 +975,13 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
                 fill(glass, with: content)
                 fadeIn(panel, to: frame)
                 confirmPanel = panel
+                confirmKeys.start(yes: Prefs.confirmYesKey, no: Prefs.confirmNoKey,
+                                  fullyShown: { [weak panel] in panel.map { $0.isVisible && $0.alphaValue > 0.99 } ?? false },
+                                  onAnswer: { [weak self, weak panel] value in
+                                      // A late answer must not land on a newer card.
+                                      guard let self, let panel, self.confirmPanel === panel else { return }
+                                      self.answer(value)
+                                  })
                 NSSound(named: "Glass")?.play()
                 if Task.isCancelled { answer(false) }
             }
@@ -950,6 +995,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     var confirming: Bool { confirmation != nil }
 
     func answer(_ value: Bool) {
+        confirmKeys.stop()
         if let panel = confirmPanel {
             panel.ignoresMouseEvents = true
             fadeOut(panel) { panel.orderOut(nil) }

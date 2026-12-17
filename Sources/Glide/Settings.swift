@@ -99,13 +99,31 @@ enum Prefs {
         get { bool("barAtBottom", default: false) }
         set { d.set(newValue, forKey: "barAtBottom") }
     }
+    /// Keys that answer a confirmation card, live only while one shows.
+    static var confirmYesKey: ConfirmKey {
+        get { d.string(forKey: "confirmYesKey").flatMap(ConfirmKey.init(string:)) ?? .yes }
+        set { d.set(newValue.string, forKey: "confirmYesKey") }
+    }
+    static var confirmNoKey: ConfirmKey {
+        get { d.string(forKey: "confirmNoKey").flatMap(ConfirmKey.init(string:)) ?? .no }
+        set { d.set(newValue.string, forKey: "confirmNoKey") }
+    }
     static var speakReplies: Bool {
         get { bool("speakReplies", default: true) }
         set { d.set(newValue, forKey: "speakReplies") }
     }
+    /// How many sentences of a reply are read out. 0 reads all of it.
+    static var spokenSentences: Int {
+        get { d.object(forKey: "spokenSentences") as? Int ?? 2 }
+        set { d.set(newValue, forKey: "spokenSentences") }
+    }
     static var dictationCleanup: Bool {
         get { bool("dictationCleanup", default: false) }
         set { d.set(newValue, forKey: "dictationCleanup") }
+    }
+    static var audioBackupKeep: AudioBackupKeep {
+        get { d.string(forKey: "audioBackupKeep").flatMap(AudioBackupKeep.init) ?? .off }
+        set { d.set(newValue.rawValue, forKey: "audioBackupKeep") }
     }
     static var selfImprove: Bool {
         get { bool("selfImprove", default: false) }
@@ -563,6 +581,18 @@ struct SettingsView: View {
                 Text("Pause, then stop")
                 Text("While Glide acts, Esc pauses it. Esc again stops it.")
             }
+            LabeledContent {
+                ConfirmKeyButton(key: model.binding({ Prefs.confirmYesKey }, { Prefs.confirmYesKey = $0 }), other: Prefs.confirmNoKey, standard: .yes)
+            } label: {
+                Text("Say yes to a question")
+                Text("When Glide asks before a risky step. Works only while it asks.")
+            }
+            LabeledContent {
+                ConfirmKeyButton(key: model.binding({ Prefs.confirmNoKey }, { Prefs.confirmNoKey = $0 }), other: Prefs.confirmYesKey, standard: .no)
+            } label: {
+                Text("Say no to a question")
+                Text("When Glide asks before a risky step. Works only while it asks.")
+            }
         }
         Section {
             ForEach(GlideAction.allCases) { action in
@@ -730,6 +760,16 @@ struct SettingsView: View {
                 Text("Answer out loud")
                 Text("When you ask by voice and Glide has an answer or a question for you. Press the Ask Glide key to cut it short.")
             }
+            Picker(selection: model.binding({ Prefs.spokenSentences }, { Prefs.spokenSentences = $0 })) {
+                Text("1 sentence").tag(1)
+                Text("2 sentences").tag(2)
+                Text("4 sentences").tag(4)
+                Text("Everything").tag(0)
+            } label: {
+                Text("How much Glide says out loud")
+                Text("The full answer always stays on screen. A question for you is always read out.")
+            }
+            .disabled(!Prefs.speakReplies)
         }
         Section("Language") {
             Picker(selection: model.binding({ Prefs.language }, { Prefs.language = $0 })) {
@@ -753,6 +793,23 @@ struct SettingsView: View {
             } label: {
                 Text("Glide doesn't hear me")
                 Text("Try to talk to Glide, then copy this and send it to whoever is helping.")
+            }
+            Picker(selection: model.binding({ Prefs.audioBackupKeep }, { Prefs.audioBackupKeep = $0 })) {
+                Text("Delete it right away").tag(AudioBackupKeep.off)
+                Text("Keep it 5 minutes").tag(AudioBackupKeep.fiveMinutes)
+                Text("Keep it 1 hour").tag(AudioBackupKeep.hour)
+            } label: {
+                Text("Audio Glide understood")
+                Text("If Glide can't understand what you said, the audio is saved for 24 hours so you never have to repeat it. Audio that worked is deleted as chosen here. It stays on this Mac.")
+            }
+            LabeledContent {
+                Button("Delete now") {
+                    AudioBackup.shared.purge()
+                    model.tick += 1
+                }
+            } label: {
+                Text("Saved audio")
+                Text("Remove every saved recording from this Mac.")
             }
         }
         SpeechModelSections(store: .shared)

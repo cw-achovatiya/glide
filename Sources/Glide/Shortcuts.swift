@@ -4,6 +4,8 @@ import Foundation
 /// Things the user can do from anywhere with a key combination they choose.
 enum GlideAction: String, CaseIterable, Identifiable {
     case toggleGlide, stopTask, pauseTask, openChat, typeRequest, newChat, toggleComplex, toggleHandsFree, toggleAssistant, toggleVoiceTyping, pauseHour
+    // New cases go last: the position is the saved hot key id.
+    case stopSpeaking, skipSpeech
 
     var id: String { rawValue }
 
@@ -20,6 +22,8 @@ enum GlideAction: String, CaseIterable, Identifiable {
         case .toggleAssistant: return "Assistant on or off"
         case .toggleVoiceTyping: return "Voice typing on or off"
         case .pauseHour: return "Pause Glide for an hour"
+        case .stopSpeaking: return "Stop Glide talking"
+        case .skipSpeech: return "Skip to the next sentence"
         }
     }
 

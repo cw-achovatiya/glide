@@ -50,6 +50,7 @@ if let i = arguments.firstIndex(of: "--shot") {
             ("pill-dictating-locked", NSSize(width: 270, height: 34), AnyView({ () -> PillView in let m = PillModel(); m.mode = .dictating; m.text = "Press right ⌥ to finish"; m.busy = false; m.running = true; return PillView(model: m) }())),
             ("pill-working", NSSize(width: 500, height: 52), AnyView({ () -> PillView in let m = PillModel(); m.mode = .working; m.text = "Opening the message"; m.running = true; return PillView(model: m) }())),
             ("pill-paused", NSSize(width: 500, height: 52), AnyView({ () -> PillView in let m = PillModel(); m.mode = .paused; m.text = "Paused. Esc again to stop"; m.running = true; return PillView(model: m) }())),
+            ("pill-speaking", NSSize(width: 500, height: 52), AnyView({ () -> PillView in let m = PillModel(); m.mode = .speaking; m.text = "You have two meetings this afternoon, the first one starts at three."; m.running = true; return PillView(model: m) }())),
 
             ("chat-complex", NSSize(width: 380, height: 560), AnyView(ChatView(log: job, send: { _ in true }, newConversation: {}, voice: ChatVoice()))),
             ("chat-voice", NSSize(width: 380, height: 560), AnyView(ChatView(log: job, send: { _ in true }, newConversation: {}, voice: talking))),

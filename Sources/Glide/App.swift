@@ -210,7 +210,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if on {
             // While the microphone is in use for something else, listening starts when that ends.
-            let micBusy = listening || typing.busy || Speaker.shared.speaking
+            let micBusy = listening || typing.busy || (Speaker.shared.speaking && listener.hearsItself)
             do { if !micBusy { try listener.start() } } catch {
                 Prefs.handsFree = false
                 ui.flash(error.localizedDescription, seconds: 6)
@@ -234,7 +234,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor private func resumeHandsFree() {
-        guard Prefs.handsFree, Power.saved.assistantActive(), !listening, !typing.busy, !Speaker.shared.speaking else { return }
+        guard Prefs.handsFree, Power.saved.assistantActive(), !listening, !typing.busy,
+              !(Speaker.shared.speaking && listener.hearsItself) else { return }
         try? listener.start()
     }
 
@@ -308,6 +309,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Text that heard() answers by itself never reaches the model, so a guess for it would be wasted.
         let handledHere = (ui.confirming && ConfirmReply(text) != nil)
             || (!busy && (Dictation.command(text, dictating: false) == .start || Instant.match(text)?.needsNoCheck == true))
+            || stopsTalking(text)
         if !handledHere {
             earlyVerdict.start(Heard(text: text, working: busy)) { [gate] in
                 await gate.judge(text, working: busy, remember: false)
@@ -319,8 +321,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// A bare "stop", "enough" or the like while Glide is talking, or just after the user cut it off.
+    @MainActor private func stopsTalking(_ text: String) -> Bool {
+        let words = EchoFilter.words(text).joined(separator: " ")
+        let stops: Set<String> = ["stop", "stop it", "enough", "ok ok", "okay okay", "quiet", "shut up", "chup", "bas"]
+        return stops.contains(words) && listener.glideSpokeRecently(within: 3)
+    }
+
     @MainActor private func heard(_ utterance: String) {
         if dictating { return dictate(utterance) }
+        // Cutting Glide off only ends its voice: no AI check, and a running task carries on.
+        if stopsTalking(utterance) { return Speaker.shared.stop() }
         let said = utterance.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
         if working, hold.on, ["continue", "resume", "go on", "carry on", "keep going", "go ahead"].contains(said) { return resumeAfterYield() }
         if working, !hold.on, ["pause", "pause it", "hold on", "wait a second", "wait a sec"].contains(said) { return yieldToUser(auto: false) }
@@ -415,6 +426,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor private func setUp() {
         ui = ScreenUI(desktop: desktop)
+        // Old saved audio is removed now, not when the next recording starts.
+        _ = AudioBackup.shared
         voice = Voice()
         SpeechModelStore.shared.warm()
         pointer = GlidePointer()
@@ -432,6 +445,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.setHandsFree(false)
             self?.ui.flash(why, seconds: 6)
         }
+        listener.onEchoTrouble = { [weak self] in
+            guard let self else { return }
+            if Speaker.shared.speaking { self.listener.stop(keepingPending: true) }
+            self.ui.flash("Glide is hearing itself. Try headphones, or turn hands-free off.", seconds: 8)
+        }
+        listener.onMissed = { [weak self] _ in self?.ui.flash("I didn't catch that. Please say it again.", seconds: 4) }
         typing = Dictate(ui: ui)
         typing.canBegin = { [weak self] in self?.listening == false }
         typing.isWorking = { [weak self] in self?.working == true }
@@ -441,10 +460,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.unfinished = nil
             self?.listener.stop()
         }
-        // With the microphone open, Glide would hear itself and take it for a request.
+        // The microphone stays open while Glide talks so the user can cut in, unless Glide keeps hearing itself.
         Speaker.shared.onChange = { [weak self] speaking in
             guard let self else { return }
-            if speaking { self.listener.stop(keepingPending: true) } else { self.resumeHandsFree() }
+            self.listener.glideSpeaking(speaking)
+            if !speaking { self.resumeHandsFree() } else if self.listener.hearsItself { self.listener.stop(keepingPending: true) }
         }
         typing.onEnd = { [weak self] in self?.resumeHandsFree() }
         typing.setEnabled(Power.saved.dictationActive())
@@ -458,6 +478,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ui.onStop = { [weak self] in self?.stopTask(by: "stop button") }
         ui.onPause = { [weak self] in self?.yieldToUser(auto: false) }
         ui.onResume = { [weak self] in self?.resumeAfterYield() }
+        ui.onSkipSpeech = { Speaker.shared.skip() }
+        ui.onStopSpeech = { Speaker.shared.stop() }
+        Speaker.shared.onSentence = { [weak self] sentence in self?.ui.showSpeaking(sentence) }
+        Speaker.shared.onFinished = { [weak self] in self?.ui.endSpeaking() }
         installMenus()
         installHotKey()
         installEscapeMonitor()
@@ -827,6 +851,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             setPower(next)
         case .pauseHour:
             setPower(Power(assistant: power.assistant, dictation: power.dictation, pausedUntil: Date().addingTimeInterval(3600)))
+        case .stopSpeaking: Speaker.shared.stop()
+        case .skipSpeech: Speaker.shared.skip()
         }
     }
 
@@ -1058,7 +1084,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                   event.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) != Int64(getpid())
             else { return }
             MainActor.assumeIsolated {
-                guard self.working else { return }
+                // An Esc that answers a confirmation is a No, not a pause.
+                guard self.working, !ConfirmKeyCapture.owns(event) else { return }
                 // Paused: Esc ends the task. Acting: one Esc pauses it, and the bar shows that it did.
                 if self.hold.on || Date().timeIntervalSince(self.lastEscape) < 0.8 {
                     self.stopTask(by: "escape")

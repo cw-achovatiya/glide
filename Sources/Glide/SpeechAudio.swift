@@ -8,7 +8,7 @@ final class SpeechAudio {
     /// Kept from before the recogniser notices speech, so the first word is not clipped.
     private static let leadIn = Int(rate * 3)
     private static let longest = Int(rate * 120)
-    private static let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false)!
+    static let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false)!
 
     private let lock = NSLock()
     private var samples: [Float] = []
@@ -22,21 +22,7 @@ final class SpeechAudio {
             if converter?.inputFormat != buffer.format {
                 converter = AVAudioConverter(from: buffer.format, to: Self.format)
             }
-            guard let converter else { return }
-            let capacity = AVAudioFrameCount(Double(buffer.frameLength) * Self.rate / buffer.format.sampleRate) + 1024
-            guard let out = AVAudioPCMBuffer(pcmFormat: Self.format, frameCapacity: capacity) else { return }
-            var given = false
-            var error: NSError?
-            converter.convert(to: out, error: &error) { _, status in
-                if given {
-                    status.pointee = .noDataNow
-                    return nil
-                }
-                given = true
-                status.pointee = .haveData
-                return buffer
-            }
-            guard error == nil, let data = out.floatChannelData?[0] else { return }
+            guard let converter, let out = Self.convert(buffer, with: converter), let data = out.floatChannelData?[0] else { return }
             samples.append(contentsOf: UnsafeBufferPointer(start: data, count: Int(out.frameLength)))
             let keep = speaking ? Self.longest : Self.leadIn
             if samples.count > keep + Int(Self.rate) {
@@ -65,18 +51,42 @@ final class SpeechAudio {
         }
     }
 
-    /// The converter holds back the newest few milliseconds, which are the end of the last word.
     private func flush() {
-        guard let converter, let out = AVAudioPCMBuffer(pcmFormat: Self.format, frameCapacity: 8192) else { return }
+        guard let converter else { return }
+        if let out = Self.drain(converter), let data = out.floatChannelData?[0] {
+            samples.append(contentsOf: UnsafeBufferPointer(start: data, count: Int(out.frameLength)))
+        }
+    }
+
+    /// One microphone buffer as 16 kHz mono, through a converter made for its format.
+    static func convert(_ buffer: AVAudioPCMBuffer, with converter: AVAudioConverter) -> AVAudioPCMBuffer? {
+        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * rate / buffer.format.sampleRate) + 1024
+        guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
+        var given = false
+        var error: NSError?
+        converter.convert(to: out, error: &error) { _, status in
+            if given {
+                status.pointee = .noDataNow
+                return nil
+            }
+            given = true
+            status.pointee = .haveData
+            return buffer
+        }
+        return error == nil ? out : nil
+    }
+
+    /// The converter holds back the newest few milliseconds, which are the end of the last word.
+    /// Returns them and resets the converter for the next utterance.
+    static func drain(_ converter: AVAudioConverter) -> AVAudioPCMBuffer? {
+        defer { converter.reset() }
+        guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8192) else { return nil }
         var error: NSError?
         converter.convert(to: out, error: &error) { _, status in
             status.pointee = .endOfStream
             return nil
         }
-        if error == nil, let data = out.floatChannelData?[0] {
-            samples.append(contentsOf: UnsafeBufferPointer(start: data, count: Int(out.frameLength)))
-        }
-        converter.reset()
+        return error == nil ? out : nil
     }
 
     /// Silence makes speech models invent sentences, so audio with nothing in it is never sent to one.
