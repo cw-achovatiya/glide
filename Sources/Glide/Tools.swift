@@ -17,6 +17,8 @@ final class Tools {
     private let hold: Hold
     private let lock = NSLock()
     private var confirming = false
+    /// The last frame handed to the model after an action, to tell it when nothing changed instead of sending the same picture again.
+    private var shown: (raster: Raster, at: Date)?
 
     init(desktop: Desktop, presenter: Presenter, playbook: Playbook = Playbook(), gate: SafetyGate = SafetyGate(), patience: Patience = Patience(), hold: Hold = Hold()) {
         self.hold = hold
@@ -153,6 +155,18 @@ final class Tools {
         return out
     }
 
+    /// Text instead of a picture, when the screen is the same as the frame the model last saw a moment ago.
+    private func unchanged(_ frame: Data) -> String? {
+        guard let now = try? Raster(jpeg: frame, width: 160, height: 100) else { return nil }
+        let before = lock.withLock { () -> (raster: Raster, at: Date)? in
+            let old = shown
+            shown = (now, Date())
+            return old
+        }
+        guard let before, Date().timeIntervalSince(before.at) < 60, now.changedCells(from: before.raster) <= 2 else { return nil }
+        return "The screen looks the same as the last frame you saw, so none was sent. Your last step may have had no effect. Call look if you need to see it again."
+    }
+
     private func run(_ name: String, _ args: [String: Any]) async throws -> [[String: Any]] {
         func num(_ key: String, in d: [String: Any]) throws -> Double {
             guard let v = (d[key] as? NSNumber)?.doubleValue, v.isFinite, abs(v) < 100_000 else {
@@ -230,8 +244,14 @@ final class Tools {
             await desktop.settle()
             // A frame taken now would make the user's own app the one Glide types into.
             try await hold.wait()
-            return [Self.text(await desktop.context()), Self.image(try await desktop.frame())]
+            let context = await desktop.context()
+            let frame = try await desktop.frame()
+            if let quiet = unchanged(frame) {
+                return [Self.text(context + "\n" + quiet)]
+            }
+            return [Self.text(context), Self.image(frame)]
         case "look":
+            lock.withLock { shown = nil }
             try await hold.wait()
             if let number = args["display"] as? NSNumber {
                 try await desktop.use(display: number.intValue)

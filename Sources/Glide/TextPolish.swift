@@ -90,7 +90,7 @@ final class TextPolish: @unchecked Sendable {
                 guard let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
                       event["type"] as? String == "result"
                 else { continue }
-                if let tokens = Tokens(event: event) { Usage.record("dictation", tokens) }
+                if let tokens = Tokens(event: event) { Usage.record("dictation", tokens, model: Usage.model(of: event)) }
                 guard event["is_error"] as? Bool != true, let result = event["result"] as? String else { return nil }
                 return Self.accept(result, for: text)
             }

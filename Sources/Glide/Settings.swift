@@ -339,19 +339,30 @@ struct SettingsView: View {
     }
 
     @ViewBuilder private var tokensUsed: some View {
-        let today = Usage.totals(since: Calendar.current.startOfDay(for: Date()))
-        let all = Usage.totals()
+        let today = Usage.summary(since: Calendar.current.startOfDay(for: Date()))
+        let all = Usage.summary()
+        let rows = [("Your requests", "task"), ("Hands-free listening", "hands-free"), ("Voice typing cleanup", "dictation"), ("Learning from tasks", "self-improve")]
         Section {
-            ForEach([("Your requests", "task"), ("Hands-free listening", "hands-free"), ("Learning from tasks", "self-improve")], id: \.1) { name, source in
+            ForEach(rows, id: \.1) { name, source in
                 LabeledContent(name) {
-                    Text("\(Usage.short(today[source]?.total ?? 0)) today  ·  \(Usage.short(all[source]?.total ?? 0)) in total")
-                        .monospacedDigit()
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text("\(Usage.dollars(today[source]?.dollars ?? 0)) today  ·  \(Usage.short(today[source]?.tokens.total ?? 0)) tokens")
+                        Text("\(Usage.dollars(all[source]?.dollars ?? 0)) in total  ·  \(Usage.short(all[source]?.tokens.total ?? 0)) tokens")
+                            .foregroundStyle(.secondary)
+                    }
+                    .font(.system(size: 12.5))
+                    .monospacedDigit()
                 }
             }
+            LabeledContent("All of Glide") {
+                Text("\(Usage.dollars(today.values.reduce(0) { $0 + $1.dollars })) today  ·  \(Usage.dollars(all.values.reduce(0) { $0 + $1.dollars })) in total")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .monospacedDigit()
+            }
         } header: {
-            Text("Tokens used")
+            Text("What Glide has used")
         } footer: {
-            Text("Only what Glide itself uses on this Mac. Most are cached tokens, which count far less against your plan.")
+            Text("Dollars are an estimate at Claude's published API prices, for what Glide itself spends on this Mac. Most tokens are cached, which cost far less.")
         }
     }
 

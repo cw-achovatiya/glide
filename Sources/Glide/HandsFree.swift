@@ -58,6 +58,7 @@ final class Gate {
     var onTrouble: ((String) -> Void)?
 
     private func trouble(_ why: String) -> Verdict {
+        troubled = true
         let handler = onTrouble
         let message = "I heard you, but couldn't reach the AI. \(why)"
         DispatchQueue.main.async { handler?(message) }
@@ -69,6 +70,9 @@ final class Gate {
         queue.async { self.task = request.map { spokenText($0, limit: 300) } }
     }
     private let fixedProvider: Provider?
+    private var troubled = false
+    /// The last verdict, so the same words heard again a moment later (the recogniser restarts) cost nothing.
+    private var lastJudged: (key: String, verdict: Verdict, at: Date)?
     /// The agy ACP session, when hands-free runs on Antigravity.
     private var session: String?
     private var log: StderrLog?
@@ -91,7 +95,18 @@ final class Gate {
     func judge(_ utterance: String, working: Bool, remember: Bool = true) async -> Verdict {
         await withCheckedContinuation { c in
             queue.async {
-                let verdict = self.ask(utterance, working: working)
+                // Words with no letters or digits (a cough, a stray mark) are nothing to judge.
+                let words = utterance.lowercased().filter { $0.isLetter || $0.isNumber }
+                guard !words.isEmpty else { return c.resume(returning: .ignore) }
+                let key = "\(working)|\(words)"
+                let verdict: Verdict
+                if let last = self.lastJudged, last.key == key, Date().timeIntervalSince(last.at) < 15 {
+                    verdict = last.verdict
+                } else {
+                    self.troubled = false
+                    verdict = self.ask(utterance, working: working)
+                    self.lastJudged = self.troubled ? nil : (key, verdict, Date())
+                }
                 if remember { self.note(utterance, verdict) }
                 c.resume(returning: verdict)
             }
@@ -111,11 +126,17 @@ final class Gate {
     }
 
     func warm() {
-        queue.async { _ = self.ask("hello", working: false); self.recent = [] }
+        // Already running means already warm; asking again only pays for a pointless call.
+        queue.async {
+            guard self.process?.isRunning != true else { return }
+            _ = self.ask("hello", working: false)
+            self.recent = []
+        }
     }
 
     private func ask(_ utterance: String, working: Bool) -> Verdict {
-        if served >= 60 { kill() }
+        // Every call re-reads the whole conversation, so a short one is far cheaper than a long one. `recent` carries what matters across.
+        if served >= 12 { kill() }
         do { try ensure() } catch { return trouble(error.localizedDescription) }
         let history = recent.isEmpty ? "(none)" : recent.joined(separator: "\n")
         var state = "Glide is idle."
@@ -149,7 +170,7 @@ final class Gate {
                 event = ACP.result(line, text: said)
             }
             guard event["type"] as? String == "result" else { continue }
-            if recordsUsage, let tokens = Tokens(event: event) { Usage.record("hands-free", tokens) }
+            if recordsUsage, let tokens = Tokens(event: event) { Usage.record("hands-free", tokens, model: Usage.model(of: event)) }
             let reply = (event["result"] as? String ?? "").uppercased()
             let verdict = [Verdict.ignore, .stop, .exit, .status, .next, .wait, .act].first { reply.contains($0.rawValue) } ?? .ignore
             // With nothing running there is nothing to wait behind or report on.
@@ -204,7 +225,7 @@ final class Gate {
         p.arguments = provider == .antigravity ? ACP.arguments : [
             "-p", "--input-format=stream-json", "--output-format=stream-json", "--verbose",
             "--tools=", "--safe-mode", "--no-chrome", "--strict-mcp-config", "--no-session-persistence",
-            "--disable-slash-commands", "--effort=low", "--model=\(provider == .custom ? Prefs.customModel : "sonnet")",
+            "--setting-sources=", "--disable-slash-commands", "--effort=low", "--model=\(provider == .custom ? Prefs.customModel : "sonnet")",
             "--system-prompt-file=\(prompt.path)",
         ]
         p.currentDirectoryURL = provider == .antigravity ? URL(fileURLWithPath: ACP.workspace) : dir

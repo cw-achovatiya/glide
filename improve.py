@@ -52,11 +52,13 @@ def say(message):
     print(f"[{datetime.datetime.now():%H:%M:%S}] {message}", flush=True)
 
 
-def claude(prompt, system, model="opus", tools="", cwd=None, timeout=900):
+def claude(prompt, system, model="sonnet", tools="", cwd=None, timeout=900, effort=None):
     exe = shutil.which("claude") or str(Path.home() / ".local/bin/claude")
     args = [exe, "-p", "--safe-mode", "--no-chrome", "--strict-mcp-config", "--no-session-persistence",
             "--disable-slash-commands", "--output-format=json", f"--model={model}", f"--tools={tools}",
             f"--system-prompt={system}"]
+    if effort:
+        args.append(f"--effort={effort}")
     if tools:
         args += ["--permission-mode=acceptEdits", "--permission-prompts=none"]
     env = {k: os.environ[k] for k in ("HOME", "USER", "TMPDIR", "LANG", "CLAUDE_CONFIG_DIR") if k in os.environ}
@@ -251,7 +253,7 @@ def improve(code, install):
         return
     say(f"reviewing {len(fresh)} task(s)")
     current = LESSONS.read_text() if LESSONS.exists() else ""
-    review = parse_json(claude(f"Current lessons:\n{current or '(none)'}\n\nTask log, oldest first:\n" + "\n".join(fresh), ANALYST))
+    review = parse_json(claude(f"Current lessons:\n{current or '(none)'}\n\nTask log, oldest first:\n" + "\n".join(fresh[-100:]), ANALYST, effort="low"))
     lessons = [" ".join(str(l).split())[:300] for l in review.get("lessons") or [] if str(l).strip()][:25]
     mistakes = review.get("mistakes") or []
     if lessons or not current:

@@ -305,8 +305,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !dictating else { return }
         let text = unfinished.map { $0 + " " + text } ?? text
         let busy = working
-        earlyVerdict.start(Heard(text: text, working: busy)) { [gate] in
-            await gate.judge(text, working: busy, remember: false)
+        // Text that heard() answers by itself never reaches the model, so a guess for it would be wasted.
+        let handledHere = (ui.confirming && ConfirmReply(text) != nil)
+            || (!busy && (Dictation.command(text, dictating: false) == .start || Instant.match(text)?.needsNoCheck == true))
+        if !handledHere {
+            earlyVerdict.start(Heard(text: text, working: busy)) { [gate] in
+                await gate.judge(text, working: busy, remember: false)
+            }
         }
         if !busy {
             stopStreamWhenIdle()

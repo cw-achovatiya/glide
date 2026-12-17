@@ -448,7 +448,7 @@ final class Agent {
                 if !prompts.isEmpty {
                     pending = max(0, pending - 1)
                     if fixedModel == nil, let tokens = Tokens(event: event) {
-                        Usage.record("task", tokens)
+                        Usage.record("task", tokens, model: Usage.model(of: event))
                         journal?.spent(tokens)
                     }
                     return
@@ -492,7 +492,7 @@ final class Agent {
             pending = provider == .antigravity ? max(0, pending - 1) : unread
             let text = event["result"] as? String ?? ""
             if fixedModel == nil, let tokens = Tokens(event: event) {
-                Usage.record("task", tokens)
+                Usage.record("task", tokens, model: Usage.model(of: event))
                 journal?.spent(tokens)
             }
             // A message claude has not read yet starts another turn, so the task is not over.

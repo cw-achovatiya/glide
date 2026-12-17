@@ -402,22 +402,14 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
         await onPointer?(false)
     }
 
-    /// Taking the cursor out of a moving hand is jarring. Gives up waiting after about three seconds.
+    /// Taking the cursor out of a moving hand is jarring. Costs nothing unless the mouse moved in the last quarter second,
+    /// and gives up waiting after about three seconds.
     private func waitForStillMouse() async throws {
-        var last = CGEvent(source: nil)?.location
-        var still = 0
-        var needed = 1
-        for _ in 0..<30 {
+        func recentlyMoved() -> Bool {
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .mouseMoved) < 0.25
+        }
+        for _ in 0..<30 where recentlyMoved() {
             try await pause(100)
-            let now = CGEvent(source: nil)?.location
-            if now == last {
-                still += 1
-                if still >= needed { return }
-            } else {
-                still = 0
-                needed = 3
-            }
-            last = now
         }
     }
 
