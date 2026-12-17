@@ -351,7 +351,15 @@ func runGuardEval() async -> Bool {
     await web.load("<div class=pad><button>Ready</button></div>")
     _ = try? await desktop.frame()
     try? await desktop.perform(.click(x: 60, y: 40, button: "left", count: 1, modifiers: []))
-    check("a wait after an action ends as soon as the screen is still", await timed(.wait(4)) < 1.5)
+    check("a wait after an action ends early when the screen stays still", await timed(.wait(4)) < 2.2)
+
+    await web.load("""
+        <button style="width:200px;height:60px" onclick="setTimeout(()=>{document.body.innerHTML='<div style=\\'width:900px;height:600px;background:#282\\'></div>'},800)">Submit</button>
+        """)
+    _ = try? await desktop.frame()
+    try? await desktop.perform(.click(x: 60, y: 25, button: "left", count: 1, modifiers: []))
+    let delayed = await timed(.wait(5))
+    check("a wait after an action does not end before a delayed result appears", delayed > 0.75)
 
     await web.load("""
         <div class=pad>Loading</div><script>setTimeout(()=>{document.body.style.background='#123';

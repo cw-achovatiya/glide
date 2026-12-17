@@ -5,6 +5,15 @@ enum InstantCommand: Equatable {
     case scroll(dy: Double)
     case key(String)
     case open(String)
+
+    /// Safe to run on overheard speech before anything has decided the words were meant for Glide.
+    var needsNoCheck: Bool {
+        switch self {
+        case .scroll: return true
+        case .open: return false
+        case .key(let combo): return ["pagedown", "pageup", "ctrl+tab", "ctrl+shift+tab", "cmd+t", "cmd+r"].contains(combo)
+        }
+    }
 }
 
 /// The names of the apps on this computer, so "open <name>" works for whatever happens to be installed.

@@ -85,7 +85,7 @@ final class CarefulDesktop: Desktop {
     /// Whether anything has been done since the agent last saw the screen.
     private var actedSinceFrame = false
     /// The last action that failed, and how many times in a row it has.
-    private var failing: (action: String, times: Int)?
+    private var failing: (action: String, times: Int, at: Date)?
     private let userIsTalking: () -> Bool
 
     init(_ base: Desktop, userIsTalking: @escaping () -> Bool = { SpeechActivity.shared.isTalking() }) {
@@ -109,7 +109,8 @@ final class CarefulDesktop: Desktop {
         let name = Self.describe(action)
         let exact = String(describing: action)
         do {
-            if let f = lock.withLock({ failing }), f.action == exact, f.times >= 2 {
+            // Only for a while: the same step in a later task deserves a fresh try.
+            if let f = lock.withLock({ failing }), f.action == exact, f.times >= 2, Date().timeIntervalSince(f.at) < 60 {
                 throw GlideError("This exact step has already failed twice in a row, so it was not tried again. Get there a different way, or tell the user what is blocking you.")
             }
             let note = try await run(action)
@@ -119,7 +120,7 @@ final class CarefulDesktop: Desktop {
         } catch {
             Routines.shared.performed(action, ok: false)
             if !(error is CancellationError) {
-                lock.withLock { failing = (exact, failing?.action == exact ? (failing?.times ?? 0) + 1 : 1) }
+                lock.withLock { failing = (exact, failing?.action == exact ? (failing?.times ?? 0) + 1 : 1, Date()) }
             }
             ActionLog.shared.add(name, ok: false, since: start, note: error is CancellationError ? "stopped" : error.localizedDescription)
             throw error
@@ -181,7 +182,8 @@ final class CarefulDesktop: Desktop {
             try await base.perform(.wait(limit))
             return nil
         }
-        var changed = lock.withLock { actedSinceFrame }
+        let acted = lock.withLock { actedSinceFrame }
+        var changed = false
         var stillSince = Date()
         while Date().timeIntervalSince(start) < limit {
             try await Task.sleep(nanoseconds: 120_000_000)
@@ -191,7 +193,8 @@ final class CarefulDesktop: Desktop {
                 stillSince = Date()
             }
             previous = now
-            if changed, Date().timeIntervalSince(stillSince) >= 0.45 {
+            // After an action whose effect has not shown yet, give it longer before believing nothing will.
+            if changed ? Date().timeIntervalSince(stillSince) >= 0.45 : acted && Date().timeIntervalSince(start) >= 1.3 {
                 return "ready after \(String(format: "%.1f", Date().timeIntervalSince(start)))s of \(String(format: "%.1f", limit))s"
             }
         }

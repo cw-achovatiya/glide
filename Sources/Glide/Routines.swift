@@ -50,6 +50,9 @@ final class Routines {
         let situational: Set<String> = [
             "it", "this", "that", "these", "those", "here", "there", "again", "same", "one", "next", "previous", "last",
             "current", "him", "her", "them", "back", "now", "today", "tomorrow", "yesterday", "latest", "new",
+            // A question wants an answer, and replaying the steps would not give one.
+            "what", "what's", "whats", "who", "when", "where", "how", "why", "which", "is", "are", "am", "do", "does", "did",
+            "any", "have", "has", "check", "tell", "find", "read",
         ]
         guard words.count >= 2, words.count <= 12, !words.contains(where: situational.contains) else { return nil }
         return words.joined(separator: " ")
@@ -75,7 +78,8 @@ final class Routines {
     func end(succeeded: Bool) {
         lock.withLock {
             defer { recording = nil }
-            guard succeeded, let r = recording, r.usable, !r.steps.isEmpty else { return }
+            // Keys on their own would go to whichever app happens to be in front next time.
+            guard succeeded, let r = recording, r.usable, case .open = r.steps.first else { return }
             var all = load()
             if var entry = all[r.key], entry.steps == r.steps {
                 entry.seen += 1

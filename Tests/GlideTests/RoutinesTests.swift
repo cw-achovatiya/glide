@@ -46,8 +46,16 @@ struct RoutinesTests {
         #expect(routines.steps(for: request) == nil)
     }
 
-    @Test(arguments: ["open it again", "show me that page", "open the next file", "(heard hands-free) go there now"])
-    func requestsThatDependOnTheMomentHaveNoKey(text: String) {
+    @Test func keysWithoutOpeningAnythingFirstAreNeverLearned() {
+        for _ in 0..<3 { did("switch to my second tab", [.key("cmd+2", times: 1)]) }
+        #expect(routines.steps(for: "switch to my second tab") == nil)
+    }
+
+    @Test(arguments: [
+        "open it again", "show me that page", "open the next file", "(heard hands-free) go there now",
+        "what's on my calendar", "check my unread messages", "how many meetings do I have",
+    ])
+    func questionsAndRequestsThatDependOnTheMomentHaveNoKey(text: String) {
         #expect(Routines.key(for: text) == nil)
     }
 

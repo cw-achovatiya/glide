@@ -186,7 +186,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !working, Dictation.command(utterance, dictating: false) == .start { return startDictation() }
         let text = unfinished.map { $0 + " " + utterance } ?? utterance
         unfinished = nil
-        if !working, Instant.match(text) != nil {
+        if !working, Instant.match(text)?.needsNoCheck == true {
             run("(heard hands-free) " + text)
             return
         }
@@ -222,7 +222,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case .status:
                 guard working, let task = currentTask else { return run("(heard hands-free) " + text) }
                 ui.showCard(statusReply(task: task, step: lastStep, seconds: Int(Date().timeIntervalSince(taskBegan)), queued: requests.count))
-            case .stop: if working { stopTask(by: "voice") }
+            case .stop:
+                if working { stopTask(by: "voice") } else { requests.clear() }
             case .exit: setHandsFree(false)
             }
         }
@@ -340,6 +341,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ui.restore(working: working)
             return
         }
+        // A task and dictation must not both be typing.
+        if dictating { endDictation("Dictation is off.") }
         if allowInstant, !working, let command = Instant.match(text) {
             runInstant(command, otherwise: text)
             return
@@ -415,6 +418,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @MainActor private func stopTask(by reason: String) {
         ui.cancelConfirm()
         guard working else {
+            requests.clear()
             ui.hide()
             return
         }
@@ -464,12 +468,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         patience.end()
         safety.end()
         stopStreamWhenIdle()
-        if !cancelledByUser, let request = requests.next(after: ending) {
+        if !cancelledByUser, requests.count > 0 {
             // A beat, so the result of the last task can be read before the next one takes over the bar.
+            // The request stays in the queue until then, where Stop and New conversation can still drop it.
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
                 MainActor.assumeIsolated {
-                    guard let self else { return }
-                    if self.working { self.requests.add(request) } else { self.run(request) }
+                    guard let self, !self.working, !self.cancelledByUser, let request = self.requests.next(after: ending) else { return }
+                    self.run(request)
                 }
             }
         }

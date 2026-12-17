@@ -44,6 +44,16 @@ struct InstantTests {
         #expect(Instant.match(text) == command)
     }
 
+    @Test(arguments: ["open orbit", "go back", "go forward", "zoom in"])
+    func overheardWordsAreCheckedFirstForTheseCommands(text: String) {
+        #expect(Instant.match(text, apps: Self.apps)?.needsNoCheck == false)
+    }
+
+    @Test(arguments: ["scroll down", "scroll a little", "page down", "next tab"])
+    func theseRunAtOnce(text: String) {
+        #expect(Instant.match(text, apps: Self.apps)?.needsNoCheck == true)
+    }
+
     @Test(arguments: [
         "scroll down to the pricing section", "scroll down and click save", "open the next tab's settings",
         "close the next tab", "what does scroll down do", "next", "down", "don't scroll down", "",
