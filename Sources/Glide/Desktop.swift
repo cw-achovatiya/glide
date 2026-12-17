@@ -189,7 +189,7 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
 
     private func startStream() async throws {
         guard CGPreflightScreenCaptureAccess() else {
-            throw GlideError("Screen Recording permission is off. Ask the user to open Glide's menu > Permissions.")
+            throw GlideError("Screen Recording permission is off. Ask the user to open Glide's Settings > Permissions.")
         }
         // Off-screen windows included, so Glide is in the list to exclude even before it has drawn anything.
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
@@ -431,7 +431,7 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
             break
         }
         guard AXIsProcessTrusted() else {
-            throw GlideError("Accessibility permission is off, so clicks and keys are blocked. Ask the user to open Glide's menu > Permissions.")
+            throw GlideError("Accessibility permission is off, so clicks and keys are blocked. Ask the user to open Glide's Settings > Permissions.")
         }
         if case let .window(goal, app) = action {
             let pid = try await appPID(named: app)

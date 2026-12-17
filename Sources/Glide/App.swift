@@ -235,6 +235,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             dictating = false
             unfinished = nil
         }
+        ui.handsFree = Prefs.handsFree && power.assistantActive()
         updateIcon()
     }
 
@@ -626,7 +627,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard Power.saved.assistantActive() else { return }
         if !register(shortcut) {
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { self.ui.flash("Another app is using \(self.shortcut.label). Pick another in Glide's menu.", seconds: 8) }
+                MainActor.assumeIsolated { self.ui.flash("Another app is using \(self.shortcut.label). Pick another in Glide's Settings > General.", seconds: 8) }
             }
         }
     }
@@ -710,6 +711,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor private func hotKeyUp() {
         holdTimer?.invalidate()
         holdTimer = nil
+        // Pressing the key starts the screen capture; a request that is sent cancels this timer.
+        if !working { stopStreamWhenIdle() }
         if listening {
             listening = false
             ui.showListening("…")
@@ -817,7 +820,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor private func showChat() {
         if chat == nil {
-            chat = ChatWindow(send: { [weak self] text in self?.run(text) },
+            chat = ChatWindow(send: { [weak self] text in
+                                  self?.run(text)
+                                  return Power.saved.assistantActive()
+                              },
                               newConversation: { [weak self] in self?.newConversation() })
         }
         chat?.show()
@@ -825,6 +831,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func newConversation() {
         MainActor.assumeIsolated {
+            if working {
+                let alert = NSAlert()
+                alert.messageText = "Stop the current task?"
+                alert.informativeText = "Glide is still working. Starting a new conversation stops it and clears this chat."
+                alert.addButton(withTitle: "Keep going")
+                alert.addButton(withTitle: "Stop and start new").hasDestructiveAction = true
+                NSApp.activate(ignoringOtherApps: true)
+                guard alert.runModal() == .alertSecondButtonReturn else { return }
+            }
+            stopStreamWhenIdle()
             ui.cancelConfirm()
             agent?.reset()
             safety?.end()

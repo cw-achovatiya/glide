@@ -36,12 +36,12 @@ struct DictationPressTests {
         #expect(p.up(at: 1) == .none)
     }
 
-    @Test func escapeCancelsALockedDictation() {
+    @Test func escapeKeepsWhatALockedDictationHeard() {
         var p = DictationPress()
         _ = p.down(at: 0)
         _ = p.up(at: 0.1)
         _ = p.down(at: 0.2)
-        #expect(p.otherKey(escape: true) == .cancel)
+        #expect(p.otherKey(escape: true) == .keep)
     }
 }
 

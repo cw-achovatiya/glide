@@ -98,6 +98,8 @@ final class Dictate {
             }
         case .finish:
             finish()
+        case .keep:
+            finish(copyOnly: true)
         case .cancel:
             cancel()
         }
@@ -156,7 +158,7 @@ final class Dictate {
         onEnd()
     }
 
-    private func finish() {
+    private func finish(copyOnly: Bool = false) {
         tapTimer?.invalidate()
         showTimer?.invalidate()
         showTimer = nil
@@ -179,11 +181,13 @@ final class Dictate {
                 return
             }
             let working = isWorking()
-            let plan = ownField ? .paste : TextInsert.plan(for: working ? nil : TextInsert.currentFocus(), glideIsWorking: working)
+            let plan = copyOnly ? .copy : ownField ? .paste : TextInsert.plan(for: working ? nil : TextInsert.currentFocus(), glideIsWorking: working)
             switch TextInsert.insert(text, plan: plan) {
             case .paste: break
             case .pasteAndKeep: ui.flash("Typed. It's on your clipboard too", seconds: 2.5)
-            case .copy: ui.flash("Copied. Press ⌘V to paste it", seconds: 4)
+            case .copy:
+                let trusted = AXIsProcessTrusted()
+                ui.flash(trusted ? "Copied. Press ⌘V to paste it" : "Copied. To have it typed for you, allow Accessibility in Settings > Permissions", seconds: trusted ? 4 : 7)
             }
         }
     }

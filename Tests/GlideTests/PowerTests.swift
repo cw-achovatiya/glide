@@ -11,10 +11,14 @@ struct PowerTests {
         #expect(p.assistantActive(at: now.addingTimeInterval(61)))
     }
 
-    @Test func oneKeyTurnsEverythingOffThenOn() {
-        let off = Power(assistant: true, dictation: false).toggledAll(at: now)
-        #expect(off == Power(assistant: false, dictation: false))
-        #expect(off.toggledAll(at: now) == Power(assistant: true, dictation: true))
+    @Test func offThenOnBringsBackOnlyWhatWasOn() {
+        let off = Power(assistant: false, dictation: true).toggledAll(at: now)
+        #expect(!off.assistantActive(at: now) && !off.dictationActive(at: now))
+        #expect(off.toggledAll(at: now) == Power(assistant: false, dictation: true))
+    }
+
+    @Test func withEveryModeOffTheKeyTurnsBothOn() {
+        #expect(Power(assistant: false, dictation: false).toggledAll(at: now) == Power(assistant: true, dictation: true))
     }
 
     @Test func oneKeyEndsAPauseKeepingTheSwitchesAsTheyWere() {

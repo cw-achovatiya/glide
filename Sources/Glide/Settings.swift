@@ -226,7 +226,7 @@ final class SettingsModel: ObservableObject {
 
 struct SettingsView: View {
     @ObservedObject var model: SettingsModel
-    @AppStorage(Theme.key) private var theme = Theme.graphite
+    @AppStorage(Theme.key) private var theme = Theme.standard
 
     var body: some View {
         HStack(spacing: 0) {
@@ -555,7 +555,11 @@ struct SettingsView: View {
         model.binding({ Power.saved[keyPath: key] }) { [model] on in
             var next = Power.saved
             next[keyPath: key] = on
-            next.pausedUntil = nil
+            // Switching a mode off must not end a pause for the other one.
+            if on {
+                next.pausedUntil = nil
+                next.main = true
+            }
             model.setPower(next)
         }
     }
@@ -733,7 +737,7 @@ final class SettingsWindow {
 
 struct SpeechModelSections: View {
     @ObservedObject var store: SpeechModelStore
-    @AppStorage(Theme.key) private var theme = Theme.graphite
+    @AppStorage(Theme.key) private var theme = Theme.standard
 
     var body: some View {
         Section {
@@ -790,7 +794,7 @@ struct SpeechModelSections: View {
 
     private func detail(_ model: SpeechModel, _ state: SpeechModelStore.State) -> String {
         switch state {
-        case .downloading(let fraction): return "Downloading… \(Int(fraction * 100))%"
+        case .downloading(let fraction): return fraction > 0 ? "Downloading… \(Int(fraction * 100))%" : "Downloading…"
         case .preparing: return "Getting it ready for this Mac. This can take a minute or two."
         case .failed(let why): return why
         case .notInstalled, .installed: return model.summary
@@ -805,7 +809,12 @@ struct SpeechModelSections: View {
             Button("Try again") { store.install(model) }
         case .downloading(let fraction):
             HStack(spacing: 6) {
-                ProgressView(value: fraction).controlSize(.small)
+                // Not every model reports progress; a bar stuck at zero looks broken.
+                if fraction > 0 {
+                    ProgressView(value: fraction).controlSize(.small)
+                } else {
+                    ProgressView().controlSize(.small)
+                }
                 Button { store.cancel(model) } label: { Image(systemName: "xmark.circle.fill") }
                     .buttonStyle(.borderless)
                     .help("Cancel download")

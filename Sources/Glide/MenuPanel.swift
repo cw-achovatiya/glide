@@ -11,11 +11,7 @@ struct Keycap: View {
             .lineLimit(1)
             .padding(.horizontal, 6)
             .frame(height: 19)
-            .background(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(Color.primary.opacity(0.07))
-                    .shadow(color: .black.opacity(0.25), radius: 0, x: 0, y: 1)
-            )
+            .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.primary.opacity(0.07)))
             .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(Color.primary.opacity(0.12)))
     }
 }
@@ -43,56 +39,56 @@ final class MenuModel: ObservableObject {
     var quit: () -> Void = {}
 }
 
-/// What opens from the menu bar: the three ways to use Glide, each with its switch and its key.
+/// What opens from the menu bar, laid out like Control Center: tap a tile to switch that mode.
 struct MenuPanel: View {
     @ObservedObject var model: MenuModel
     @ObservedObject var store: SpeechModelStore
-    @AppStorage(Theme.key) private var theme = Theme.graphite
+    @AppStorage(Theme.key) private var theme = Theme.standard
     var power: () -> Power = { Power.saved }
 
     var body: some View {
         let p = power()
         let paused = p.paused()
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 7) {
-                        Text("Glide").font(.system(size: 15, weight: .semibold))
-                        Circle().fill(on(p) ? Theme.on : Color.primary.opacity(0.25)).frame(width: 7, height: 7)
+        let running = p.main && !paused
+        VStack(spacing: 8) {
+            HStack {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Glide").font(.system(size: 15, weight: .semibold))
+                    if let note = note(p) {
+                        Text(note).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1)
                     }
-                    Text(status(p)).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer()
                 Toggle("Glide", isOn: Binding(get: { on(p) }, set: { _ in model.setPower(p.toggledAll()) }))
                     .toggleStyle(ThemedSwitch())
                     .labelsHidden()
                     .fixedSize()
+                    .help("Turn Glide off or on (⌃⌥G)")
             }
-            .padding(.horizontal, 16)
-            .frame(height: 58)
-            Divider()
-
-            VStack(spacing: 0) {
-                mode("Assistant", "Does tasks on your screen", icon: "sparkles", key: Prefs.shortcutLabel,
-                     isOn: p.assistant, enabled: !paused) { value in
-                    var next = p
-                    next.assistant = value
-                    model.setPower(next)
-                }
-                mode("Voice typing", "Types where your cursor is", icon: "keyboard", key: Prefs.dictationKey.short,
-                     isOn: p.dictation, enabled: !paused) { value in
-                    var next = p
-                    next.dictation = value
-                    model.setPower(next)
-                }
-                mode("Hands-free", "Assistant without holding a key", icon: "waveform", key: nil,
-                     isOn: Prefs.handsFree, enabled: p.assistantActive()) { model.setHandsFree($0) }
-            }
-            .padding(.vertical, 6)
-            Divider()
+            .padding(.horizontal, 6)
+            .frame(height: 34)
 
             HStack(spacing: 8) {
-                Text("Voice model").font(.system(size: 12)).foregroundStyle(.secondary)
+                tile("Assistant", Prefs.shortcutLabel, icon: "sparkles", isOn: p.assistant, enabled: running,
+                     help: "Does tasks on your screen") {
+                    var next = p
+                    next.assistant.toggle()
+                    model.setPower(next)
+                }
+                tile("Voice typing", Prefs.dictationKey.short, icon: "keyboard", isOn: p.dictation, enabled: running,
+                     help: "Types what you say, where your cursor is") {
+                    var next = p
+                    next.dictation.toggle()
+                    model.setPower(next)
+                }
+                tile("Hands-free", Prefs.handsFree ? "On" : "Off", icon: "waveform", isOn: Prefs.handsFree, enabled: p.assistantActive(),
+                     help: "The assistant, without holding a key") {
+                    model.setHandsFree(!Prefs.handsFree)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Text("Voice model").foregroundStyle(.secondary)
                 Spacer()
                 Menu(store.selected.name) {
                     ForEach(SpeechModel.listening.filter { store.state($0) == .installed }) { m in
@@ -100,90 +96,107 @@ struct MenuPanel: View {
                     }
                 }
                 .menuStyle(.borderlessButton)
-                .font(.system(size: 12))
                 .fixedSize()
             }
-            .padding(.horizontal, 16)
+            .font(.system(size: 12))
+            .padding(.horizontal, 12)
             .frame(height: 38)
+            .background(card(14))
 
-            Divider()
-            VStack(spacing: 1) {
-                row("Chat", icon: "bubble.left.and.bubble.right") { model.openChat() }
-                row("Type a request", icon: "text.cursor", enabled: p.assistantActive()) { model.typeRequest() }
-                row("New conversation", icon: "square.and.pencil") { model.newConversation() }
+            HStack(spacing: 8) {
+                action("Chat", icon: "bubble.left") { model.openChat() }
+                action("Type", icon: "character.cursor.ibeam", enabled: p.assistantActive()) { model.typeRequest() }
+                action("New chat", icon: "square.and.pencil") { model.newConversation() }
                 if paused {
-                    row("Resume Glide", icon: "play") { model.setPower(Power(assistant: p.assistant, dictation: p.dictation)) }
+                    action("Resume", icon: "play") { model.setPower(Power(assistant: p.assistant, dictation: p.dictation)) }
                 } else {
-                    row("Pause for 1 hour", icon: "pause", enabled: on(p)) {
+                    action("Pause 1h", icon: "pause", enabled: on(p)) {
                         model.setPower(Power(assistant: p.assistant, dictation: p.dictation, pausedUntil: Date().addingTimeInterval(3600)))
                     }
                 }
             }
-            .padding(6)
-            Divider()
-            VStack(spacing: 1) {
-                row("Settings", icon: "gearshape") { model.openSettings() }
-                row("Quit Glide", icon: "power") { model.quit() }
+
+            HStack {
+                footer("Settings", icon: "gearshape") { model.openSettings() }
+                Spacer()
+                footer("Quit", icon: "power") { model.quit() }
             }
-            .padding(6)
+            .frame(height: 28)
         }
-        .frame(width: 310)
+        .padding(10)
+        .frame(width: 320)
         .tint(.primary)
     }
 
     private func on(_ p: Power) -> Bool { p.assistantActive() || p.dictationActive() }
 
-    private func status(_ p: Power) -> String {
+    /// Only said when something is unusual; "on" needs no words.
+    private func note(_ p: Power) -> String? {
         if let until = p.pausedUntil, p.paused() {
             return "Paused until \(until.formatted(date: .omitted, time: .shortened))"
         }
-        return on(p) ? "On. ⌃⌥G turns it off" : "Off. ⌃⌥G turns it on"
+        return on(p) ? nil : "Off. ⌃⌥G turns it on"
     }
 
-    private func mode(_ title: String, _ detail: String, icon: String, key: String?, isOn: Bool, enabled: Bool,
-                      set: @escaping (Bool) -> Void) -> some View {
+    private func card(_ radius: CGFloat) -> some View {
+        RoundedRectangle(cornerRadius: radius, style: .continuous).fill(Color.primary.opacity(0.07))
+    }
+
+    private func tile(_ title: String, _ detail: String, icon: String, isOn: Bool, enabled: Bool, help: String,
+                      action: @escaping () -> Void) -> some View {
         let lit = isOn && enabled
-        return HStack(spacing: 10) {
-            Image(systemName: icon)
-                .font(.system(size: 13))
-                .foregroundStyle(lit ? theme.ink : Color.primary.opacity(0.4))
-                .frame(width: 18)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(title).font(.system(size: 12.5, weight: .medium))
-                    if let key { Keycap(text: key) }
-                }
+        return Button(action: action) {
+            VStack(alignment: .leading, spacing: 0) {
+                Image(systemName: icon)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(lit ? theme.onInk : Color.primary.opacity(0.85))
+                    .frame(width: 32, height: 32)
+                    .background(Circle().fill(lit ? theme.ink : Color.primary.opacity(0.12)))
+                Spacer(minLength: 10)
+                Text(title).font(.system(size: 11.5, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.85)
                 Text(detail).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1)
             }
-            Spacer(minLength: 4)
-            Toggle(title, isOn: Binding(get: { isOn }, set: set))
-                .toggleStyle(ThemedSwitch())
-                .labelsHidden()
-                .fixedSize()
-                .disabled(!enabled)
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: 104)
+            .background(card(16))
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
-        .padding(.horizontal, 16)
-        .frame(height: 46)
+        .buttonStyle(PressStyle())
+        .disabled(!enabled)
+        .help(help)
+        .accessibilityValue(isOn ? "On" : "Off")
     }
 
-    private func row(_ title: String, icon: String, enabled: Bool = true, action: @escaping () -> Void) -> some View {
+    private func action(_ title: String, icon: String, enabled: Bool = true, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 10) {
-                Image(systemName: icon).frame(width: 18).foregroundStyle(.secondary)
-                Text(title)
-                Spacer()
+            VStack(spacing: 6) {
+                Image(systemName: icon).font(.system(size: 15)).frame(height: 18)
+                Text(title).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
             }
-            .font(.system(size: 12.5))
-            .padding(.horizontal, 10)
-            .frame(height: 28)
-            .contentShape(Rectangle())
+            .frame(maxWidth: .infinity)
+            .frame(height: 58)
+            .background(card(14))
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
-        .buttonStyle(MenuRowStyle())
+        .buttonStyle(PressStyle())
         .disabled(!enabled)
+    }
+
+    private func footer(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .frame(height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PressStyle())
     }
 }
 
-private struct MenuRowStyle: ButtonStyle {
+private struct PressStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         Hovering(configuration: configuration)
     }
@@ -195,9 +208,8 @@ private struct MenuRowStyle: ButtonStyle {
 
         var body: some View {
             configuration.label
-                .opacity(enabled ? 1 : 0.4)
-                .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(Color.primary.opacity(enabled && (hover.on || configuration.isPressed) ? 0.08 : 0)))
+                .opacity(!enabled ? 0.4 : configuration.isPressed ? 0.7 : 1)
+                .brightness(enabled && hover.on ? 0.05 : 0)
                 .onHover { hover.on = $0 }
         }
     }

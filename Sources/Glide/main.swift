@@ -34,9 +34,9 @@ if let i = arguments.firstIndex(of: "--shot") {
         log.asked("reply to the last email saying I'll join at four")
         log.step("Opening the message")
         let views: [(String, NSSize, AnyView)] = [
-            ("menu", NSSize(width: 320, height: 470), AnyView(MenuPanel(model: MenuModel(), store: .shared))),
-            ("chat", NSSize(width: 400, height: 560), AnyView(ChatView(log: log, send: { _ in }, newConversation: {}))),
-            ("chat-empty", NSSize(width: 400, height: 560), AnyView(ChatView(log: ChatLog(), send: { _ in }, newConversation: {}))),
+            ("menu", NSSize(width: 320, height: 300), AnyView(MenuPanel(model: MenuModel(), store: .shared))),
+            ("chat", NSSize(width: 400, height: 560), AnyView(ChatView(log: log, send: { _ in true }, newConversation: {}))),
+            ("chat-empty", NSSize(width: 400, height: 560), AnyView(ChatView(log: ChatLog(), send: { _ in true }, newConversation: {}))),
         ]
         for (name, size, view) in views {
             let host = NSHostingView(rootView: view.frame(maxHeight: .infinity, alignment: .top).background(Color(red: 0.13, green: 0.13, blue: 0.14)).environment(\.colorScheme, .dark))

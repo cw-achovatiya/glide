@@ -46,6 +46,8 @@ struct DictationPress {
         case begin
         /// Dictation stays on without the key being held.
         case lock
+        /// Stop and only copy what was said.
+        case keep
         /// Stop and use what was said.
         case finish
         /// Stop and throw away what was heard.
@@ -103,6 +105,9 @@ struct DictationPress {
         switch state {
         case .idle: return .none
         case .locked where !escape: return .none
+        case .locked:
+            state = .idle
+            return .keep
         default:
             state = .idle
             return .cancel

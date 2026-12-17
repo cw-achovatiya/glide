@@ -5,6 +5,7 @@ enum Theme: String, CaseIterable, Identifiable {
     case graphite, indigo, blue, teal, rose, amber
 
     static let key = "theme"
+    static let standard = Theme.blue
     /// Status colour for "on" and "worked". The same in every theme.
     static let on = Color(red: 0.24, green: 0.78, blue: 0.48)
 
@@ -24,6 +25,8 @@ enum Theme: String, CaseIterable, Identifiable {
     }
 
     var ink: Color { accent ?? .primary }
+    /// What reads on top of `ink`.
+    var onInk: Color { accent == nil ? Color(nsColor: .windowBackgroundColor) : .white }
 }
 
 /// A switch in the current theme's colour.
@@ -41,7 +44,7 @@ struct ThemedSwitch: ToggleStyle {
 
     private struct Track: View {
         @Binding var isOn: Bool
-        @AppStorage(Theme.key) private var theme = Theme.graphite
+        @AppStorage(Theme.key) private var theme = Theme.standard
         @Environment(\.isEnabled) private var enabled
         @Environment(\.colorScheme) private var scheme
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -70,7 +73,7 @@ struct ThemedSwitch: ToggleStyle {
 }
 
 struct ThemePicker: View {
-    @AppStorage(Theme.key) private var theme = Theme.graphite
+    @AppStorage(Theme.key) private var theme = Theme.standard
 
     var body: some View {
         LabeledContent {

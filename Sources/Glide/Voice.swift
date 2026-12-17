@@ -18,7 +18,7 @@ final class Voice {
     func start(onPartial: @escaping (String) -> Void) throws {
         cancel()
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
-            throw GlideError("Turn on Microphone in Glide's menu > Permissions")
+            throw GlideError("Turn on Microphone in Glide's Settings > Permissions")
         }
         let (recognizer, r) = try prepare()
         // A fresh engine each time: a reused one keeps a stale tap after the microphone changes.
@@ -61,7 +61,7 @@ final class Voice {
 
     private func prepare() throws -> (SFSpeechRecognizer, SFSpeechAudioBufferRecognitionRequest) {
         guard SFSpeechRecognizer.authorizationStatus() == .authorized else {
-            throw GlideError("Turn on Speech Recognition in Glide's menu > Permissions")
+            throw GlideError("Turn on Speech Recognition in Glide's Settings > Permissions")
         }
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: Prefs.language)) ?? SFSpeechRecognizer(),
               recognizer.isAvailable

@@ -44,84 +44,109 @@ final class ChatLog: ObservableObject {
 
 struct ChatView: View {
     @ObservedObject var log: ChatLog
-    var send: (String) -> Void
+    /// Returns false when the message could not be taken, so the draft is kept.
+    var send: (String) -> Bool
     var newConversation: () -> Void
     @StateObject private var draft = Draft()
-    @AppStorage(Theme.key) private var theme = Theme.graphite
+    @AppStorage(Theme.key) private var theme = Theme.standard
 
     final class Draft: ObservableObject { @Published var text = "" }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("This session").font(.system(size: 13, weight: .semibold))
-                Spacer()
-                Button("New conversation", action: newConversation).disabled(log.turns.isEmpty)
+            ZStack {
+                Text("Chat").font(.system(size: 13, weight: .semibold))
+                HStack {
+                    Spacer()
+                    Button(action: newConversation) {
+                        Image(systemName: "square.and.pencil")
+                            .font(.system(size: 13, weight: .medium))
+                            .frame(width: 30, height: 30)
+                            .background(Color.primary.opacity(0.07), in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(log.turns.isEmpty)
+                    .opacity(log.turns.isEmpty ? 0.4 : 1)
+                    .help("New conversation")
+                    .accessibilityLabel("New conversation")
+                }
             }
-            .padding(.leading, 78)
-            .padding(.trailing, 12)
-            .frame(height: 38)
-            Divider()
+            .padding(.horizontal, 12)
+            .frame(height: 46)
             if log.turns.isEmpty {
-                VStack(spacing: 6) {
-                    Text("Nothing yet").font(.system(size: 14, weight: .medium))
-                    Text("Ask Glide something, by voice or below. What it does will show up here.")
+                VStack(spacing: 8) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 22, weight: .semibold))
+                        .foregroundStyle(theme.onInk)
+                        .frame(width: 52, height: 52)
+                        .background(theme.ink, in: Circle())
+                        .padding(.bottom, 6)
+                    Text("What can I do for you?").font(.system(size: 15, weight: .semibold))
+                    Text("Ask by voice or type below. Everything Glide does shows up here.")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
+                        .frame(maxWidth: 250)
                 }
-                .padding(40)
+                .padding(32)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 22) {
+                        LazyVStack(alignment: .leading, spacing: 26) {
                             ForEach(log.turns) { turn in
                                 TurnView(turn: turn).id(turn.id)
                             }
                             Color.clear.frame(height: 1).id("end")
                         }
-                        .padding(16)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
                     }
                     .onAppear { proxy.scrollTo("end") }
                     .onChange(of: log.turns) { proxy.scrollTo("end") }
                 }
             }
-            Divider()
-            HStack(spacing: 8) {
-                TextField("Ask Glide to do something", text: $draft.text)
+            HStack(alignment: .bottom, spacing: 8) {
+                TextField("Ask Glide to do something", text: $draft.text, axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(.system(size: 13))
-                    .padding(.horizontal, 12)
-                    .frame(height: 34)
-                    .background(Color.primary.opacity(0.06), in: Capsule())
+                    .lineLimit(1...6)
+                    .padding(.leading, 8)
+                    .padding(.vertical, 7)
                     .onSubmit(submit)
                 Button(action: submit) {
-                    Image(systemName: "arrow.up.circle.fill").font(.system(size: 26))
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(empty ? Color.primary.opacity(0.4) : theme.onInk)
+                        .frame(width: 30, height: 30)
+                        .background(empty ? Color.primary.opacity(0.08) : theme.ink, in: Circle())
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(empty ? Color.secondary : theme.ink)
                 .disabled(empty)
                 .accessibilityLabel("Send")
             }
-            .padding(12)
+            .padding(6)
+            .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 21, style: .continuous))
+            .padding(.horizontal, 12)
+            .padding(.bottom, 12)
+            .padding(.top, 6)
         }
         .frame(minWidth: 340, minHeight: 360)
-        .tint(.gray)
+        .tint(theme.accent ?? .gray)
     }
 
-    private var empty: Bool { draft.text.trimmingCharacters(in: .whitespaces).isEmpty }
+    private var empty: Bool { draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     private func submit() {
-        guard !empty else { return }
-        let text = draft.text
+        guard !empty, send(draft.text) else { return }
         draft.text = ""
-        send(text)
     }
 }
 
 private struct TurnView: View {
     let turn: ChatLog.Turn
-    @AppStorage(Theme.key) private var theme = Theme.graphite
+    @AppStorage(Theme.key) private var theme = Theme.standard
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -134,23 +159,29 @@ private struct TurnView: View {
                     Text(turn.request).textSelection(.enabled)
                 }
                 .font(.system(size: 13))
+                .lineSpacing(2)
                 .foregroundStyle(theme.accent == nil ? Color.primary : .white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(theme.accent ?? Color.primary.opacity(0.10), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(theme.accent ?? Color.primary.opacity(0.12), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
             if !turn.steps.isEmpty {
-                // The path Glide took: a line, because these happened one after another.
-                VStack(alignment: .leading, spacing: 5) {
-                    ForEach(Array(turn.steps.enumerated()), id: \.offset) { _, step in
-                        Text(step).font(.system(size: 11.5)).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(turn.steps.enumerated()), id: \.offset) { index, step in
+                        let current = turn.outcome == .working && index == turn.steps.count - 1
+                        HStack(alignment: .firstTextBaseline, spacing: 9) {
+                            Image(systemName: current ? "circle.dotted" : "circle.fill")
+                                .font(.system(size: current ? 10 : 5, weight: .bold))
+                                .foregroundStyle(theme.accent ?? Color.secondary)
+                                .frame(width: 12)
+                            Text(step).font(.system(size: 11.5)).foregroundStyle(current ? Color.primary : .secondary)
+                        }
                     }
                 }
-                .padding(.leading, 12)
-                .overlay(alignment: .leading) {
-                    Capsule().fill(theme.ink.opacity(0.3)).frame(width: 2)
-                }
-                .padding(.leading, 4)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
             switch turn.outcome {
             case .working:
@@ -158,12 +189,18 @@ private struct TurnView: View {
                     ProgressView().controlSize(.small)
                     Text("Working").font(.system(size: 12)).foregroundStyle(.secondary)
                 }
+                .padding(.leading, 4)
             case .replied(let text):
-                Text(text).font(.system(size: 13)).textSelection(.enabled)
+                Text(text).font(.system(size: 13)).lineSpacing(3).textSelection(.enabled)
+                    .padding(.horizontal, 4)
                     .frame(maxWidth: .infinity, alignment: .leading)
             case .failed(let why):
                 Label(why, systemImage: "exclamationmark.circle").font(.system(size: 12.5)).foregroundStyle(.red)
                     .textSelection(.enabled)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
         }
     }
@@ -172,10 +209,10 @@ private struct TurnView: View {
 @MainActor
 final class ChatWindow {
     private var window: NSWindow?
-    private let send: (String) -> Void
+    private let send: (String) -> Bool
     private let newConversation: () -> Void
 
-    init(send: @escaping (String) -> Void, newConversation: @escaping () -> Void) {
+    init(send: @escaping (String) -> Bool, newConversation: @escaping () -> Void) {
         self.send = send
         self.newConversation = newConversation
     }
