@@ -82,6 +82,22 @@ enum Prefs {
         set { d.set(newValue, forKey: "handsFree") }
     }
     static var shortcutLabel: String { d.string(forKey: "shortcutLabel") ?? "⌥Space" }
+    static var assistantOn: Bool {
+        get { bool("assistantOn", default: true) }
+        set { d.set(newValue, forKey: "assistantOn") }
+    }
+    static var dictationOn: Bool {
+        get { bool("dictationOn", default: true) }
+        set { d.set(newValue, forKey: "dictationOn") }
+    }
+    static var dictationKey: DictationKey {
+        get { d.string(forKey: "dictationKey").flatMap(DictationKey.init) ?? .rightOption }
+        set { d.set(newValue.rawValue, forKey: "dictationKey") }
+    }
+    static var dictationCleanup: Bool {
+        get { bool("dictationCleanup", default: false) }
+        set { d.set(newValue, forKey: "dictationCleanup") }
+    }
     static var selfImprove: Bool {
         get { bool("selfImprove", default: false) }
         set { d.set(newValue, forKey: "selfImprove") }

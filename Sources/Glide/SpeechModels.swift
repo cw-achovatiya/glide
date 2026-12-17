@@ -257,7 +257,8 @@ actor SpeechService {
 
     func text(for samples: [Float], builtIn: String) async -> String {
         guard let loaded, loaded.model == wanted, SpeechAudio.worthTranscribing(samples) else { return builtIn }
-        let run = loaded.run, limit = timeout
+        // A long dictation takes longer to transcribe than a short command.
+        let run = loaded.run, limit = timeout + Double(samples.count) / SpeechAudio.rate * 0.6
         let heard: String? = await withTaskGroup(of: String?.self) { group in
             group.addTask { try? await run(samples) }
             group.addTask {

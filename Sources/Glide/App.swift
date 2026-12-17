@@ -71,6 +71,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastEscape = Date.distantPast
     private var keyMonitor: Any?
     private var listener: Listener!
+    private var typing: Dictate!
     private let gate = Gate(recordsUsage: true)
     private struct Heard: Equatable {
         let text: String
@@ -164,6 +165,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // At launch this would replace the message saying the shortcut could not be registered.
         if !on || hotKey != nil { ui.flash(on ? "Hands-free is on. Just talk." : "Hands-free is off", seconds: 2.5) }
         settings?.model.tick += 1
+    }
+
+    @MainActor private func resumeHandsFree() {
+        if Prefs.handsFree, Prefs.assistantOn { try? listener.start() }
     }
 
     /// Starts the "is this for Glide?" check and the screen capture during the end-of-speech wait.
@@ -285,6 +290,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.setHandsFree(false)
             self?.ui.flash(why, seconds: 6)
         }
+        typing = Dictate(ui: ui)
+        typing.canBegin = { [weak self] in self?.listening == false }
+        typing.isWorking = { [weak self] in self?.working == true }
+        // Dictated words must never be heard as a request.
+        typing.onBegin = { [weak self] in
+            self?.unfinished = nil
+            self?.listener.stop()
+        }
+        typing.onEnd = { [weak self] in self?.resumeHandsFree() }
+        typing.setEnabled(Prefs.dictationOn)
         desktop.onPointer = { [weak self] acting in
             await MainActor.run { self?.ui.setPassThrough(acting) }
         }
