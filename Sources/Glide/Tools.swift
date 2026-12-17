@@ -52,7 +52,8 @@ final class Tools {
                 {"do":"move","x":,"y":}, {"do":"wait","seconds":1}, \
                 {"do":"window","to":"minimized|maximized|fullscreen|windowed|restored","app":"optional, default the app in front"} \
                 (always use this to change a window's state, never shortcuts or title-bar buttons; it handles full screen, \
-                checks the result and retries; windowed = leave full screen, restored = bring back a minimised window). \
+                checks the result and retries; windowed = leave full screen, restored = bring back a minimised window), \
+                {"do":"window","to":"display","display":2,"app":"optional"} (moves the window to that display). \
                 x and y are pixels in the latest full frame. To resize anything, drag its border: aim at the border, \
                 the exact edge is found for you and the drag is checked. Then measure the result in the returned frame and, \
                 if it is off, drag the border again from where it is now by the remaining amount. \
@@ -65,8 +66,8 @@ final class Tools {
         ],
         [
             "name": "look",
-            "description": "Get the newest frame of the screen without doing anything.",
-            "inputSchema": object([:], []),
+            "description": "Get the newest frame of the screen without doing anything. With more than one display, pass display to switch to that one; frames and coordinates then belong to it.",
+            "inputSchema": object(["display": ["type": "integer"]], []),
         ],
         [
             "name": "zoom",
@@ -111,7 +112,6 @@ final class Tools {
 
     private var size: CGSize?
 
-    /// shortcut: measured once, so a display change mid-session skews Gemini's clicks until Glide restarts.
     private func frameSize() async throws -> CGSize {
         if let size = lock.withLock({ size }) { return size }
         let frame = try await desktop.frame()
@@ -151,6 +151,10 @@ final class Tools {
             return v
         }
 
+        // Either can put another display, of another size, in the frame.
+        defer {
+            if name == "act" || name == "look" { lock.withLock { size = nil } }
+        }
         switch name {
         case "act":
             guard let raw = args["actions"] as? [[String: Any]], !raw.isEmpty else {
@@ -179,6 +183,8 @@ final class Tools {
                     return .key(keys, times: (a["times"] as? NSNumber)?.intValue ?? 1)
                 case "open": return .open(try str("target", in: a), app: a["app"] as? String)
                 case "wait": return .wait(try num("seconds", in: a))
+                case "window" where a["to"] as? String == "display":
+                    return .moveWindow(display: Int(try num("display", in: a)), app: a["app"] as? String)
                 case "window":
                     guard let goal = WindowGoal(rawValue: try str("to", in: a)) else {
                         throw GlideError("'to' must be one of: \(WindowGoal.allCases.map(\.rawValue).joined(separator: ", "))")
@@ -204,6 +210,9 @@ final class Tools {
             await desktop.settle()
             return [Self.text(await desktop.context()), Self.image(try await desktop.frame())]
         case "look":
+            if let number = args["display"] as? NSNumber {
+                try await desktop.use(display: number.intValue)
+            }
             return [Self.text(await desktop.context()), Self.image(try await desktop.frame())]
         case "zoom":
             return [Self.image(try await desktop.zoom(x: try num("x", in: args), y: try num("y", in: args),

@@ -41,6 +41,9 @@ enum Instant {
             guard let unit = desktop.screenRect(x: 0, y: 0, width: 1, height: 1),
                   let mouse = CGEvent(source: nil)?.location
             else { throw GlideError("no screen frame yet") }
+            guard let screen = Displays.start(await Displays.current(), pointer: mouse), screen.info.bounds.contains(mouse) else {
+                throw GlideError("your pointer is on a display that is switched off for Glide")
+            }
             try await desktop.perform(.scroll(x: (mouse.x - unit.minX) / unit.width, y: (mouse.y - unit.minY) / unit.height, dx: 0, dy: dy))
         }
     }

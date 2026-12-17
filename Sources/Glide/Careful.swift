@@ -91,6 +91,7 @@ final class CarefulDesktop: Desktop {
     }
     func settle() async { await base.settle() }
     func context() async -> String { await base.context() }
+    func use(display number: Int) async throws { try await base.use(display: number) }
 
     func perform(_ action: Action) async throws {
         let start = Date()
@@ -121,7 +122,7 @@ final class CarefulDesktop: Desktop {
         case .type:
             try refuseIfNothingOpened()
             try await base.perform(action)
-        case .click, .open, .window:
+        case .click, .open, .window, .moveWindow:
             lock.withLock { deadShortcut = nil }
             try await base.perform(action)
         default:
@@ -221,6 +222,7 @@ final class CarefulDesktop: Desktop {
         case let .open(target, _): return "open \(String(target.prefix(80)))"
         case let .wait(seconds): return "wait \(seconds)s"
         case let .window(goal, _): return "window → \(goal.rawValue)"
+        case let .moveWindow(display, _): return "window → display \(display)"
         }
     }
 }

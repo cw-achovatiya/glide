@@ -160,11 +160,12 @@ struct Permission: Identifiable {
 }
 
 enum SettingsTab: String, CaseIterable, Identifiable {
-    case general = "General", brain = "Brain", voice = "Voice", activity = "Activity", learning = "Learning", permissions = "Permissions"
+    case general = "General", displays = "Displays", brain = "Brain", voice = "Voice", activity = "Activity", learning = "Learning", permissions = "Permissions"
     var id: String { rawValue }
     var icon: String {
         switch self {
         case .general: return "gearshape.fill"
+        case .displays: return "display.2"
         case .brain: return "sparkles"
         case .voice: return "waveform"
         case .activity: return "list.bullet.rectangle"
@@ -258,6 +259,7 @@ struct SettingsView: View {
     @ViewBuilder private var content: some View {
         switch model.tab {
         case .general: general
+        case .displays: DisplaysSettings()
         case .brain: brain
         case .voice: voice
         case .activity: activity
@@ -651,5 +653,88 @@ final class SettingsWindow {
         }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+    }
+}
+
+struct DisplaysSettings: View {
+    @State private var prefs = DisplayPrefs.saved
+    @State private var infos: [DisplayInfo] = []
+
+    private var screens: [GlideScreen] { Displays.arrange(infos, prefs) }
+
+    var body: some View {
+        Group {
+            Section {
+                Picker(selection: $prefs.onlyCurrent) {
+                    Text("All my displays").tag(false)
+                    Text("Only the one I'm using").tag(true)
+                } label: {
+                    Text("Glide works on")
+                    Text(prefs.onlyCurrent
+                        ? "Glide sees and controls only the display your pointer is on."
+                        : "Glide knows what is open on each display and goes to the right one by itself.")
+                }
+            }
+            if screens.count > 1 {
+                Section {
+                    choice("Main display", $prefs.main)
+                    if screens.count > 2 { choice("Second display", $prefs.secondary) }
+                }
+            }
+            Section(screens.count == 1 ? "One display connected" : "\(screens.count) displays connected") {
+                ForEach(screens, id: \.info.uuid) { screen in
+                    LabeledContent {
+                        Toggle("Glide can use it", isOn: allowed(screen))
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                            .disabled(screen.allowed && screens.filter(\.allowed).count == 1)
+                            .help("Glide can use this display")
+                    } label: {
+                        TextField("Name", text: name(screen), prompt: Text(screen.info.systemName))
+                            .labelsHidden()
+                            .textFieldStyle(.plain)
+                            .multilineTextAlignment(.leading)
+                        Text(detail(screen))
+                    }
+                }
+            }
+        }
+        .onAppear(perform: reload)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in reload() }
+        .onChange(of: prefs) { _, new in DisplayPrefs.saved = new }
+    }
+
+    private func reload() {
+        Task { infos = await Displays.connected() }
+    }
+
+    private func choice(_ title: String, _ value: Binding<String?>) -> some View {
+        // A choice for a display that is unplugged shows as Automatic, and comes back when it does.
+        let shown = Binding<String?>(
+            get: { infos.contains { $0.uuid == value.wrappedValue } ? value.wrappedValue : nil },
+            set: { value.wrappedValue = $0 })
+        return Picker(title, selection: shown) {
+            Text("Automatic").tag(String?.none)
+            ForEach(screens, id: \.info.uuid) { Text($0.name).tag(String?.some($0.info.uuid)) }
+        }
+    }
+
+    private func detail(_ screen: GlideScreen) -> String {
+        let role = screens.count == 1 ? nil : screen.number == 1 ? "Main" : screen.number == 2 ? "Second" : nil
+        let place = screen.position.isEmpty ? nil : role == nil ? screen.position.prefix(1).uppercased() + screen.position.dropFirst() : screen.position
+        let parts = [role, place].compactMap { $0 }
+        let text = parts.isEmpty ? "Click the name to rename it" : parts.joined(separator: ", ")
+        return screen.allowed ? text : text + ". Glide won't look at or touch this one"
+    }
+
+    private func allowed(_ screen: GlideScreen) -> Binding<Bool> {
+        Binding(get: { screen.allowed }, set: { on in
+            if on { prefs.off.remove(screen.info.uuid) } else { prefs.off.insert(screen.info.uuid) }
+        })
+    }
+
+    private func name(_ screen: GlideScreen) -> Binding<String> {
+        Binding(get: { prefs.names[screen.info.uuid] ?? "" },
+                set: { prefs.names[screen.info.uuid] = $0.isEmpty ? nil : $0 })
     }
 }

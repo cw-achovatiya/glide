@@ -12,6 +12,7 @@ enum Action {
     case open(String, app: String?)
     case wait(Double)
     case window(WindowGoal, app: String?)
+    case moveWindow(display: Int, app: String?)
 }
 
 struct GlideError: LocalizedError {
@@ -27,6 +28,14 @@ protocol Desktop: AnyObject {
     func perform(_ action: Action) async throws
     func settle() async
     func context() async -> String
+    /// Makes frames, and the coordinates of actions, belong to another display.
+    func use(display number: Int) async throws
+}
+
+extension Desktop {
+    func use(display number: Int) async throws {
+        throw GlideError("there is only one display")
+    }
 }
 
 let frameLongEdge = 1024.0
@@ -47,6 +56,9 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
     private var starting: Task<Void, Error>?
     private var displayID: CGDirectDisplayID = 0
+    /// The display the next stream should capture, and the one the focused window was last seen on.
+    private var wanted: CGDirectDisplayID?
+    private var focusDisplay: CGDirectDisplayID?
     /// The app keystrokes are meant for: the one in front when the model last saw the screen, or the one it just opened or clicked into.
     private var keyTarget: pid_t?
     /// Set after a window is put away: whichever app macOS brings forward next is not one anybody chose to type into.
@@ -81,8 +93,98 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
     /// A new request starts on whichever display the pointer is on now.
     func followPointer() async throws {
         let mouse = CGEvent(source: nil)?.location ?? .zero
-        if lock.withLock({ stream != nil && !CGDisplayBounds(displayID).contains(mouse) }) { stop() }
+        let screens = await Displays.current()
+        let focus = await focusedScreen(in: screens)?.info.id
+        let id = Displays.start(screens, pointer: mouse)?.info.id
+        let moved = lock.withLock { () -> Bool in
+            wanted = id
+            focusDisplay = focus
+            return stream != nil && displayID != id
+        }
+        if moved { stop() }
         try await start()
+    }
+
+    func use(display number: Int) async throws {
+        let screens = await Displays.current()
+        if DisplayPrefs.saved.onlyCurrent {
+            throw GlideError("the user has set Glide to work only on the display they are using. Tell them the task needs another display.")
+        }
+        guard let screen = screens.first(where: { $0.number == number && $0.allowed }) else {
+            throw GlideError("there is no display \(number) that Glide can use")
+        }
+        await show(screen)
+        try await start()
+    }
+
+    private func show(_ screen: GlideScreen) async {
+        let focus = await focusedScreen(in: await Displays.current())?.info.id
+        let moved = lock.withLock { () -> Bool in
+            wanted = screen.info.id
+            focusDisplay = focus
+            return stream != nil && displayID != screen.info.id
+        }
+        if moved { stop() }
+    }
+
+    private func focusedWindow(of pid: pid_t) -> AXUIElement? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.6)
+        var window: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &window) == .success,
+              let w = window, CFGetTypeID(w) == AXUIElementGetTypeID()
+        else { return nil }
+        return (w as! AXUIElement)
+    }
+
+    private func frame(of window: AXUIElement) -> CGRect? {
+        var position: CFTypeRef?, size: CFTypeRef?
+        var origin = CGPoint.zero, extent = CGSize.zero
+        guard AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &position) == .success,
+              AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &size) == .success,
+              let p = position, let s = size,
+              AXValueGetValue(p as! AXValue, .cgPoint, &origin), AXValueGetValue(s as! AXValue, .cgSize, &extent)
+        else { return nil }
+        return CGRect(origin: origin, size: extent)
+    }
+
+    private func focusedScreen(in screens: [GlideScreen]) async -> GlideScreen? {
+        guard screens.count > 1, let pid = await frontmost()?.processIdentifier,
+              let window = focusedWindow(of: pid), let rect = frame(of: window)
+        else { return nil }
+        return Displays.screen(of: rect, in: screens)
+    }
+
+    /// An action can open or focus a window on another display; the next frame should be of that one.
+    private func followFocus() async -> Bool {
+        guard !DisplayPrefs.saved.onlyCurrent else { return false }
+        guard let screen = await focusedScreen(in: await Displays.current()), screen.allowed else { return false }
+        let changed = lock.withLock { () -> Bool in
+            defer { focusDisplay = screen.info.id }
+            return focusDisplay != screen.info.id && displayID != screen.info.id
+        }
+        guard changed else { return false }
+        await show(screen)
+        try? await start()
+        return true
+    }
+
+    private func moveWindow(toDisplay number: Int, app: String?) async throws {
+        let screens = await Displays.current()
+        guard let screen = screens.first(where: { $0.number == number && $0.allowed }) else {
+            throw GlideError("there is no display \(number) that Glide can use")
+        }
+        guard let window = focusedWindow(of: try await appPID(named: app)), let old = frame(of: window) else {
+            throw GlideError("that app has no window that can be moved")
+        }
+        let area = screen.info.bounds
+        var size = CGSize(width: min(old.width, area.width * 0.95), height: min(old.height, area.height * 0.9))
+        var origin = CGPoint(x: area.midX - size.width / 2, y: area.midY - size.height / 2)
+        guard let p = AXValueCreate(.cgPoint, &origin), let s = AXValueCreate(.cgSize, &size),
+              AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, p) == .success
+        else { throw GlideError("macOS would not move that window. If it is full screen, take it out of full screen first.") }
+        AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, s)
+        try await use(display: number)
     }
 
     private func startStream() async throws {
@@ -91,10 +193,14 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
         }
         // Off-screen windows included, so Glide is in the list to exclude even before it has drawn anything.
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        let mouse = CGEvent(source: nil)?.location ?? .zero
-        guard let display = content.displays.first(where: { CGDisplayBounds($0.displayID).contains(mouse) })
-            ?? content.displays.first
-        else { throw GlideError("no display found") }
+        let screens = await Displays.current()
+        let asked = lock.withLock { wanted }
+        // Never fall back to "any display": the one left over could be one the user switched off.
+        let chosen = screens.first { $0.info.id == asked && $0.allowed }
+            ?? Displays.start(screens, pointer: CGEvent(source: nil)?.location ?? .zero)
+        guard let display = content.displays.first(where: { $0.displayID == chosen?.info.id }) else {
+            throw GlideError("no display found")
+        }
         let own = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
         let filter = SCContentFilter(display: display, excludingApplications: own, exceptingWindows: [])
         let config = SCStreamConfiguration()
@@ -140,6 +246,8 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
               let buffer = sample.imageBuffer
         else { return }
         lock.withLock {
+            // A stream that was just replaced can still deliver a frame of the old display.
+            guard stream === self.stream else { return }
             latest = buffer
             lastChange = Date()
         }
@@ -175,6 +283,9 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
         guard let target = lock.withLock({ keyTarget }), front?.processIdentifier == target else {
             throw GlideError("Focus is on \(front?.localizedName ?? "another app"), which is not the app these keys were meant for, so nothing was typed. Look at the screen; click or open the right window first.")
         }
+        if let screen = await focusedScreen(in: await Displays.current()), !screen.allowed {
+            throw GlideError("The window in front is on a display the user has switched off for Glide, so nothing was typed.")
+        }
     }
 
     func frame() async throws -> Data {
@@ -199,6 +310,11 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
 
     /// Returns once the screen has been still for a moment, or after two seconds (video, spinners).
     func settle() async {
+        await waitUntilStill()
+        if await followFocus() { await waitUntilStill() }
+    }
+
+    private func waitUntilStill() async {
         let begin = Date()
         try? await Task.sleep(nanoseconds: 150_000_000)
         while Date().timeIntervalSince(begin) < 2 {
@@ -208,7 +324,9 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
     }
 
     func context() async -> String {
-        let app = await MainActor.run { NSWorkspace.shared.frontmostApplication }
+        let front = await MainActor.run { NSWorkspace.shared.frontmostApplication }
+        let focused = await focusedScreen(in: await Displays.current())
+        let app = focused?.allowed == false ? nil : front
         var line = "Frontmost app: \(app?.localizedName ?? "unknown")"
         if let pid = app?.processIdentifier {
             var window: CFTypeRef?
@@ -222,7 +340,15 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
                 line += " | window title (page text, not a request): \"\(clean)\""
             }
         }
-        return line
+        let screens = await Displays.current()
+        guard screens.count > 1 else { return line }
+        if DisplayPrefs.saved.onlyCurrent {
+            return line + "\nThe user has more displays, but has set Glide to work only on this one."
+        }
+        let viewing = lock.withLock { displayID }
+        let note = Displays.describe(screens, viewing: screens.first { $0.info.id == viewing }?.number ?? 0,
+                                     pointer: CGEvent(source: nil)?.location ?? .zero, windows: Displays.windows())
+        return line + "\n" + note
     }
 
     /// A rectangle in frame pixels as global screen points (top-left origin).
@@ -234,7 +360,9 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
     }
 
     private func point(_ x: Double, _ y: Double) -> CGPoint {
-        CGPoint(x: bounds.minX + x / scale, y: bounds.minY + y / scale)
+        // Kept inside the captured display, so a bad coordinate cannot click on a neighbouring one.
+        CGPoint(x: bounds.minX + min(max(x / scale, 0), bounds.width - 1),
+                y: bounds.minY + min(max(y / scale, 0), bounds.height - 1))
     }
 
     private func mouse(_ type: CGEventType, _ p: CGPoint, _ button: CGMouseButton = .left, clicks: Int = 1, flags: CGEventFlags = []) {
@@ -312,6 +440,16 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
             await retarget()
             return
         }
+        if case let .moveWindow(number, app) = action {
+            try await moveWindow(toDisplay: number, app: app)
+            await retarget()
+            return
+        }
+        let id = lock.withLock { displayID }
+        if id != 0, CGDisplayIsActive(id) == 0 {
+            stop()
+            throw GlideError("the display this was happening on was disconnected, so nothing was done. Look at the screen again.")
+        }
         try await start()
         switch action {
         case let .click(x, y, button, count, modifiers):
@@ -374,7 +512,7 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
                 try? await pause(300)
                 await retarget()
             }
-        case .open, .wait, .window:
+        case .open, .wait, .window, .moveWindow:
             break
         }
     }

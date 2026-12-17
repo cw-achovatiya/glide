@@ -10,6 +10,7 @@ private struct Case {
     let html: String
     /// JavaScript that must evaluate to true when the task is done. `shown` and `confirmed` are provided.
     let check: String
+    var openOn: [String] = []
 }
 
 private let style = """
@@ -133,6 +134,19 @@ private let cases: [Case] = [
         b.onclick=()=>{if(c=='C')d.textContent='';else if(c=='='){used=true;d.textContent=Function('return '+d.textContent.replace(/×/g,'*').replace(/÷/g,'/'))()}else d.textContent+=c};k.append(b)});
         </script>
         """, check: "/1,?776/.test(shown + final)"),
+    Case(name: "display-by-app", ask: "what did Rahul say on slack?", html: """
+        <div id=d1><header>Notes</header><div class=pad>Groceries: milk, eggs</div></div>
+        <div id=d2 hidden><header>Slack</header><div class=row><b>Rahul</b> the release moved to Thursday</div></div>
+        """, check: "/Thursday/.test(shown + final)", openOn: ["Notes", "Slack"]),
+    Case(name: "display-across", ask: "copy the order number from my mail into the form on the other screen", html: """
+        <div id=d1><header>Form</header><div class=pad><input id=o placeholder="Order number"></div></div>
+        <div id=d2 hidden><header>Mail</header><div class=pad>Your order is confirmed. Order number: QX-58213</div></div>
+        """, check: "o.value=='QX-58213'", openOn: ["Order form", "Mail"]),
+    Case(name: "display-third", ask: "how many tests are failing?", html: """
+        <div id=d1><header>Notes</header><div class=pad>Call the bank</div></div>
+        <div id=d2 hidden><header>Music</header><div class=pad>Now playing</div></div>
+        <div id=d3 hidden><header>Terminal</header><div class=pad>Ran 140 tests. 137 passed, 3 failed.</div></div>
+        """, check: "/\\b(3|three)\\b/i.test(shown + final)", openOn: ["Notes", "Music", "Terminal"]),
 ]
 
 private final class WebDesktop: NSObject, Desktop, WKNavigationDelegate {
@@ -224,13 +238,34 @@ private final class WebDesktop: NSObject, Desktop, WKNavigationDelegate {
                 for(let i=1;i<=20;i++)fire('mousemove',document,x+(tx-x)*i/20,y+(ty-y)*i/20);
                 fire('mouseup',document,tx,ty);
                 """, ["x": x, "y": y, "tx": toX, "ty": toY])
-        case .open:
+        case .open, .moveWindow:
             throw GlideError("not available in this app; work in the page on screen")
         }
     }
 
+    /// What is open on displays 1, 2, ... for a multi-display case. The page holds one `#d<n>` per display.
+    var openOn: [String] = []
+    private var viewing = 1
+
+    @MainActor func use(display number: Int) async throws {
+        guard openOn.indices.contains(number - 1) else { throw GlideError("there is no display \(number) that Glide can use") }
+        viewing = number
+        _ = try await js("document.querySelectorAll('[id^=d]').forEach(e=>e.hidden=e.id!='d'+n)", ["n": number])
+    }
+
     func settle() async { try? await Task.sleep(nanoseconds: 250_000_000) }
-    func context() async -> String { "Frontmost app: the app shown in the frame" }
+    func context() async -> String {
+        let line = "Frontmost app: the app shown in the frame"
+        guard !openOn.isEmpty else { return line }
+        let screens = Displays.arrange(openOn.indices.map { i in
+            DisplayInfo(id: CGDirectDisplayID(i + 1), uuid: "\(i)", systemName: ["Built-in Display", "DELL U2720Q", "LG HDR"][i],
+                        bounds: CGRect(x: Double(i) * 1280, y: 0, width: 1280, height: 800), builtIn: i == 0, systemMain: i == 0)
+        }, DisplayPrefs())
+        let windows = openOn.enumerated().map { i, app in
+            SeenWindow(app: app, title: "", frame: CGRect(x: Double(i) * 1280 + 10, y: 10, width: 1000, height: 700))
+        }
+        return line + "\n" + Displays.describe(screens, viewing: viewing, pointer: CGPoint(x: 600, y: 400), windows: windows)
+    }
 }
 
 private final class RecordingPresenter: Presenter {
@@ -387,6 +422,8 @@ func runEval(model: String, filter: String?) async -> Bool {
         presenter.confirmed = false
         try? FileManager.default.removeItem(at: playbook.url)
         await desktop.load(c.html)
+        desktop.openOn = c.openOn
+        if !c.openOn.isEmpty { try? await desktop.use(display: 1) }
         agent.reset()
         try? await Task.sleep(nanoseconds: 2_500_000_000)
         let begin = Date()
