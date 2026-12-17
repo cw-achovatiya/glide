@@ -110,6 +110,8 @@ final class PillModel: ObservableObject {
     @Published var running = false
     /// Voice typing is turning speech into text: the bars give way to a spinner.
     @Published var busy = false
+    /// The words have been typed: a check mark before the bar goes away.
+    @Published var done = false
     var onStop: (() -> Void)?
     var onPause: (() -> Void)?
     var onResume: (() -> Void)?
@@ -143,10 +145,12 @@ struct PillView: View {
             if model.mode == .dictating {
                 HStack(spacing: 8) {
                     ZStack {
-                        Waveform(bars: 7, running: model.running && !model.busy).frame(width: 34, height: 18)
-                            .opacity(model.busy ? 0 : 1).scaleEffect(model.busy ? 0.6 : 1)
-                        Spinner(running: model.running && model.busy)
-                            .opacity(model.busy ? 1 : 0).scaleEffect(model.busy ? 1 : 0.6)
+                        Waveform(bars: 7, running: model.running && !model.busy && !model.done).frame(width: 34, height: 18)
+                            .opacity(model.busy || model.done ? 0 : 1).scaleEffect(model.busy || model.done ? 0.6 : 1)
+                        Spinner(running: model.running && model.busy && !model.done)
+                            .opacity(model.busy && !model.done ? 1 : 0).scaleEffect(model.busy && !model.done ? 1 : 0.6)
+                        Image(systemName: "checkmark").font(.system(size: 13, weight: .bold)).foregroundStyle(Look.light)
+                            .opacity(model.done ? 1 : 0).scaleEffect(model.done ? 1 : 0.5)
                     }
                     .frame(width: 34, height: 18)
                     if !model.text.isEmpty {
@@ -198,6 +202,7 @@ struct PillView: View {
         .glideChrome(radius: (resting ? PillModel.restingSize.height : model.mode == .dictating ? PillModel.dictatingHeight : PillModel.height) / 2)
         .animation(Look.reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.34, dampingFraction: 0.86), value: model.mode)
         .animation(Look.reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.85), value: model.busy)
+        .animation(Look.reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.7), value: model.done)
     }
 
     @ViewBuilder private var leading: some View {
@@ -475,12 +480,14 @@ private func activeScreen() -> NSScreen {
 }
 
 @MainActor
-private func fadeIn(_ panel: NSWindow, to frame: NSRect) {
+private func fadeIn(_ panel: NSWindow, to frame: NSRect, grow: Bool = false) {
     panel.alphaValue = 0
-    panel.setFrame(Look.reduceMotion ? frame : frame.offsetBy(dx: 0, dy: -8), display: true)
+    // The bar grows out of its own centre; cards and boxes rise a little.
+    let start = grow ? frame.insetBy(dx: frame.width * 0.18, dy: frame.height * 0.3) : frame.offsetBy(dx: 0, dy: -8)
+    panel.setFrame(Look.reduceMotion ? frame : start, display: true)
     panel.orderFrontRegardless()
     NSAnimationContext.runAnimationGroup { ctx in
-        ctx.duration = 0.22
+        ctx.duration = grow ? 0.32 : 0.22
         ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.25, 1)
         panel.animator().alphaValue = 1
         panel.animator().setFrame(frame, display: true)
@@ -488,11 +495,14 @@ private func fadeIn(_ panel: NSWindow, to frame: NSRect) {
 }
 
 @MainActor
-private func fadeOut(_ panel: NSWindow, done: @escaping @MainActor () -> Void) {
+private func fadeOut(_ panel: NSWindow, shrink: Bool = false, done: @escaping @MainActor () -> Void) {
     NSAnimationContext.runAnimationGroup({ ctx in
-        ctx.duration = 0.16
+        ctx.duration = shrink ? 0.22 : 0.16
         ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
         panel.animator().alphaValue = 0
+        if shrink, !Look.reduceMotion {
+            panel.animator().setFrame(panel.frame.insetBy(dx: panel.frame.width * 0.12, dy: panel.frame.height * 0.2), display: true)
+        }
     }, completionHandler: { MainActor.assumeIsolated { done() } })
 }
 
@@ -589,6 +599,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         model.mode = mode
         model.text = text
         if mode != .dictating { model.busy = false }
+        if !(mode == .dictating && model.done) { model.done = false }
         model.running = true
         field.isHidden = !input
         pill.wantsKey = input
@@ -610,7 +621,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
             pill.alphaValue = 1
             pill.orderFrontRegardless()
         } else {
-            fadeIn(pill, to: target)
+            fadeIn(pill, to: target, grow: true)
         }
         if input {
             pill.makeKey()
@@ -630,7 +641,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         generation += 1
         pillHiding = true
         let mine = generation
-        fadeOut(pill) { [weak self] in
+        fadeOut(pill, shrink: true) { [weak self] in
             guard let self, self.generation == mine else { return }
             self.pill.orderOut(nil)
             self.pillHiding = false
@@ -658,7 +669,22 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     /// Voice typing: a small capsule with live bars, and a spinner while the words are being turned into text.
     func showDictating(_ label: String = "", busy: Bool = false) {
         model.busy = busy
+        model.done = false
         present(.dictating, text: label)
+    }
+
+    /// The text has landed: a check mark for a moment, then the capsule shrinks away.
+    func dictationDone(working: Bool) {
+        model.busy = true
+        present(.dictating)
+        model.done = true
+        flashTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.model.done = false
+                self.restore(working: working)
+            }
+        }
     }
 
     func showPaused(_ text: String) {

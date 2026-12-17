@@ -173,15 +173,15 @@ final class Dictate {
             finishing = false
             onEnd()
             let ownField = ui.typingInField
-            if !ownField { ui.restore(working: isWorking()) }
             guard !text.isEmpty else {
+                if !ownField { ui.restore(working: isWorking()) }
                 if !ownField { ui.flash(voice.whyNothing, seconds: voice.whyNothing.count > 40 ? 8 : 2) }
                 return
             }
             let working = isWorking()
             let plan = copyOnly ? .copy : ownField ? .paste : TextInsert.plan(for: working ? nil : TextInsert.currentFocus(), glideIsWorking: working)
             switch TextInsert.insert(text, plan: plan) {
-            case .paste: break
+            case .paste: if !ownField { ui.dictationDone(working: working) }
             case .pasteAndKeep: ui.flash("Typed. It's on your clipboard too", seconds: 2.5)
             case .copy:
                 let trusted = AXIsProcessTrusted()
