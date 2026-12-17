@@ -395,7 +395,9 @@ final class Listener {
     private let recorder = Recorder()
     private var watch: Timer?
     /// Apple's echo cancellation on the microphone; turned off for good if it fails on this Mac.
-    private var voiceProcessing = true
+    /// Off: with Apple's echo cancellation on, the microphone came back silent for push-to-talk and the recogniser got no words.
+    /// Echo is handled by the text filter and the hearing-itself fallback instead.
+    private var voiceProcessing = false
     private var engineStarted = Date.distantPast
     private var quickRestarts = 0
     private var spokeUntil = Date.distantPast

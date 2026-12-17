@@ -38,16 +38,42 @@ final class Voice {
             guard SpeechModelStore.shared.selected != .apple else { throw error }
         }
         let r = apple?.1
-        // A fresh engine each time: a reused one keeps a stale tap after the microphone changes.
+        let backup = AudioBackup.shared
+        audio.speechStarted()
+        backup.begin()
+        backingUp = true
+        seen.withLock { $0 = 0 }
+        let format: AVAudioFormat
+        do { format = try startEngine(r) } catch {
+            backingUp = false
+            backup.discard()
+            throw error
+        }
+        recording = true
+        // Some audio setups start without delivering any sound. One restart usually clears it.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            guard let self, self.recording, self.seen.withLock({ $0 }) == 0 else { return }
+            VoiceLog.add("key: no audio arrived from the microphone, restarting it")
+            self.engine.inputNode.removeTap(onBus: 0)
+            self.engine.stop()
+            do { _ = try self.startEngine(r) } catch { VoiceLog.add("key: restart failed: \(error.localizedDescription)") }
+        }
+        VoiceLog.add("key: listening on \(AVCaptureDevice.default(for: .audio)?.localizedName ?? "unknown mic"), \(Int(format.sampleRate)) Hz\(apple == nil ? ", Apple speech unavailable" : "")")
+        if let (recognizer, r) = apple { listen(recognizer, r, onPartial) }
+    }
+
+    /// Counts the buffers the microphone has delivered, to notice one that is silent from the start.
+    private let seen = OSAllocatedUnfairLock(initialState: 0)
+
+    /// A fresh engine each time: a reused one keeps a stale tap after the microphone changes.
+    private func startEngine(_ r: SFSpeechAudioBufferRecognitionRequest?) throws -> AVAudioFormat {
         engine = AVAudioEngine()
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { throw GlideError("No microphone found") }
-        let audio = self.audio, backup = AudioBackup.shared
-        audio.speechStarted()
-        backup.begin()
-        backingUp = true
+        let audio = self.audio, backup = AudioBackup.shared, seen = self.seen
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            seen.withLock { $0 += 1 }
             r?.append(buffer)
             audio.append(buffer)
             backup.append(buffer)
@@ -56,13 +82,9 @@ final class Voice {
         engine.prepare()
         do { try engine.start() } catch {
             input.removeTap(onBus: 0)
-            backingUp = false
-            backup.discard()
             throw error
         }
-        recording = true
-        VoiceLog.add("key: listening on \(AVCaptureDevice.default(for: .audio)?.localizedName ?? "unknown mic"), \(Int(format.sampleRate)) Hz\(apple == nil ? ", Apple speech unavailable" : "")")
-        if let (recognizer, r) = apple { listen(recognizer, r, onPartial) }
+        return format
     }
 
     /// Feeds an audio file through the same recognition path at real-time speed (`Glide --hear <file>`).
