@@ -1,26 +1,35 @@
 import AVFoundation
 import Speech
 
-/// Push-to-talk dictation with Apple's recognizer, on device when the Mac supports it.
+/// Push-to-talk dictation with Apple's recognizer, on device when the Mac supports it. If that can't run
+/// and a speech model is downloaded, the model does it alone.
 @MainActor
 final class Voice {
     private var engine = AVAudioEngine()
     private var recognizer: SFSpeechRecognizer?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
+    private var recording = false
     private var text = ""
     private var committed = ""
     private var lastSegment = ""
+    private var failure: String?
     private var waiter: CheckedContinuation<Void, Never>?
     /// What was said, as audio, for the speech model picked in Settings.
     private let audio = SpeechAudio()
+    /// Why the last `finish()` returned nothing, in words for the user.
+    private(set) var whyNothing = "I didn't catch that"
 
     func start(onPartial: @escaping (String) -> Void) throws {
         cancel()
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             throw GlideError("Turn on Microphone in Glide's Settings > Permissions")
         }
-        let (recognizer, r) = try prepare()
+        var apple: (SFSpeechRecognizer, SFSpeechAudioBufferRecognitionRequest)?
+        do { apple = try prepare() } catch {
+            guard SpeechModelStore.shared.selected != .apple else { throw error }
+        }
+        let r = apple?.1
         // A fresh engine each time: a reused one keeps a stale tap after the microphone changes.
         engine = AVAudioEngine()
         let input = engine.inputNode
@@ -29,7 +38,7 @@ final class Voice {
         let audio = self.audio
         audio.speechStarted()
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            r.append(buffer)
+            r?.append(buffer)
             audio.append(buffer)
             AudioLevel.report(buffer)
         }
@@ -38,7 +47,8 @@ final class Voice {
             input.removeTap(onBus: 0)
             throw error
         }
-        listen(recognizer, r, onPartial)
+        recording = true
+        if let (recognizer, r) = apple { listen(recognizer, r, onPartial) }
     }
 
     /// Feeds an audio file through the same recognition path at real-time speed (`Glide --hear <file>`).
@@ -46,6 +56,7 @@ final class Voice {
         cancel()
         let (recognizer, r) = try prepare()
         let file = try AVAudioFile(forReading: url)
+        recording = true
         listen(recognizer, r) { _ in }
         audio.speechStarted()
         let rate = file.processingFormat.sampleRate
@@ -83,6 +94,7 @@ final class Voice {
             let ended = result?.isFinal == true || error != nil
             DispatchQueue.main.async {
                 guard let self, self.request === r else { return }
+                if let error { self.failure = error.localizedDescription }
                 if let heard, !heard.isEmpty, heard != self.lastSegment {
                     self.text = self.committed.isEmpty ? heard : self.committed + " " + heard
                     onPartial(self.text)
@@ -97,23 +109,40 @@ final class Voice {
     }
 
     func finish() async -> String {
-        guard let r = request else { return "" }
+        guard recording else { return "" }
         stopAudio()
-        r.endAudio()
-        await withCheckedContinuation { c in
-            waiter = c
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
-                if self?.request === r { self?.release() }
+        if let r = request {
+            r.endAudio()
+            await withCheckedContinuation { c in
+                waiter = c
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
+                    if self?.request === r { self?.release() }
+                }
             }
         }
-        let heard = text
+        let heard = text, failure = self.failure
         let samples = audio.take()
         cancel()
-        return await SpeechModelStore.shared.service.text(for: samples, builtIn: heard)
+        let final = await SpeechModelStore.shared.service.text(for: samples, builtIn: heard)
+        if final.isEmpty { whyNothing = Self.explain(samples: samples, failure: failure) }
+        return final
+    }
+
+    static func explain(samples: [Float], failure: String?, dictationOn: Bool = Permission.dictationOn) -> String {
+        // Empty samples mean a recording too long to keep, which says nothing about the microphone.
+        if !samples.isEmpty, samples.count >= Int(SpeechAudio.rate), !SpeechAudio.worthTranscribing(samples) {
+            return "Your microphone is silent. Pick the right one in System Settings > Sound > Input"
+        }
+        if !dictationOn { return "Dictation is off on this Mac. Turn it on in System Settings > Keyboard" }
+        if let failure, !failure.localizedCaseInsensitiveContains("no speech") {
+            return "Your Mac couldn't turn that into text (\(failure)). Downloading a model in Settings > Models usually fixes this"
+        }
+        return "I didn't catch that"
     }
 
     func cancel() {
         stopAudio()
+        recording = false
         _ = audio.take()
         task?.cancel()
         task = nil
@@ -121,6 +150,7 @@ final class Voice {
         text = ""
         committed = ""
         lastSegment = ""
+        failure = nil
         release()
     }
 
@@ -130,7 +160,7 @@ final class Voice {
     }
 
     private func stopAudio() {
-        guard request != nil, engine.isRunning else { return }
+        guard engine.isRunning else { return }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
     }

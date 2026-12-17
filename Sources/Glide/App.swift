@@ -60,6 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pauseTimer: Timer?
     private var holdTimer: Timer?
     private var releaseTimer: Timer?
+    private var stopTimer: Timer?
     private var releasedByWatchdog = false
     private var listening = false
     private var working = false {
@@ -364,6 +365,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pointer = GlidePointer()
         desktop.pointer = pointer
         listener = Listener()
+        gate.onTrouble = { [weak self] why in
+            MainActor.assumeIsolated {
+                guard let self, self.listener.running else { return }
+                self.ui.flash(why, seconds: 8)
+            }
+        }
         listener.onUtterance = { [weak self] text in self?.heard(text) }
         listener.onPause = { [weak self] text in self?.paused(text) }
         listener.onFailure = { [weak self] why in
@@ -560,6 +567,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ui.showWorking("Stopping")
         stopping = true
         agent?.stop(by: reason)
+        stopTimer?.invalidate()
+        // Whatever is hung (the screen capture, the model's process), Stop always ends the task.
+        stopTimer = Timer.scheduledTimer(withTimeInterval: 8, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.working, self.stopping else { return }
+                self.agent?.reset()
+                self.handle(.finished("Stopped."))
+            }
+        }
     }
 
     @MainActor private func handle(_ event: AgentEvent) {
@@ -601,6 +617,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // A question left open belongs to the task that just ended.
         ui.cancelConfirm()
+        stopTimer?.invalidate()
         working = false
         stopping = false
         currentTask = nil
@@ -760,7 +777,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 resumeHandsFree()
                 if heard.isEmpty {
                     ui.restore(working: working)
-                    ui.flash("I didn't catch that", seconds: 2)
+                    ui.flash(voice.whyNothing, seconds: voice.whyNothing.count > 40 ? 8 : 2)
                 } else {
                     run("(spoken) " + heard)
                 }

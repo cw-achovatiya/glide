@@ -177,7 +177,7 @@ final class Dictate {
             let ownField = ui.typingInField
             if !ownField { ui.restore(working: isWorking()) }
             guard !text.isEmpty else {
-                if !ownField { ui.flash("I didn't catch that", seconds: 2) }
+                if !ownField { ui.flash(voice.whyNothing, seconds: voice.whyNothing.count > 40 ? 8 : 2) }
                 return
             }
             let working = isWorking()

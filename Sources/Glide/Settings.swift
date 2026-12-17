@@ -155,7 +155,7 @@ struct Permission: Identifiable {
         Permission(title: "Screen Recording", why: "So Glide can see your screen", icon: "display", granted: { CGPreflightScreenCaptureAccess() }) {
             if !CGRequestScreenCaptureAccess() { openSettings("Privacy_ScreenCapture") }
         },
-        Permission(title: "Accessibility", why: "So Glide can click and type", icon: "cursorarrow.click", granted: { AXIsProcessTrusted() }) {
+        Permission(title: "Accessibility", why: "So Glide can click, use the keyboard and notice your shortcut keys", icon: "cursorarrow.click", granted: { AXIsProcessTrusted() }) {
             let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
             _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
             openSettings("Privacy_Accessibility")
@@ -174,9 +174,24 @@ struct Permission: Identifiable {
                 openSettings("Privacy_SpeechRecognition")
             }
         },
+        Permission(title: "Dictation", why: "Your Mac's speech-to-text stays off until this is on. In System Settings > Keyboard", icon: "keyboard", granted: { dictationOn }) {
+            if let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") {
+                NSWorkspace.shared.open(url)
+            }
+        },
     ]
 
-    static var allGranted: Bool { all.allSatisfy { $0.granted() } }
+    /// Apple's recogniser runs when either Dictation or Siri is on, and returns nothing when both are off.
+    static var dictationOn: Bool {
+        let domain = "com.apple.assistant.support" as CFString
+        CFPreferencesAppSynchronize(domain)
+        return ["Dictation Enabled", "Assistant Enabled"].contains {
+            CFPreferencesCopyAppValue($0 as CFString, domain) as? Bool == true
+        }
+    }
+
+    static var missing: [Permission] { all.filter { !$0.granted() } }
+    static var allGranted: Bool { missing.isEmpty }
 }
 
 enum SettingsTab: String, CaseIterable, Identifiable {

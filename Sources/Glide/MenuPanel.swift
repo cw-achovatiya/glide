@@ -45,8 +45,10 @@ struct MenuPanel: View {
     @ObservedObject var store: SpeechModelStore
     @AppStorage(Theme.key) private var theme = Theme.standard
     var power: () -> Power = { Power.saved }
+    var missing: () -> [Permission] = { Permission.missing }
 
     var body: some View {
+        let blocked = missing()
         let p = power()
         let paused = p.paused()
         let running = p.main && !paused
@@ -67,6 +69,8 @@ struct MenuPanel: View {
             }
             .padding(.horizontal, 6)
             .frame(height: 34)
+
+            if !blocked.isEmpty { setup(blocked) }
 
             HStack(spacing: 8) {
                 tile("Assistant", Prefs.shortcutLabel, icon: "sparkles", isOn: p.assistant, enabled: running,
@@ -126,6 +130,27 @@ struct MenuPanel: View {
         .padding(10)
         .frame(width: 320)
         .tint(.primary)
+    }
+
+    private func setup(_ blocked: [Permission]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(blocked.count == 1 ? "Glide needs 1 more thing" : "Glide needs \(blocked.count) more things", systemImage: "exclamationmark.triangle.fill")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.orange)
+            ForEach(blocked) { permission in
+                HStack(spacing: 8) {
+                    Image(systemName: permission.icon).font(.system(size: 12)).frame(width: 18)
+                    Text(permission.title).font(.system(size: 12)).lineLimit(1)
+                    Spacer()
+                    Button("Turn on") { permission.request() }
+                        .controlSize(.small)
+                        .accessibilityLabel("Turn on \(permission.title)")
+                }
+                .help(permission.why)
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.orange.opacity(0.12)))
     }
 
     private func on(_ p: Power) -> Bool { p.assistantActive() || p.dictationActive() }

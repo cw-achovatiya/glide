@@ -51,6 +51,15 @@ final class Gate {
     private var question: (text: String, at: Date)?
     private var task: String?
     private let recordsUsage: Bool
+    /// Called on the main thread when the AI can't be reached, which would otherwise look like being ignored.
+    var onTrouble: ((String) -> Void)?
+
+    private func trouble(_ why: String) -> Verdict {
+        let handler = onTrouble
+        let message = "I heard you, but couldn't reach the AI. \(why)"
+        DispatchQueue.main.async { handler?(message) }
+        return .ignore
+    }
 
     /// What Glide is working on, so speech during it can be told apart from a new request.
     func workingOn(_ request: String?) {
@@ -104,7 +113,7 @@ final class Gate {
 
     private func ask(_ utterance: String, working: Bool) -> Verdict {
         if served >= 60 { kill() }
-        do { try ensure() } catch { return .ignore }
+        do { try ensure() } catch { return trouble(error.localizedDescription) }
         let history = recent.isEmpty ? "(none)" : recent.joined(separator: "\n")
         var state = "Glide is idle."
         if working { state = task.map { "Glide is working on this task: \"\($0)\"" } ?? "Glide is working on a task." }
@@ -116,7 +125,7 @@ final class Gate {
         if let session { message = ACP.request(3 + served, "session/prompt", ["sessionId": session, "prompt": [["type": "text", "text": text]]]) }
         guard let p = process, send(message) else {
             kill()
-            return .ignore
+            return trouble("Check that it is signed in, in Settings > Brain.")
         }
         served += 1
         // A hung request must not wedge listening; terminating ends the blocking read below.
@@ -143,8 +152,9 @@ final class Gate {
             // With nothing running there is nothing to wait behind or report on.
             return !working && (verdict == .next || verdict == .status) ? .act : verdict
         }
+        let why = log?.lastLine ?? ""
         kill()
-        return .ignore
+        return trouble(why.isEmpty ? "Check your internet, and that the AI is signed in (Settings > Brain)." : String(why.prefix(160)))
     }
 
     private func send(_ message: [String: Any]) -> Bool {

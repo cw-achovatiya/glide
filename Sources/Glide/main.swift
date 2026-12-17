@@ -35,6 +35,7 @@ if let i = arguments.firstIndex(of: "--shot") {
         log.step("Opening the message")
         let views: [(String, NSSize, AnyView)] = [
             ("menu", NSSize(width: 320, height: 300), AnyView(MenuPanel(model: MenuModel(), store: .shared))),
+            ("menu-blocked", NSSize(width: 320, height: 450), AnyView(MenuPanel(model: MenuModel(), store: .shared, missing: { Array(Permission.all.suffix(3)) }))),
             ("chat", NSSize(width: 400, height: 560), AnyView(ChatView(log: log, send: { _ in true }, newConversation: {}))),
             ("chat-empty", NSSize(width: 400, height: 560), AnyView(ChatView(log: ChatLog(), send: { _ in true }, newConversation: {}))),
         ]
