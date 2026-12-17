@@ -21,6 +21,40 @@ struct TaskQueue {
     mutating func clear() { waiting = [] }
 }
 
+/// Whether the user is in the middle of saying something. Set by the microphone, read before Glide submits anything.
+final class SpeechActivity {
+    static let shared = SpeechActivity()
+    private let lock = NSLock()
+    private var last = Date.distantPast
+
+    func heard(at date: Date = Date()) {
+        lock.withLock { last = date }
+    }
+
+    func isTalking(at date: Date = Date()) -> Bool {
+        lock.withLock { date.timeIntervalSince(last) < 1.5 }
+    }
+}
+
+/// Dictation: what is said is typed as it is, until the user says to send it or to stop. No model is involved,
+/// so only whole utterances count as commands; the same words inside a sentence are just text.
+enum Dictation: Equatable {
+    case start, send, end
+
+    static func command(_ text: String, dictating: Bool) -> Dictation? {
+        var words = text.lowercased().split { !$0.isLetter && $0 != "'" && $0 != "’" }.map { $0.replacingOccurrences(of: "’", with: "'") }
+        while let first = words.first, ["hey", "glide", "okay", "ok", "please", "now"].contains(first) { words.removeFirst() }
+        if words.last == "please" { words.removeLast() }
+        let phrase = words.joined(separator: " ")
+        if dictating {
+            if ["send it", "send", "send that"].contains(phrase) { return .send }
+            if ["stop dictation", "stop dictating", "end dictation", "stop typing"].contains(phrase) { return .end }
+            return nil
+        }
+        return ["start dictation", "start dictating", "take dictation", "dictation mode", "let me dictate", "i'll dictate"].contains(phrase) ? .start : nil
+    }
+}
+
 /// The reply to "what are you doing?", made from what Glide already knows so it needs no model and no pause.
 func statusReply(task: String, step: String?, seconds: Int, queued: Int) -> String {
     var lines = ["Working on: \(spokenText(task))"]

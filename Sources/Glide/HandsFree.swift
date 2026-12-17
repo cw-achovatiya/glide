@@ -5,6 +5,8 @@ enum Verdict: String {
     case act = "ACT", ignore = "IGNORE", stop = "STOP", exit = "EXIT"
     /// Only while a task is running: a separate request for afterwards, or a question about the task.
     case next = "NEXT", status = "STATUS"
+    /// Meant for Glide, but the speaker has not said what they want yet.
+    case wait = "WAIT"
 }
 
 func gatePrompt(language: String) -> String {
@@ -27,6 +29,8 @@ func gatePrompt(language: String) -> String {
     detail to or corrects the running task ("make it Friday instead", "no, the cheaper one"), that is ACT.
     STATUS - only when Glide is working: they are asking Glide about its own progress and want an answer, not an action \
     ("what are you doing", "are you stuck", "is it done yet", "why is it taking so long"\(hindi ? #", "kya kar rahe ho""# : "")).
+    WAIT - it is for Glide but breaks off before saying what is wanted, so the rest is still coming ("now I want you to", \
+    "can you go and", "okay so what I need you to do is"). If there is already enough to act on, that is ACT.
     EXIT - they want Glide to stop listening altogether ("that's all Glide", "stop listening", "you can go now").
     IGNORE - anything else: conversation with a person ("I'll call you back", "can you send me the file\(hindi ? " bhai" : "")"), narration, \
     fragments, filler, media audio, musing ("I should clean my desktop someday").
@@ -135,7 +139,7 @@ final class Gate {
             guard event["type"] as? String == "result" else { continue }
             if recordsUsage, let tokens = Tokens(event: event) { Usage.record("hands-free", tokens) }
             let reply = (event["result"] as? String ?? "").uppercased()
-            let verdict = [Verdict.ignore, .stop, .exit, .status, .next, .act].first { reply.contains($0.rawValue) } ?? .ignore
+            let verdict = [Verdict.ignore, .stop, .exit, .status, .next, .wait, .act].first { reply.contains($0.rawValue) } ?? .ignore
             // With nothing running there is nothing to wait behind or report on.
             return !working && (verdict == .next || verdict == .status) ? .act : verdict
         }
@@ -376,6 +380,7 @@ final class Listener {
                     let full = self.committed.isEmpty ? heard : self.committed + " " + heard
                     if full != self.partial {
                         self.partial = full
+                        SpeechActivity.shared.heard()
                         self.armSilence()
                     }
                     if segmentDone {

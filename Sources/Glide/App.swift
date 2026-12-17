@@ -89,6 +89,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var taskBegan = Date()
     private var requests = TaskQueue()
     private var cancelledByUser = false
+    /// The start of a request that broke off, waiting for the rest of it.
+    private var unfinished: String?
+    private var dictating = false
+    /// Dictated text is typed one utterance after another, in the order it was said.
+    private var dictation: Task<Void, Never>?
+
+    @MainActor private func startDictation() {
+        dictating = true
+        idleTimer?.invalidate()
+        dictation = Task { @MainActor in
+            do {
+                try await desktop.followPointer()
+                // Taking a frame is also what makes the app in front the target for keys.
+                _ = try await desktop.frame()
+                ui.showCard("Dictation is on. I'll type what you say.\nSay \"send it\" to press Return, or \"stop dictation\".")
+            } catch {
+                endDictation(error.localizedDescription)
+            }
+        }
+    }
+
+    @MainActor private func endDictation(_ message: String) {
+        dictating = false
+        ui.showCard(message)
+        stopStreamWhenIdle()
+    }
+
+    @MainActor private func dictate(_ text: String) {
+        let command = Dictation.command(text, dictating: true)
+        if command == .end { return endDictation("Dictation is off.") }
+        let before = dictation
+        dictation = Task { @MainActor in
+            await before?.value
+            guard dictating else { return }
+            do {
+                if command == .send {
+                    try await desktop.perform(.key("return", times: 1))
+                    endDictation("Sent.")
+                } else {
+                    try await desktop.perform(.type(text + " "))
+                }
+            } catch {
+                endDictation("Dictation stopped: \(error.localizedDescription)")
+            }
+        }
+    }
 
     @MainActor private func giveUpIfStuck() {
         guard working, stuckMessage == nil, patience.shouldGiveUp else { return }
@@ -109,6 +155,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             listener.stop()
             gate.shutdown()
+            dictating = false
+            unfinished = nil
         }
         Prefs.handsFree = on
         ui.handsFree = on
@@ -121,6 +169,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Starts the "is this for Glide?" check and the screen capture during the end-of-speech wait.
     /// Nothing is acted on until the full wait has passed with the same words.
     @MainActor private func paused(_ text: String) {
+        guard !dictating else { return }
+        let text = unfinished.map { $0 + " " + text } ?? text
         let busy = working
         earlyVerdict.start(Heard(text: text, working: busy)) { [gate] in
             await gate.judge(text, working: busy, remember: false)
@@ -131,7 +181,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @MainActor private func heard(_ text: String) {
+    @MainActor private func heard(_ utterance: String) {
+        if dictating { return dictate(utterance) }
+        if !working, Dictation.command(utterance, dictating: false) == .start { return startDictation() }
+        let text = unfinished.map { $0 + " " + utterance } ?? utterance
+        unfinished = nil
         if !working, Instant.match(text) != nil {
             run("(heard hands-free) " + text)
             return
@@ -149,6 +203,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             switch verdict {
             case .ignore: break
             case .act: run("(heard hands-free) " + text)
+            case .wait:
+                unfinished = text
+                ui.flash("Go on…", seconds: 6)
+                // If the rest never comes, the agent gets what there is and can ask about it.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 9) { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.unfinished == text, !SpeechActivity.shared.isTalking() else { return }
+                        self.unfinished = nil
+                        self.run("(heard hands-free) " + text)
+                    }
+                }
             case .next:
                 // The task may have ended while this was being judged.
                 guard working else { return run("(heard hands-free) " + text) }

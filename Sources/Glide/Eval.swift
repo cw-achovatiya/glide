@@ -362,6 +362,35 @@ func runGuardEval() async -> Bool {
     check("a wait on its own lasts until the awaited change appears", patient > 1.3)
     check("and ends shortly after it, not at the ceiling", patient < 4)
 
+    final class Mic { var talking = false }
+    let mic = Mic()
+    let listening = CarefulDesktop(web) { mic.talking }
+    await web.load("""
+        <div class=pad><form id=f><input id=t style="width:600px"></form></div>
+        <script>window.sent=0;f.onsubmit=e=>{e.preventDefault();sent++};t.focus()</script>
+        """)
+    _ = try? await web.js("t.focus()")
+    mic.talking = true
+    var held = false
+    do { try await listening.perform(.key("return", times: 1)) } catch {
+        held = error.localizedDescription.contains("still talking")
+    }
+    let unsent = await truth("sent==0")
+    check("Return is not pressed while the user is still talking", held && unsent)
+    mic.talking = false
+    try? await listening.perform(.key("return", times: 1))
+    check("Return is pressed once they have finished", await truth("sent==1"))
+
+    await web.load("<div class=pad>Nothing here can be dragged</div>")
+    let same = Action.drag(x: 300, y: 500, toX: 300, toY: 200)
+    for _ in 0..<2 { try? await desktop.perform(same) }
+    var refusedThird = false
+    let before = Date()
+    do { try await desktop.perform(same) } catch {
+        refusedThird = error.localizedDescription.contains("already failed twice")
+    }
+    check("the same failing step is not tried a third time", refusedThird && Date().timeIntervalSince(before) < 1)
+
     let log = ActionLog.shared.drain()
     check("every action was recorded", log.count >= 9)
     check("failures were recorded as failures", log.contains { $0["ok"] as? Bool == false })
@@ -395,6 +424,10 @@ func runGateEval(provider: Provider? = nil) async -> Bool {
         ("turn on dark mode", false, .act),
         ("hmm okay", true, .ignore),
         ("let's push the release to next week and see", false, .ignore),
+        ("now I want you to", false, .wait),
+        ("okay so what I need you to do is", false, .wait),
+        ("can you go ahead and", false, .wait),
+        ("can you open the settings", false, .act),
     ]
     // Said while Glide is busy with `busyWith`: a correction, a different job, a question about progress, or nothing for it.
     let busyWith = "search for flights to Goa next weekend"

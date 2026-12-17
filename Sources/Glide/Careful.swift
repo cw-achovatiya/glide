@@ -84,8 +84,14 @@ final class CarefulDesktop: Desktop {
     private var deadShortcut: String?
     /// Whether anything has been done since the agent last saw the screen.
     private var actedSinceFrame = false
+    /// The last action that failed, and how many times in a row it has.
+    private var failing: (action: String, times: Int)?
+    private let userIsTalking: () -> Bool
 
-    init(_ base: Desktop) { self.base = base }
+    init(_ base: Desktop, userIsTalking: @escaping () -> Bool = { SpeechActivity.shared.isTalking() }) {
+        self.base = base
+        self.userIsTalking = userIsTalking
+    }
 
     func frame() async throws -> Data {
         lock.withLock { actedSinceFrame = false }
@@ -101,17 +107,43 @@ final class CarefulDesktop: Desktop {
     func perform(_ action: Action) async throws {
         let start = Date()
         let name = Self.describe(action)
+        let exact = String(describing: action)
         do {
+            if let f = lock.withLock({ failing }), f.action == exact, f.times >= 2 {
+                throw GlideError("This exact step has already failed twice in a row, so it was not tried again. Get there a different way, or tell the user what is blocking you.")
+            }
             let note = try await run(action)
+            lock.withLock { failing = nil }
             ActionLog.shared.add(name, ok: true, since: start, note: note)
         } catch {
+            if !(error is CancellationError) {
+                lock.withLock { failing = (exact, failing?.action == exact ? (failing?.times ?? 0) + 1 : 1) }
+            }
             ActionLog.shared.add(name, ok: false, since: start, note: error is CancellationError ? "stopped" : error.localizedDescription)
             throw error
         }
     }
 
+    /// Return sends things. While the user is still speaking, what they want sent may not be finished.
+    private func waitUntilUserIsQuiet() async throws {
+        let start = Date()
+        while userIsTalking() {
+            guard Date().timeIntervalSince(start) < 8 else {
+                throw GlideError("The user is still talking, so Return was not pressed: they may not have finished what they want sent. Leave it unsent and wait for their next words.")
+            }
+            try await Task.sleep(nanoseconds: 200_000_000)
+        }
+    }
+
+    static func submits(_ combo: String) -> Bool {
+        let parts = combo.lowercased().split(separator: "+").map(String.init)
+        guard let key = parts.last, ["return", "enter"].contains(key) else { return false }
+        return !parts.contains("shift")
+    }
+
     private func run(_ action: Action) async throws -> String? {
         if case .wait(let seconds) = action { return try await wait(upTo: seconds) }
+        if case let .key(combo, _) = action, Self.submits(combo) { try await waitUntilUserIsQuiet() }
         lock.withLock { actedSinceFrame = true }
         switch action {
         case let .drag(x, y, toX, toY):
