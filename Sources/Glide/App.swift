@@ -525,7 +525,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         patienceTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.giveUpIfStuck() }
         }
-        server = MCPServer(tools: Tools(desktop: desktop, presenter: ui, gate: safety, patience: patience, hold: hold))
+        server = MCPServer(tools: Tools(desktop: desktop, presenter: ui, gate: safety, patience: patience, hold: hold, liveSystem: true))
         Task { @MainActor in
             do {
                 try await server.start()
@@ -617,7 +617,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // A request that fell through from a shortcut is already in the chat.
         if allowInstant { ChatLog.shared.asked(text) }
         if allowInstant, !working, let command = Instant.match(text) {
-            runInstant(command, otherwise: text)
+            if case .open(let app) = command { runNative(.open(target: app), otherwise: text) } else { runInstant(command, otherwise: text) }
+            return
+        }
+        if allowInstant, !working, !ComplexMode.on, let action = NativeParser.parse(text) {
+            runNative(action, otherwise: text)
             return
         }
         if allowInstant, !working, let steps = Routines.shared.steps(for: text) {
@@ -657,6 +661,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } catch {
                 run(text, allowInstant: false)
             }
+        }
+    }
+
+    /// Opens, finds or switches something through the OS in one step. If that fails, the agent takes the request.
+    @MainActor private func runNative(_ action: NativeAction, otherwise text: String) {
+        idleTimer?.invalidate()
+        if NSApp.isActive { NSApp.deactivate() }
+        ui.restore(working: false)
+        Task { @MainActor in
+            let result = await NativeExecutor(system: LiveSystem(desktop: desktop)).run(action)
+            guard result.ok else { return run(text, allowInstant: false) }
+            if result.detail.isEmpty { ui.flash(result.message, seconds: 2.5) } else { ui.showCard(result.text) }
+            ChatLog.shared.ended(.replied(result.text))
+            stopStreamWhenIdle()
         }
     }
 
@@ -1291,6 +1309,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if settings == nil {
             let w = SettingsWindow()
             w.model.changeShortcut = { [weak self] in self?.changeShortcut() }
+            w.model.resetBar = { [weak self] in MainActor.assumeIsolated { self?.ui.resetPosition() } }
             w.model.chooseShortcut = { [weak self] action in MainActor.assumeIsolated { self?.chooseShortcut(for: action) } }
             w.model.clearShortcut = { [weak self] action in MainActor.assumeIsolated { self?.clearShortcut(for: action) } }
             w.model.newConversation = { [weak self] in self?.newConversation() }

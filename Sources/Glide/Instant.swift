@@ -79,10 +79,9 @@ enum Instant {
         return InstalledApps.match(name, in: apps()).map(InstantCommand.open)
     }
 
+    /// Keys and scrolling. `.open` runs through `NativeExecutor` instead.
     static func run(_ command: InstantCommand, on desktop: MacDesktop) async throws {
-        if case .open(let name) = command {
-            return try await desktop.perform(.open(name, app: nil))
-        }
+        if case .open = command { throw GlideError("open runs through NativeExecutor") }
         try await desktop.followPointer()
         // Taking a frame is also what makes the app in front the target for keys.
         _ = try await desktop.frame()

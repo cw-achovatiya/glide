@@ -44,9 +44,23 @@ final class Routines {
 
     init(url: URL) { self.url = url }
 
+    /// The words that carry meaning: lowercased, without punctuation, politeness or the wake phrase,
+    /// so "Hey Glide, can you open Gmail please" and "open gmail" are the same request.
+    static func words(of request: String) -> [String] {
+        var words = spokenText(request, limit: 1000).lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        for pair in [["hey", "glide"], ["can", "you"], ["could", "you"], ["would", "you"], ["will", "you"]] {
+            var i = 0
+            while i + 1 < words.count {
+                if Array(words[i...i + 1]) == pair { words.removeSubrange(i...i + 1) } else { i += 1 }
+            }
+        }
+        if words.first == "glide" { words.removeFirst() }
+        return words.filter { !["please", "pls", "plz", "kindly"].contains($0) }
+    }
+
     /// The request as a lookup key, or nil if what it means depends on the moment.
     static func key(for request: String) -> String? {
-        let words = spokenText(request, limit: 1000).lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        let words = Self.words(of: request)
         let situational: Set<String> = [
             "it", "this", "that", "these", "those", "here", "there", "again", "same", "one", "next", "previous", "last",
             "current", "him", "her", "them", "back", "now", "today", "tomorrow", "yesterday", "latest", "new",
@@ -54,7 +68,7 @@ final class Routines {
             "what", "what's", "whats", "who", "when", "where", "how", "why", "which", "is", "are", "am", "do", "does", "did",
             "any", "have", "has", "check", "tell", "find", "read",
         ]
-        guard words.count >= 2, words.count <= 12, !words.contains(where: situational.contains) else { return nil }
+        guard words.count >= 2, words.count <= 16, !words.contains(where: situational.contains) else { return nil }
         return words.joined(separator: " ")
     }
 

@@ -68,6 +68,16 @@ struct RoutinesTests {
 
     @Test func howItWasSaidDoesNotMatter() {
         #expect(Routines.key(for: "(heard hands-free) Show my quarterly dashboard.") == Routines.key(for: request))
+        #expect(Routines.key(for: "Hey Glide, can you please show my quarterly dashboard") == Routines.key(for: request))
+        did("could you show my quarterly dashboard", actions)
+        did("Show my quarterly dashboard, please!", actions)
+        #expect(routines.steps(for: request) != nil)
+    }
+
+    @Test func requestsUpToSixteenWordsCanBeLearned() {
+        let sixteen = Array(repeating: "dashboard", count: 15).joined(separator: " ")
+        #expect(Routines.key(for: "show " + sixteen) != nil)
+        #expect(Routines.key(for: "show my " + sixteen) == nil)
     }
 
     @Test func aRoutineThatStopsWorkingIsForgotten() {

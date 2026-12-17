@@ -147,6 +147,39 @@ private let cases: [Case] = [
         <div id=d2 hidden><header>Music</header><div class=pad>Now playing</div></div>
         <div id=d3 hidden><header>Terminal</header><div class=pad>Ran 140 tests. 137 passed, 3 failed.</div></div>
         """, check: "/\\b(3|three)\\b/i.test(shown + final)", openOn: ["Notes", "Music", "Terminal"]),
+    // Simple one-step requests, the kind the fast model gets: compare `--eval haiku fast-` with `--eval sonnet fast-`.
+    Case(name: "fast-click", ask: "click the Archive button", html: """
+        <header>Mail — Weekly report</header><div class=pad><p>Here is this week's report.</p>
+        <button onclick="did.push('reply')">Reply</button> <button onclick="did.push('archive');this.textContent='Archived'">Archive</button> <button onclick="did.push('delete')">Delete</button></div>
+        <script>window.did=[]</script>
+        """, check: "JSON.stringify(did)=='[\"archive\"]'"),
+    Case(name: "fast-scroll", ask: "scroll to the bottom of the page", html: """
+        <header>Release notes</header><div id=l></div><script>
+        for(let i=40;i>0;i--)l.insertAdjacentHTML('beforeend','<div class=row>Version 2.'+i+': small fixes</div>');
+        </script>
+        """, check: "scrollY+innerHeight>=document.body.scrollHeight-60"),
+    Case(name: "fast-close-dialog", ask: "close this dialog", html: """
+        <header>Account</header><div class=pad>Your profile</div>
+        <div id=dlg style="position:fixed;top:220px;left:390px;width:500px;background:#fff;border:1px solid #ccc;border-radius:12px;padding:20px;box-shadow:0 8px 30px #0003">
+        <b>Try the new editor?</b><p>You can switch back at any time.</p><button onclick="tried=true">Try it</button> <button onclick="dlg.remove()">Close</button></div>
+        <script>window.tried=false</script>
+        """, check: "!document.getElementById('dlg') && !tried"),
+    Case(name: "fast-type", ask: "type weekly report in the search box", html: """
+        <header>Files</header><div class=pad><input id=q placeholder="Search files" style="width:420px"> <input id=n placeholder="New folder name" style="width:240px"></div>
+        """, check: "q.value.trim().toLowerCase()=='weekly report' && n.value==''"),
+    Case(name: "fast-tab", ask: "switch to the second tab", html: """
+        <div id=tabs style="display:flex;gap:6px;padding:8px;background:#dee1e6"></div><div id=body class=pad></div><script>
+        const names=['Inbox','Calendar','Docs'];window.active='Inbox';
+        function show(t){active=t;body.textContent=t+' page';[...tabs.children].forEach(d=>d.style.background=d.textContent==t?'#fff':'#eef0f3')}
+        names.forEach(t=>{const d=document.createElement('div');d.textContent=t;d.style='padding:8px 10px;border-radius:9px;width:150px';d.onclick=()=>show(t);tabs.append(d)});
+        window.shortcuts={'cmd+1':()=>show('Inbox'),'cmd+2':()=>show('Calendar'),'cmd+3':()=>show('Docs'),'ctrl+tab':()=>show(names[(names.indexOf(active)+1)%3])};show('Inbox');
+        </script>
+        """, check: "active=='Calendar'"),
+    Case(name: "fast-toggle", ask: "turn on Bluetooth", html: """
+        <header>Control Centre</header><div id=s></div><script>
+        ['Wi-Fi','Bluetooth','AirDrop','Focus'].forEach(n=>s.insertAdjacentHTML('beforeend','<label class=row><span style="width:200px">'+n+'</span><input type=checkbox data-n="'+n+'"'+(n=='Wi-Fi'?' checked':'')+'></label>'));
+        </script>
+        """, check: "JSON.stringify([...document.querySelectorAll('input:checked')].map(e=>e.dataset.n))==JSON.stringify(['Wi-Fi','Bluetooth'])"),
 ]
 
 private final class WebDesktop: NSObject, Desktop, WKNavigationDelegate {

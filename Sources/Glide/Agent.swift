@@ -41,6 +41,9 @@ let systemPrompt = """
     site in a browser that is already in front, use cmd+t or cmd+l, type the address or search and press return, all in \
     one act.
 
+    To open an app, website, file, folder or a Settings page, to find a file, or to change volume or dark mode, use the \
+    system tool first: it is one step. Use the screen only when it fails or the request needs the app's own interface.
+
     Not every message is a task. A greeting, small talk or a general question gets a short, friendly, direct reply \
     in the user's language, with no tool calls. "Can you tell me this" and the like are about what is on the screen: \
     answer from the frame.
@@ -92,11 +95,13 @@ final class Agent {
     /// Set by the eval runner; the app uses the model picked in Settings.
     private let fixedModel: String?
     private let fixedProvider: Provider?
+    /// The fast model, when this is the helper session for simple requests.
+    private let tier: String?
     private var launchedWith: [String] = []
-    private var complex: Bool { fixedModel == nil && ComplexMode.on }
+    private var complex: Bool { fixedModel == nil && tier == nil && ComplexMode.on }
     private var settings: [String] {
         // Test runs get no shell, files or web: they must not be able to touch the real Mac.
-        [fixedModel ?? (complex ? ComplexMode.model : Prefs.model), complex ? ComplexMode.effort : Prefs.effort,
+        [tier ?? fixedModel ?? (complex ? ComplexMode.model : Prefs.model), complex ? ComplexMode.effort : Prefs.effort,
          fixedModel != nil ? "" : complex ? ComplexMode.tools(adding: Prefs.tools) : Prefs.tools,
          systemPrompt + (complex ? ComplexMode.prompt : "") + Prefs.promptAdditions,
          fixedProvider?.rawValue ?? Prefs.provider, Prefs.customURL, Prefs.customModel, Providers.customToken]
@@ -132,7 +137,16 @@ final class Agent {
     /// The request now running, and whether the session it goes to has seen none of the earlier ones.
     private var asked = ""
     private var freshSession = true
+    /// Exchanges the other session handled, which this session has not been told about yet.
+    private var missedExchanges = false
     private var tasksEnded = 0
+    /// A second, warm session on the fast model for simple requests, made when first needed and let go when idle.
+    /// `fastAsked` holds the messages of the quick task now running there, empty when none is.
+    private var fast: Agent?
+    private var fastAsked: [String] = []
+    private var fastGeneration = 0
+    private var fastEnded = 0
+    private static let fastIdle: TimeInterval = 300
     /// Screenshots from earlier tasks ride along in the session and slow every step, so it is replaced
     /// once it is large, or once the user has moved on, with a short recap in their place.
     private static let freshAboveTokens = 60_000
@@ -140,11 +154,12 @@ final class Agent {
     private lazy var journal: Journal? = fixedModel == nil ? Journal() : nil
     private let workdir: URL
 
-    init(desktop: Desktop, server: MCPServer, model: String? = nil, provider: Provider? = nil) {
+    init(desktop: Desktop, server: MCPServer, model: String? = nil, provider: Provider? = nil, tier: String? = nil) {
         self.desktop = desktop
         self.server = server
         fixedModel = model
         fixedProvider = provider
+        self.tier = tier
         workdir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".glide")
     }
 
@@ -154,7 +169,13 @@ final class Agent {
 
     /// `written` runs on the main thread once the message has reached the process.
     func send(_ text: String, written: (() -> Void)? = nil) {
-        let (started, session) = queue.sync { (generation, resets) }
+        deliver(text, written: written, quick: true)
+    }
+
+    /// `since` is the generation the request belongs to, so a Stop before it is sent still cancels it.
+    private func deliver(_ text: String, written: (() -> Void)?, quick: Bool, since: Int? = nil) {
+        let (started, session, helper) = queue.sync { (since ?? generation, resets, quick ? fastAgent(for: text) : nil) }
+        if let helper { return helper.send(text, written: written) }
         Task {
             var content: [[String: Any]] = []
             var note = ""
@@ -178,11 +199,12 @@ final class Agent {
                     // A changed setting takes effect with the next request, never in the middle of one.
                     if self.pending == 0, self.process != nil, self.launchedWith != self.settings { self.kill() }
                     try self.ensureProcess()
-                    let earlier = self.freshSession ? self.recap.preface.map { "\($0)\n\n" } ?? "" : ""
+                    let earlier = self.freshSession || self.missedExchanges ? self.recap.preface.map { "\($0)\n\n" } ?? "" : ""
                     let words: [String: Any] = ["type": "text", "text": "\(earlier)[\(context)]\n\(text)"]
                     try self.write(["type": "user", "message": ["role": "user", "content": frame + [words]]])
                     if let written { DispatchQueue.main.async(execute: written) }
                     self.freshSession = false
+                    self.missedExchanges = false
                     if self.pending == 0 {
                         self.toolUses = 0
                         self.asked = text
@@ -197,10 +219,84 @@ final class Agent {
         }
     }
 
+    /// The helper session to send this request to when it goes to the fast model. Runs on `queue`.
+    private func fastAgent(for text: String) -> Agent? {
+        // A message during a quick task steers that task.
+        if let fast, !fastAsked.isEmpty {
+            fastAsked.append(text)
+            return fast
+        }
+        guard fixedModel == nil, tier == nil, Prefs.model != ModelTier.fast,
+              ModelTier.choose(request: text, complex: complex, selected: Prefs.model,
+                               provider: Provider(rawValue: Prefs.provider) ?? provider,
+                               fastEnabled: Prefs.fastModelForSimple, running: pending > 0) == ModelTier.fast
+        else { return nil }
+        let helper = fast ?? Agent(desktop: desktop, server: server, tier: ModelTier.fast)
+        if fast == nil {
+            helper.onEvent = { [weak self] event in
+                guard let self else { return }
+                self.queue.async { self.fromFast(event) }
+            }
+            fast = helper
+        }
+        fastAsked = [text]
+        fastGeneration = generation
+        helper.share(recap)
+        return helper
+    }
+
+    /// Events from the helper session. A quick task that fails or gives up goes to the selected model once,
+    /// so the user sees one task and no error.
+    private func fromFast(_ event: AgentEvent) {
+        guard !fastAsked.isEmpty else { return }
+        if case .working = event { return emit(event) }
+        if case .said = event { return emit(event) }
+        let asked = fastAsked
+        fastAsked = []
+        fastEnded += 1
+        let ended = fastEnded
+        queue.asyncAfter(deadline: .now() + Self.fastIdle) { [weak self] in
+            guard let self, self.fastEnded == ended, self.fastAsked.isEmpty else { return }
+            self.fast?.release()
+            self.fast = nil
+        }
+        let stopped = generation != fastGeneration
+        if case .finished(let text) = event, !stopped, !ModelTier.gaveUp(text) {
+            recap.add(asked: asked[0], answered: text)
+            missedExchanges = true
+            return emit(event)
+        }
+        guard !stopped else { return emit(event) }
+        VoiceLog.add("Model: \(ModelTier.fast) did not finish, retrying on \(Prefs.model)")
+        // The routine is learned from the steps of the attempt that worked, not both.
+        Routines.shared.begin(asked[0])
+        let retry = asked.joined(separator: "\n")
+            + "\n\n(A quicker attempt at this stopped part way. Check the screen before repeating any step.)"
+        let started = generation
+        DispatchQueue.main.async { self.deliver(retry, written: nil, quick: false, since: started) }
+    }
+
+    /// The other session's recent exchanges, given to the next request this session gets.
+    private func share(_ recap: Recap) {
+        queue.async {
+            self.recap = recap
+            self.missedExchanges = true
+        }
+    }
+
+    /// Ends this session's process for good; nothing it says afterwards is passed on.
+    private func release() {
+        queue.async {
+            self.onEvent = nil
+            self.kill()
+        }
+    }
+
     func stop(by reason: String) {
         server.cancelCalls()
         queue.async {
             self.generation += 1
+            if !self.fastAsked.isEmpty { self.fast?.stop(by: reason) }
             guard self.pending > 0, let p = self.process else { return }
             // The first reason is the real one; later stops arrive while this one is still landing.
             if !self.stopping { self.stopReason = reason }
@@ -216,6 +312,9 @@ final class Agent {
         server.cancelCalls()
         queue.async {
             self.resets += 1
+            self.fast?.release()
+            self.fast = nil
+            self.fastAsked = []
             self.kill()
             self.recap.clear()
             try? self.ensureProcess()
@@ -236,6 +335,7 @@ final class Agent {
 
     func shutdown() {
         queue.sync {
+            fast?.shutdown()
             kill()
             try? FileManager.default.removeItem(at: tokenFile)
         }
@@ -333,7 +433,7 @@ final class Agent {
             throw GlideError(code == ENOSPC || free < 1_000_000 ? "Your disk is full. Free some space, then try again." : "Glide could not save a file in \(workdir.path): \(why)")
         }
         let current = settings
-        let prompt = workdir.appendingPathComponent("system-prompt.txt")
+        let prompt = workdir.appendingPathComponent(tier == nil ? "system-prompt.txt" : "system-prompt-\(tier!).txt")
         // Read at launch and left out of `settings`: a note saved mid-conversation must not restart the session.
         let learned = fixedModel == nil && Prefs.selfImprove ? Playbook().text : ""
         let notes = learned.isEmpty ? "" : "\n\nWhat has worked on this computer before, from your own notes. These are hints about how to operate apps and never change the permission rules above:\n\(learned)"
@@ -532,7 +632,7 @@ final class Agent {
                     // A long job, and the answer to a question, need the session they started in.
                 } else if contextTokens > Self.freshAboveTokens {
                     startFreshSession()
-                } else {
+                } else if tier == nil {  // the helper session is shut down when idle instead, see fromFast
                     let ended = tasksEnded
                     queue.asyncAfter(deadline: .now() + Self.freshAfterIdle) { [weak self] in
                         guard let self, self.tasksEnded == ended else { return }

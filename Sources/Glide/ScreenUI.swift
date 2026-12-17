@@ -117,6 +117,7 @@ final class PillModel: ObservableObject {
     var onResume: (() -> Void)?
     var onSkipSpeech: (() -> Void)?
     var onStopSpeech: (() -> Void)?
+    var onResetPosition: (() -> Void)?
 
     static let height: CGFloat = 52
     static let width: CGFloat = 500
@@ -270,6 +271,17 @@ final class HoverState: ObservableObject { @Published var on = false }
 /// Hosting view that takes the first click even though the panel never becomes key.
 final class ClickHost<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+/// The bar's content: dragging anywhere that is not a button moves the bar; a double-click puts it back.
+final class DragHost: NSHostingView<PillView> {
+    var onDoubleClick: (() -> Void)?
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var mouseDownCanMoveWindow: Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2 { onDoubleClick?() } else { super.mouseDown(with: event) }
+    }
 }
 
 // MARK: Card and confirm
@@ -595,6 +607,8 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     private let pill: KeyPanel
     /// The view inside the bar that holds its content.
     private var pillHost: NSView
+    private var draggingUntil = Date.distantPast
+    private var savePositionTimer: Timer?
     private let model = PillModel()
     private let field = NSTextField()
     private var card: KeyPanel?
@@ -621,6 +635,11 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         pillHost = glass
         super.init()
         Self.buildPill(into: glass, model: model, field: field)
+        model.onResetPosition = { [weak self] in self?.resetPosition() }
+        pill.isMovableByWindowBackground = true
+        NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: pill, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.pillMoved() }
+        }
         field.delegate = self
         // Reduce Transparency switched while Glide runs: the bar follows at once.
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
@@ -640,7 +659,9 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
 
     /// Pill content: SwiftUI visuals with the AppKit input field laid over the text slot.
     static func buildPill(into glass: NSView, model: PillModel, field: NSTextField) {
-        fill(glass, with: ClickHost(rootView: PillView(model: model)))
+        let host = DragHost(rootView: PillView(model: model))
+        host.onDoubleClick = { model.onResetPosition?() }
+        fill(glass, with: host)
         field.font = .systemFont(ofSize: 15)
         field.textColor = NSColor.white.withAlphaComponent(0.92)
         field.isBordered = false
@@ -661,12 +682,60 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         ])
     }
 
+    /// Where the bar sits when the user has not moved it.
+    private func homeFrame(size: NSSize, on screen: NSScreen) -> NSRect {
+        let area = screen.visibleFrame
+        let y = Prefs.barAtBottom ? area.minY + 14 : topEdge(of: screen) - size.height - 8
+        return NSRect(x: (area.midX - size.width / 2).rounded(), y: y, width: size.width, height: size.height)
+    }
+
     private func pillFrame(for mode: PillMode, text: String) -> NSRect {
         let size = PillModel.size(for: mode, text: text)
         let screen = (pill.isVisible ? pill.screen : nil) ?? activeScreen()
         let area = screen.visibleFrame
-        let y = Prefs.barAtBottom ? area.minY + 14 : topEdge(of: screen) - size.height - 8
-        return NSRect(x: (area.midX - size.width / 2).rounded(), y: y, width: size.width, height: size.height)
+        var frame = homeFrame(size: size, on: screen)
+        if Date() < draggingUntil {
+            // The user has hold of the bar: it grows and shrinks around where it is.
+            frame.origin = NSPoint(x: pill.frame.midX - size.width / 2, y: pill.frame.minY)
+        } else {
+            let moved = Prefs.barOffset
+            frame.origin.x += moved.dx
+            frame.origin.y += moved.dy
+        }
+        // Never off the screen, however it was left (a display may have been unplugged).
+        frame.origin.x = min(max(frame.origin.x, area.minX + 4), max(area.minX + 4, area.maxX - size.width - 4))
+        frame.origin.y = min(max(frame.origin.y, area.minY + 4), max(area.minY + 4, area.maxY - size.height - 4))
+        return frame
+    }
+
+    private func pillMoved() {
+        // Only a hand on the mouse counts; the bar's own animations also move the window.
+        guard NSEvent.pressedMouseButtons & 1 != 0 else { return }
+        draggingUntil = Date().addingTimeInterval(0.6)
+        savePositionTimer?.invalidate()
+        savePositionTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.savePosition() }
+        }
+    }
+
+    private func savePosition() {
+        guard pill.isVisible, let screen = pill.screen else { return }
+        let home = homeFrame(size: pill.frame.size, on: screen)
+        Prefs.barOffset = (pill.frame.midX - home.midX, pill.frame.minY - home.minY)
+        draggingUntil = .distantPast
+    }
+
+    /// Back to the standard place, with a short glide.
+    func resetPosition() {
+        Prefs.barOffset = (0, 0)
+        draggingUntil = .distantPast
+        guard pill.isVisible, !pillHiding else { return }
+        let target = pillFrame(for: model.mode, text: model.text)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = Look.reduceMotion ? 0 : 0.35
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 1.1, 0.4, 1)
+            pill.animator().setFrame(target, display: true)
+        }
     }
 
     private func present(_ mode: PillMode, text: String = "", input: Bool = false) {
@@ -684,7 +753,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         model.running = true
         field.isHidden = !input
         pill.wantsKey = input
-        pill.ignoresMouseEvents = passThrough || mode == .resting || mode == .dictating
+        pill.ignoresMouseEvents = passThrough
         if !input, pill.isKeyWindow {
             // Give the keyboard back to the app underneath before anything is typed.
             pill.orderOut(nil)
@@ -866,7 +935,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
 
     func setPassThrough(_ on: Bool) {
         passThrough = on
-        pill.ignoresMouseEvents = on || model.mode == .resting || model.mode == .dictating
+        pill.ignoresMouseEvents = on
         card?.ignoresMouseEvents = on
     }
 
@@ -1035,8 +1104,12 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
                 let (content, size) = Self.confirmContent(summary, target: self, allow: #selector(allowPressed), deny: #selector(denyPressed))
                 let screen = activeScreen()
                 let area = screen.visibleFrame
-                let y = Prefs.barAtBottom ? area.minY + 14 + PillModel.height + 10 : topEdge(of: screen) - size.height - 8 - PillModel.height - 10
-                let frame = NSRect(x: area.midX - size.width / 2, y: y, width: size.width, height: size.height)
+                // Beside the bar wherever it is: below it when it is in the upper half of the screen, above it otherwise.
+                let bar = pill.isVisible ? pill.frame : pillFrame(for: .working, text: "")
+                let below = bar.midY > area.midY
+                let y = below ? bar.minY - size.height - 10 : bar.maxY + 10
+                let x = min(max(bar.midX - size.width / 2, area.minX + 8), max(area.minX + 8, area.maxX - size.width - 8))
+                let frame = NSRect(x: x, y: min(max(y, area.minY + 8), max(area.minY + 8, area.maxY - size.height - 8)), width: size.width, height: size.height)
                 panel.setFrame(frame, display: false)
                 fill(glass, with: content)
                 fadeIn(panel, to: frame)

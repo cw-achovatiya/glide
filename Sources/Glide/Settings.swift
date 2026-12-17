@@ -43,6 +43,10 @@ enum Prefs {
         get { d.string(forKey: "effort") ?? "low" }
         set { d.set(newValue, forKey: "effort") }
     }
+    static var fastModelForSimple: Bool {
+        get { bool("fastModelForSimple", default: true) }
+        set { d.set(newValue, forKey: "fastModelForSimple") }
+    }
     static var instructions: String {
         get { d.string(forKey: "instructions") ?? "" }
         set { d.set(newValue, forKey: "instructions") }
@@ -107,6 +111,14 @@ enum Prefs {
     static var confirmNoKey: ConfirmKey {
         get { d.string(forKey: "confirmNoKey").flatMap(ConfirmKey.init(string:)) ?? .no }
         set { d.set(newValue.string, forKey: "confirmNoKey") }
+    }
+    /// How far the user has dragged the bar from its standard place.
+    static var barOffset: (dx: Double, dy: Double) {
+        get { (d.double(forKey: "barOffsetX"), d.double(forKey: "barOffsetY")) }
+        set {
+            d.set(newValue.dx, forKey: "barOffsetX")
+            d.set(newValue.dy, forKey: "barOffsetY")
+        }
     }
     static var speakReplies: Bool {
         get { bool("speakReplies", default: true) }
@@ -255,6 +267,7 @@ final class SettingsModel: ObservableObject {
     @Published var tab = SettingsTab.general
     @Published var tick = 0
     var changeShortcut: () -> Void = {}
+    var resetBar: () -> Void = {}
     var chooseShortcut: (GlideAction) -> Void = { _ in }
     var clearShortcut: (GlideAction) -> Void = { _ in }
     var newConversation: () -> Void = {}
@@ -647,7 +660,17 @@ struct SettingsView: View {
                 Text("Bottom of the screen").tag(true)
             } label: {
                 Text("Where Glide shows its bar")
-                Text("The bar and Glide's answers. Pick the bottom if the top covers your tabs or toolbar.")
+                Text("The bar and Glide's answers. You can also drag the bar anywhere; double-click it to put it back.")
+            }
+            LabeledContent {
+                Button("Reset") {
+                    Prefs.barOffset = (0, 0)
+                    model.resetBar()
+                }
+                .disabled(Prefs.barOffset == (0, 0))
+            } label: {
+                Text("Bar position")
+                Text("Put the bar back where Glide keeps it by default.")
             }
         } header: {
             Text("Position")
@@ -721,6 +744,12 @@ struct SettingsView: View {
                 } label: {
                     Text("Claude model")
                     Text("Sonnet is fast and accurate. Opus for the hardest tasks. Haiku makes more mistakes.")
+                }
+                if Prefs.model != ModelTier.fast {
+                    Toggle(isOn: model.binding({ Prefs.fastModelForSimple }, { Prefs.fastModelForSimple = $0 })) {
+                        Text("Use a faster, cheaper model for simple requests")
+                        Text("Simple requests like open, scroll or play use Haiku. Anything longer or harder uses your model.")
+                    }
                 }
             }
             if !onAntigravity, Prefs.provider != "custom" {

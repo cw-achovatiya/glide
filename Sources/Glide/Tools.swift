@@ -15,18 +15,21 @@ final class Tools {
     private let gate: SafetyGate
     private let patience: Patience
     private let hold: Hold
+    /// Nil in test runs, which must not change the real Mac's sound, appearance or lock state.
+    private var native: NativeSystem?
     private let lock = NSLock()
     private var confirming = false
     /// The last frame handed to the model after an action, to tell it when nothing changed instead of sending the same picture again.
     private var shown: (raster: Raster, at: Date)?
 
-    init(desktop: Desktop, presenter: Presenter, playbook: Playbook = Playbook(), gate: SafetyGate = SafetyGate(), patience: Patience = Patience(), hold: Hold = Hold()) {
+    init(desktop: Desktop, presenter: Presenter, playbook: Playbook = Playbook(), gate: SafetyGate = SafetyGate(), patience: Patience = Patience(), hold: Hold = Hold(), liveSystem: Bool = false) {
         self.hold = hold
         self.desktop = CarefulDesktop(desktop)
         self.presenter = presenter
         self.playbook = playbook
         self.gate = gate
         self.patience = patience
+        if liveSystem { native = LiveSystem(desktop: self.desktop) }
     }
 
     private func ask(_ summary: String) async -> Bool {
@@ -93,6 +96,23 @@ final class Tools {
             "name": "point",
             "description": "Draw a temporary highlight around something on the user's screen, with a short label. For showing the user where something is.",
             "inputSchema": object(["x": number, "y": number, "width": number, "height": number, "label": string], ["x", "y", "width", "height"]),
+        ],
+        [
+            "name": "system",
+            "description": """
+                Do a common Mac action in one step, without the screen. One of: \
+                {"do":"open","target":"app name, website like youtube.com, URL, or file or folder path like ~/Downloads"}, \
+                {"do":"settings","target":"\(SettingsPanes.names.joined(separator: "|"))"} (no target opens System Settings), \
+                {"do":"find","query":"words in the file name"} (Spotlight; up to 8 recently used matches with their folders), \
+                {"do":"volume","value":0-100} or {"do":"volume","change":-10}, {"do":"mute","value":true|false}, \
+                {"do":"dark_mode","value":true|false} (no value switches), {"do":"lock"}, {"do":"sleep_display"}, \
+                {"do":"screenshot","selection":false}, {"do":"trash"} (opens the Trash folder, never empties it). \
+                It never deletes, quits or shuts down anything. It returns text, not a frame: call look if you need to see the result.
+                """,
+            "inputSchema": object([
+                "do": string, "target": string, "query": string, "change": number, "selection": ["type": "boolean"],
+                "value": ["description": "A number for volume; true or false for mute and dark_mode."],
+            ], ["do"]),
         ],
         [
             "name": "confirm",
@@ -261,6 +281,14 @@ final class Tools {
             try await hold.wait()
             return [Self.image(try await desktop.zoom(x: try num("x", in: args), y: try num("y", in: args),
                                                       width: try num("width", in: args), height: try num("height", in: args)))]
+        case "system":
+            let action = try NativeAction.fromTool(args)
+            guard let native else { throw GlideError("the system tool is not available here; use the screen") }
+            if lock.withLock({ confirming }) { throw GlideError("waiting for the user to answer a confirmation; no actions until then") }
+            try await hold.wait()
+            let result = await gate.acting { await NativeExecutor(system: native).run(action) }
+            guard result.ok else { throw GlideError(result.text + " Do it on the screen instead.") }
+            return [Self.text(result.text)]
         case "show":
             await presenter.show(try str("text", in: args))
             return [Self.text("Shown.")]
