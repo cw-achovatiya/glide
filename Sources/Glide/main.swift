@@ -40,6 +40,12 @@ if let i = arguments.firstIndex(of: "--shot") {
         exit(await runGuardEval() ? 0 : 1)
     }
     app.run()
+} else if arguments.contains("--eval-memory") {
+    app.setActivationPolicy(.prohibited)
+    Task { @MainActor in
+        exit(await runMemoryEval() ? 0 : 1)
+    }
+    app.run()
 } else if arguments.contains("--eval-gate") {
     app.setActivationPolicy(.prohibited)
     Task {

@@ -114,6 +114,15 @@ final class Agent {
     private var generation = 0
     private var toolUses = 0
     private var contextTokens = 0
+    private var recap = Recap()
+    /// The request now running, and whether the session it goes to has seen none of the earlier ones.
+    private var asked = ""
+    private var freshSession = true
+    private var tasksEnded = 0
+    /// Screenshots from earlier tasks ride along in the session and slow every step, so it is replaced
+    /// once it is large, or once the user has moved on, with a short recap in their place.
+    private static let freshAboveTokens = 60_000
+    private static let freshAfterIdle: TimeInterval = 120
     private lazy var journal: Journal? = fixedModel == nil ? Journal() : nil
     private let workdir: URL
 
@@ -141,8 +150,8 @@ final class Agent {
             } catch {
                 note = "No frame available: \(error.localizedDescription)"
             }
-            content.append(["type": "text", "text": "[\(note)]\n\(text)"])
-            let message: [String: Any] = ["type": "user", "message": ["role": "user", "content": content]]
+            let frame = content
+            let context = note
             queue.async {
                 guard self.generation == started else {
                     self.emit(.finished("Stopped."))
@@ -152,8 +161,14 @@ final class Agent {
                     // A changed setting takes effect with the next request, never in the middle of one.
                     if self.pending == 0, self.process != nil, self.launchedWith != self.settings { self.kill() }
                     try self.ensureProcess()
-                    try self.write(message)
-                    if self.pending == 0 { self.toolUses = 0 }
+                    let earlier = self.freshSession ? self.recap.preface.map { "\($0)\n\n" } ?? "" : ""
+                    let words: [String: Any] = ["type": "text", "text": "\(earlier)[\(context)]\n\(text)"]
+                    try self.write(["type": "user", "message": ["role": "user", "content": frame + [words]]])
+                    self.freshSession = false
+                    if self.pending == 0 {
+                        self.toolUses = 0
+                        self.asked = text
+                    }
                     self.pending += 1
                     self.journal?.request(text)
                 } catch {
@@ -182,8 +197,21 @@ final class Agent {
         server.cancelCalls()
         queue.async {
             self.kill()
+            self.recap.clear()
             try? self.ensureProcess()
         }
+    }
+
+    /// Replaces the session between tasks, keeping the recap. Does nothing while a task is running.
+    func refresh() {
+        queue.async { self.startFreshSession() }
+    }
+
+    private func startFreshSession() {
+        guard pending == 0, !freshSession else { return }
+        contextTokens = 0
+        kill()
+        try? ensureProcess()
     }
 
     func shutdown() {
@@ -217,6 +245,7 @@ final class Agent {
         waiting = []
         prompts = []
         reply = ""
+        freshSession = true
         let wasStopping = stopping
         journal?.end(wasStopping ? "stopped by the user" : "interrupted", "", stoppedBy: stopReason)
         pending = 0
@@ -448,11 +477,18 @@ final class Agent {
             } else {
                 emit(.finished(text))
             }
-            // Screenshots pile up in a long session and slow every step; start fresh between tasks.
-            if contextTokens > 120_000, pending == 0 {
-                contextTokens = 0
-                kill()
-                try? ensureProcess()
+            if pending == 0 {
+                recap.add(asked: asked, answered: text)
+                tasksEnded += 1
+                if contextTokens > Self.freshAboveTokens {
+                    startFreshSession()
+                } else {
+                    let ended = tasksEnded
+                    queue.asyncAfter(deadline: .now() + Self.freshAfterIdle) { [weak self] in
+                        guard let self, self.tasksEnded == ended else { return }
+                        self.startFreshSession()
+                    }
+                }
             }
         default:
             break

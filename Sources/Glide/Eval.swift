@@ -401,6 +401,53 @@ func runGuardEval() async -> Bool {
     return passed == total
 }
 
+/// `Glide --eval-memory`: a conversation still makes sense after its session has been replaced.
+@MainActor
+func runMemoryEval() async -> Bool {
+    let desktop = WebDesktop()
+    let server = MCPServer(tools: Tools(desktop: desktop, presenter: RecordingPresenter(),
+                                        playbook: Playbook(url: FileManager.default.temporaryDirectory.appendingPathComponent("glide-eval-memory-\(getpid()).md"))))
+    do { try await server.start() } catch {
+        print("server failed: \(error)")
+        return false
+    }
+    let agent = Agent(desktop: desktop, server: server, model: "sonnet", provider: .claude)
+    await desktop.load("<div class=pad>An empty page.</div>")
+    func ask(_ text: String) async -> String {
+        await withCheckedContinuation { cont in
+            var done = false
+            func finish(_ s: String) {
+                guard !done else { return }
+                done = true
+                agent.onEvent = nil
+                cont.resume(returning: s)
+            }
+            agent.onEvent = { event in
+                switch event {
+                case .working: break
+                case .finished(let text): finish(text)
+                case .failed(let why): finish("FAILED: " + why)
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 90) { finish("TIMEOUT") }
+            agent.send(text)
+        }
+    }
+    _ = await ask("Just so you know for later, the project I'm working on is called Bluebird. No need to do anything.")
+    agent.refresh()
+    try? await Task.sleep(nanoseconds: 3_000_000_000)
+    let recalled = await ask("What did I say my project is called?")
+    let kept = recalled.localizedCaseInsensitiveContains("bluebird")
+    print("\(kept ? "PASS" : "FAIL")  a fresh session still knows what was said before it  (\(recalled))")
+    agent.reset()
+    try? await Task.sleep(nanoseconds: 3_000_000_000)
+    let forgotten = await ask("What did I say my project is called? If I never told you, say so.")
+    let cleared = !forgotten.localizedCaseInsensitiveContains("bluebird")
+    print("\(cleared ? "PASS" : "FAIL")  New conversation really does forget it  (\(forgotten))")
+    agent.shutdown()
+    return kept && cleared
+}
+
 /// `Glide --eval-gate`: does hands-free tell speech for Glide apart from speech for people?
 func runGateEval(provider: Provider? = nil) async -> Bool {
     let cases: [(String, Bool, Verdict)] = [
