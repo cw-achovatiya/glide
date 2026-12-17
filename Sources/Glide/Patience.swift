@@ -4,8 +4,11 @@ import Foundation
 /// Time spent waiting for the user's answer to a confirmation does not count.
 final class Patience {
     private let lock = NSLock()
-    private let nudgeAfter: TimeInterval
-    private let giveUpAfter: TimeInterval
+    private let shortNudge: TimeInterval
+    private let shortGiveUp: TimeInterval
+    private var long = false
+    private var nudgeAfter: TimeInterval { long ? 3000 : shortNudge }
+    private var giveUpAfter: TimeInterval { long ? 3600 : shortGiveUp }
     private let now: () -> Date
     private var startedAt: Date?
     private var pausedAt: Date?
@@ -13,14 +16,15 @@ final class Patience {
     private var nudged = false
 
     init(nudgeAfter: TimeInterval = 90, giveUpAfter: TimeInterval = 180, now: @escaping () -> Date = Date.init) {
-        self.nudgeAfter = nudgeAfter
-        self.giveUpAfter = giveUpAfter
+        shortNudge = nudgeAfter
+        shortGiveUp = giveUpAfter
         self.now = now
     }
 
-    /// A new task, or new direction from the user for the running one.
-    func start() {
+    /// A new task, or new direction from the user for the running one. `long` is for Complex mode.
+    func start(long: Bool = false) {
         lock.withLock {
+            self.long = long
             startedAt = now()
             pausedAt = nil
             paused = 0

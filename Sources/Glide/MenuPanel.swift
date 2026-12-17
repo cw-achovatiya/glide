@@ -32,6 +32,7 @@ final class MenuModel: ObservableObject {
     @Published var tick = 0
     var setPower: (Power) -> Void = { _ in }
     var setHandsFree: (Bool) -> Void = { _ in }
+    var setComplex: (Bool) -> Void = { _ in }
     var openChat: () -> Void = {}
     var typeRequest: () -> Void = {}
     var newConversation: () -> Void = {}
@@ -90,6 +91,22 @@ struct MenuPanel: View {
                     model.setHandsFree(!Prefs.handsFree)
                 }
             }
+
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Complex mode").font(.system(size: 12, weight: .semibold))
+                    Text("For long jobs, with a chat beside your work").font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer()
+                Toggle("Complex mode", isOn: Binding(get: { ComplexMode.on }, set: { model.setComplex($0) }))
+                    .toggleStyle(ThemedSwitch())
+                    .labelsHidden()
+                    .fixedSize()
+                    .disabled(!p.assistantActive())
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 48)
+            .background(card(14))
 
             HStack(spacing: 8) {
                 Text("Voice model").foregroundStyle(.secondary)

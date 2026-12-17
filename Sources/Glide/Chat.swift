@@ -12,8 +12,14 @@ final class ChatLog: ObservableObject {
         let id = UUID()
         let request: String
         let spoken: Bool
-        var steps: [String] = []
+        var steps: [Step] = []
         var outcome = Outcome.working
+    }
+
+    struct Step: Equatable {
+        let text: String
+        /// Written by Glide to the user, as opposed to something it did.
+        let said: Bool
     }
 
     static let shared = ChatLog()
@@ -25,13 +31,18 @@ final class ChatLog: ObservableObject {
         if turns.count > 200 { turns.removeFirst() }
     }
 
-    func step(_ what: String) {
-        guard let i = open, turns[i].steps.last != what else { return }
-        turns[i].steps.append(what)
+    func step(_ what: String, said: Bool = false) {
+        let step = Step(text: what, said: said)
+        guard let i = open, turns[i].steps.last != step else { return }
+        turns[i].steps.append(step)
     }
 
     func ended(_ outcome: Turn.Outcome) {
         guard let last = open else { return }
+        // The final message also arrives as the last thing said.
+        if case .replied(let text) = outcome, turns[last].steps.last == Step(text: text.trimmingCharacters(in: .whitespacesAndNewlines), said: true) {
+            turns[last].steps.removeLast()
+        }
         // A follow-up sent while a task runs joins that task, so one ending closes them all.
         for i in turns.indices where i != last && turns[i].outcome == .working { turns[i].outcome = .replied("Continued below") }
         turns[last].outcome = outcome
@@ -47,15 +58,26 @@ struct ChatView: View {
     /// Returns false when the message could not be taken, so the draft is kept.
     var send: (String) -> Bool
     var newConversation: () -> Void
+    var setComplex: (Bool) -> Void = { _ in }
     @StateObject private var draft = Draft()
     @AppStorage(Theme.key) private var theme = Theme.standard
+    @AppStorage("complexMode") private var complex = false
 
     final class Draft: ObservableObject { @Published var text = "" }
 
     var body: some View {
         VStack(spacing: 0) {
             ZStack {
-                Text("Chat").font(.system(size: 13, weight: .semibold))
+                Picker("Mode", selection: Binding(get: { complex }, set: { setComplex($0) })) {
+                    Text("Quick").tag(false)
+                    Text("Complex").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 170)
+                // Changing the model under a running task would restart it.
+                .disabled(log.turns.last?.outcome == .working)
+                .help("Complex is for long jobs: a stronger model, file access, and you can guide it as it works")
                 HStack {
                     Spacer()
                     Button(action: newConversation) {
@@ -82,11 +104,20 @@ struct ChatView: View {
                         .frame(width: 52, height: 52)
                         .background(theme.ink, in: Circle())
                         .padding(.bottom, 6)
-                    Text("What can I do for you?").font(.system(size: 15, weight: .semibold))
-                    Text("Ask by voice or type below. Everything Glide does shows up here.")
+                    Text(complex ? "What's the job?" : "What can I do for you?").font(.system(size: 15, weight: .semibold))
+                    Text(complex
+                         ? "Give me all of it in one go, like “Find 25 leads on LinkedIn and skip anyone in leads.csv in my Downloads”. I'll keep you posted here, and you can change things as I work."
+                         : "Ask by voice or type below. Everything Glide does shows up here.")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
-                        .frame(maxWidth: 250)
+                        .frame(maxWidth: 270)
+                    if complex {
+                        Text("Sites like LinkedIn can restrict accounts that browse automatically. Keep the numbers modest.")
+                            .font(.system(size: 11)).foregroundStyle(.orange)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 270)
+                            .padding(.top, 6)
+                    }
                 }
                 .padding(32)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -107,7 +138,7 @@ struct ChatView: View {
                 }
             }
             HStack(alignment: .bottom, spacing: 8) {
-                TextField("Ask Glide to do something", text: $draft.text, axis: .vertical)
+                TextField(log.turns.last?.outcome == .working ? "Add or change something" : "Ask Glide to do something", text: $draft.text, axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(.system(size: 13))
                     .lineLimit(1...6)
@@ -169,12 +200,19 @@ private struct TurnView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(Array(turn.steps.enumerated()), id: \.offset) { index, step in
                         let current = turn.outcome == .working && index == turn.steps.count - 1
-                        HStack(alignment: .firstTextBaseline, spacing: 9) {
-                            Image(systemName: current ? "circle.dotted" : "circle.fill")
-                                .font(.system(size: current ? 10 : 5, weight: .bold))
-                                .foregroundStyle(theme.accent ?? Color.secondary)
-                                .frame(width: 12)
-                            Text(step).font(.system(size: 11.5)).foregroundStyle(current ? Color.primary : .secondary)
+                        if step.said {
+                            Text(step.text)
+                                .font(.system(size: 12.5)).lineSpacing(3).textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.vertical, 3)
+                        } else {
+                            HStack(alignment: .firstTextBaseline, spacing: 9) {
+                                Image(systemName: current ? "circle.dotted" : "circle.fill")
+                                    .font(.system(size: current ? 10 : 5, weight: .bold))
+                                    .foregroundStyle(theme.accent ?? Color.secondary)
+                                    .frame(width: 12)
+                                Text(step.text).font(.system(size: 11.5)).foregroundStyle(current ? Color.primary : .secondary)
+                            }
                         }
                     }
                 }
@@ -211,15 +249,30 @@ final class ChatWindow {
     private var window: NSWindow?
     private let send: (String) -> Bool
     private let newConversation: () -> Void
+    private let setComplex: (Bool) -> Void
 
-    init(send: @escaping (String) -> Bool, newConversation: @escaping () -> Void) {
+    init(send: @escaping (String) -> Bool, newConversation: @escaping () -> Void, setComplex: @escaping (Bool) -> Void) {
         self.send = send
         self.newConversation = newConversation
+        self.setComplex = setComplex
+    }
+
+    /// While Glide clicks, its clicks must reach the app underneath the panel.
+    func setPassThrough(_ on: Bool) {
+        window?.ignoresMouseEvents = on
+    }
+
+    /// Complex mode keeps the chat down the right edge of the screen, on top of the work.
+    func dock(_ on: Bool) {
+        guard let window else { return }
+        window.level = on ? .floating : .normal
+        guard on, let area = (window.screen ?? NSScreen.main)?.visibleFrame else { return }
+        window.setFrame(NSRect(x: area.maxX - 388, y: area.minY + 8, width: 380, height: area.height - 16), display: true, animate: true)
     }
 
     func show() {
         if window == nil {
-            let w = NSWindow(contentViewController: NSHostingController(rootView: ChatView(log: .shared, send: send, newConversation: newConversation)))
+            let w = NSWindow(contentViewController: NSHostingController(rootView: ChatView(log: .shared, send: send, newConversation: newConversation, setComplex: setComplex)))
             w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden

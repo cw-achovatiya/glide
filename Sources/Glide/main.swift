@@ -33,8 +33,15 @@ if let i = arguments.firstIndex(of: "--shot") {
         log.ended(.replied("It's 27° and clear in Surat right now."))
         log.asked("reply to the last email saying I'll join at four")
         log.step("Opening the message")
+        let job = ChatLog()
+        job.asked("Find 25 leads for our product on LinkedIn and skip anyone already in leads.csv in my Downloads")
+        job.step("I read leads.csv: 42 people to skip. Starting with the search for HR heads in Surat.", said: true)
+        job.step("Scrolling")
+        job.step("12 of 25 found, 4 skipped as already in your list.", said: true)
+        job.step("Opening the next page")
         let views: [(String, NSSize, AnyView)] = [
-            ("menu", NSSize(width: 320, height: 300), AnyView(MenuPanel(model: MenuModel(), store: .shared))),
+            ("chat-complex", NSSize(width: 380, height: 560), AnyView(ChatView(log: job, send: { _ in true }, newConversation: {}))),
+            ("menu", NSSize(width: 320, height: 360), AnyView(MenuPanel(model: MenuModel(), store: .shared))),
             ("menu-blocked", NSSize(width: 320, height: 450), AnyView(MenuPanel(model: MenuModel(), store: .shared, missing: { Array(Permission.all.suffix(3)) }))),
             ("chat", NSSize(width: 400, height: 560), AnyView(ChatView(log: log, send: { _ in true }, newConversation: {}))),
             ("chat-empty", NSSize(width: 400, height: 560), AnyView(ChatView(log: ChatLog(), send: { _ in true }, newConversation: {}))),

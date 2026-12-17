@@ -618,6 +618,15 @@ struct SettingsView: View {
                     Text("Sonnet is fast and accurate. Opus for the hardest tasks. Haiku makes more mistakes.")
                 }
             }
+            if !onAntigravity, Prefs.provider != "custom" {
+                Picker(selection: model.binding({ ComplexMode.model }, { ComplexMode.model = $0 })) {
+                    Text("Opus (recommended)").tag("opus")
+                    Text("Sonnet").tag("sonnet")
+                } label: {
+                    Text("Model for Complex mode")
+                    Text("Used for long jobs. If it isn't available, Glide uses the model above.")
+                }
+            }
             Picker(selection: model.binding({ Prefs.effort }, { Prefs.effort = $0 })) {
                 Text("Fast").tag("low")
                 Text("Balanced").tag("medium")

@@ -61,6 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var holdTimer: Timer?
     private var releaseTimer: Timer?
     private var stopTimer: Timer?
+    private var suggestedComplex = false
     private var releasedByWatchdog = false
     private var listening = false
     private var working = false {
@@ -394,7 +395,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         typing.onEnd = { [weak self] in self?.resumeHandsFree() }
         typing.setEnabled(Power.saved.dictationActive())
         desktop.onPointer = { [weak self] acting in
-            await MainActor.run { self?.ui.setPassThrough(acting) }
+            await MainActor.run {
+                self?.ui.setPassThrough(acting)
+                self?.chat?.setPassThrough(acting)
+            }
         }
         ui.onSubmit = { [weak self] text in self?.run(text) }
         ui.onStop = { [weak self] in self?.stopTask(by: "stop button") }
@@ -406,7 +410,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         takeover.start(hotKey: { [weak self] in
             MainActor.assumeIsolated { self?.shortcut.event ?? (0, []) }
         }, onTouch: { [weak self] kind in
-            guard let self, self.working, self.safety.interruptible else { return }
+            // In Complex mode the user works alongside Glide; Stop and Esc twice still end the job.
+            guard let self, self.working, !ComplexMode.on, self.safety.interruptible else { return }
             self.stopTask(by: "takeover: \(kind)")
         })
         patienceTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
@@ -473,18 +478,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // A task and dictation must not both be typing.
         if dictating { endDictation("Dictation is off.") }
+        if allowInstant, !working, !ComplexMode.on, !suggestedComplex, !text.hasPrefix("(heard hands-free)"), ComplexMode.looksComplex(text) {
+            suggestedComplex = true
+            if ComplexMode.suggest() == .complex { setComplex(true) }
+        }
         // A request that fell through from a shortcut is already in the chat.
         if allowInstant { ChatLog.shared.asked(text) }
-        if allowInstant, !working, let command = Instant.match(text) {
+        if allowInstant, !working, !ComplexMode.on, let command = Instant.match(text) {
             runInstant(command, otherwise: text)
             return
         }
-        if allowInstant, !working, let steps = Routines.shared.steps(for: text) {
+        if allowInstant, !working, !ComplexMode.on, let steps = Routines.shared.steps(for: text) {
             replay(steps, otherwise: text)
             return
         }
         safety.begin(request: text)
-        patience.start()
+        patience.start(long: ComplexMode.on)
         if !working {
             Routines.shared.begin(text)
             lastStep = nil
@@ -586,6 +595,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Routines.shared.end(succeeded: false)
         }
         switch event {
+        case .said(let text):
+            if working { ChatLog.shared.step(text, said: true) }
+            return
         case .working(let what):
             if working {
                 lastStep = what
@@ -846,6 +858,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.target = self
         statusItem.button?.action = #selector(togglePanel)
         menuModel.setPower = { [weak self] power in MainActor.assumeIsolated { self?.setPower(power) } }
+        menuModel.setComplex = { [weak self] on in MainActor.assumeIsolated { self?.setComplex(on) } }
         menuModel.setHandsFree = { [weak self] on in MainActor.assumeIsolated { self?.setHandsFree(on) } }
         func closing(_ action: @escaping @MainActor (AppDelegate) -> Void) -> () -> Void {
             { [weak self] in
@@ -899,13 +912,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                   self?.run(text)
                                   return Power.saved.assistantActive()
                               },
-                              newConversation: { [weak self] in self?.newConversation() })
+                              newConversation: { [weak self] in self?.newConversation() },
+                              setComplex: { [weak self] on in self?.setComplex(on) })
         }
         chat?.show()
+        chat?.dock(ComplexMode.on)
+    }
+
+    @MainActor private func setComplex(_ on: Bool) {
+        ComplexMode.on = on
+        menuModel.tick += 1
+        if on {
+            showChat()
+        } else {
+            chat?.dock(false)
+        }
     }
 
     @objc private func newConversation() {
         MainActor.assumeIsolated {
+            suggestedComplex = false
             if working {
                 let alert = NSAlert()
                 alert.messageText = "Stop the current task?"

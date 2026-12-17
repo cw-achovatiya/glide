@@ -2,6 +2,8 @@ import Foundation
 
 enum AgentEvent {
     case working(String)
+    /// Something the agent wrote to the user while still working.
+    case said(String)
     case finished(String)
     case failed(String)
 }
@@ -91,9 +93,12 @@ final class Agent {
     private let fixedModel: String?
     private let fixedProvider: Provider?
     private var launchedWith: [String] = []
+    private var complex: Bool { fixedModel == nil && ComplexMode.on }
     private var settings: [String] {
         // Test runs get no shell, files or web: they must not be able to touch the real Mac.
-        [fixedModel ?? Prefs.model, Prefs.effort, fixedModel == nil ? Prefs.tools : "", systemPrompt + Prefs.promptAdditions,
+        [fixedModel ?? (complex ? ComplexMode.model : Prefs.model), complex ? ComplexMode.effort : Prefs.effort,
+         fixedModel != nil ? "" : complex ? ComplexMode.tools(adding: Prefs.tools) : Prefs.tools,
+         systemPrompt + (complex ? ComplexMode.prompt : "") + Prefs.promptAdditions,
          fixedProvider?.rawValue ?? Prefs.provider, Prefs.customURL, Prefs.customModel, Providers.customToken]
     }
     private var provider = Provider.claude
@@ -339,6 +344,10 @@ final class Agent {
             "--permission-mode=auto", "--permission-prompts=none",
             "--effort=\(current[1])", "--model=\(provider == .custom ? current[6] : current[0])", "--system-prompt-file=\(prompt.path)",
         ]
+        if provider != .antigravity, complex {
+            p.arguments! += ComplexMode.folders.flatMap { ["--add-dir", $0] }
+            if provider == .claude, ComplexMode.model != Prefs.model { p.arguments!.append("--fallback-model=\(Prefs.model)") }
+        }
         p.currentDirectoryURL = provider == .antigravity ? URL(fileURLWithPath: ACP.workspace) : workdir
         var env = Providers.environment(for: command)
         env["MCP_TOOL_TIMEOUT"] = "600000"
@@ -461,9 +470,15 @@ final class Agent {
                 contextTokens = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
                     .reduce(0) { $0 + (usage[$1] as? Int ?? 0) }
             }
+            if complex {
+                for block in blocks where block["type"] as? String == "text" {
+                    let text = (block["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !text.isEmpty { emit(.said(text)) }
+                }
+            }
             for block in blocks where block["type"] as? String == "tool_use" {
                 toolUses += 1
-                if toolUses == 150 { stop(by: "step limit") }
+                if toolUses == (complex ? ComplexMode.stepLimit : 150) { stop(by: "step limit") }
                 journal?.toolUse(id: block["id"] as? String ?? "", name: block["name"] as? String ?? "", input: block["input"] as? [String: Any] ?? [:])
                 emit(.working(Self.describe(block["name"] as? String ?? "", block["input"] as? [String: Any] ?? [:])))
             }
@@ -499,8 +514,8 @@ final class Agent {
             if pending == 0 {
                 recap.add(asked: asked, answered: text)
                 tasksEnded += 1
-                if text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("?") {
-                    // The answer to a question needs the session that asked it.
+                if complex || text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("?") {
+                    // A long job, and the answer to a question, need the session they started in.
                 } else if contextTokens > Self.freshAboveTokens {
                     startFreshSession()
                 } else {
