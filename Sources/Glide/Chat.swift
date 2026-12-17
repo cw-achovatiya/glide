@@ -60,6 +60,8 @@ final class ChatVoice: ObservableObject {
     @Published var listening = false
     @Published var partial = ""
     var toggle: () -> Void = {}
+    /// Throws away what was said so far.
+    var cancel: () -> Void = {}
 }
 
 struct ChatView: View {
@@ -168,6 +170,7 @@ struct ChatView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(voice.listening ? "Send what you said" : "Start talking")
                 HStack {
+                    if voice.listening { modeButton("xmark", "Cancel, send nothing") { voice.cancel() } }
                     Spacer()
                     modeButton("keyboard", "Type instead") { voice.on = false }
                         // Leaving mid-sentence would strand an open microphone.
@@ -340,7 +343,7 @@ final class ChatWindow: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        if voice.listening { voice.toggle() }
+        if voice.listening { voice.cancel() }
     }
     private let send: (String) -> Bool
     private let newConversation: () -> Void

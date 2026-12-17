@@ -497,6 +497,8 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     }
 
     private func present(_ mode: PillMode, text: String = "", input: Bool = false) {
+        // Never take the field away from someone who is typing in it.
+        if !input, typingInField { return }
         flashTimer?.invalidate()
         generation += 1
         pillHiding = false
@@ -538,6 +540,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
 
     /// Fades the pill away, or back to the resting capsule in hands-free mode.
     private func dismissPill() {
+        if typingInField { return }
         flashTimer?.invalidate()
         if handsFree { showResting(); return }
         guard pill.isVisible, !pillHiding else { return }
@@ -589,6 +592,8 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     }
 
     func flash(_ text: String, seconds: Double) {
+        // The bar is busy with the user's own typing; the message goes to a card instead.
+        if typingInField { return showCard(text) }
         present(.flash, text: text)
         flashTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.dismissPill() }

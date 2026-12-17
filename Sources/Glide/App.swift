@@ -869,6 +869,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Closing the window or pressing cancel drops the recording; only the send button sends it.
+    @MainActor private func cancelChatVoice() {
+        guard listening else { return }
+        listening = false
+        voice.cancel()
+        resumeHandsFree()
+    }
+
     @MainActor private func startListening() {
         holdTimer = nil
         // Push-to-talk owns the microphone while the key is down.
@@ -980,6 +988,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if chat == nil {
             let talk = ChatVoice()
             talk.toggle = { [weak self] in MainActor.assumeIsolated { self?.toggleChatVoice() } }
+            talk.cancel = { [weak self] in MainActor.assumeIsolated { self?.cancelChatVoice() } }
             chatVoice = talk
             chat = ChatWindow(voice: talk, send: { [weak self] text in
                                   self?.run(text)
