@@ -197,6 +197,10 @@ def patch_code(bug, install):
             time.sleep(10)
         else:
             raise ValueError("Glide was busy for too long; will try again tomorrow")
+        # Again, because the wait above can last half an hour.
+        live = snapshot(PROJECT)
+        if any(live.get(name) != before.get(name) for name in changed):
+            raise ValueError("the project was edited while this ran; will try again tomorrow")
         for name in changed:
             shutil.copy2(copy / name, PROJECT / name)
         say("installing")

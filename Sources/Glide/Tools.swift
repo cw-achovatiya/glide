@@ -187,8 +187,9 @@ final class Tools {
                 case "drag": return .drag(x: try num("x", in: a), y: try num("y", in: a), toX: try num("to_x", in: a), toY: try num("to_y", in: a))
                 case "scroll":
                     return .scroll(x: try num("x", in: a), y: try num("y", in: a),
-                                   dx: (a["dx"] as? NSNumber)?.doubleValue ?? 0, dy: (a["dy"] as? NSNumber)?.doubleValue ?? 0)
-                case "type": return .type(try str("text", in: a))
+                                   dx: a["dx"] == nil ? 0 : try num("dx", in: a), dy: a["dy"] == nil ? 0 : try num("dy", in: a))
+                // A bare carriage return would be typed as Return, which sends in chat apps.
+                case "type": return .type(try str("text", in: a).replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n"))
                 case "key":
                     let keys = try str("keys", in: a)
                     _ = try Keys.parse(keys)

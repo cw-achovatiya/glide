@@ -546,12 +546,19 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
         // Long or non-ASCII text is pasted: web editors and Electron apps drop synthetic unicode keystrokes.
         if text.count > 30 || text.unicodeScalars.contains(where: { !$0.isASCII }) {
             let board = NSPasteboard.general
-            let saved = board.string(forType: .string)
+            // Every type, not just text: a copied image or file must survive Glide typing.
+            let saved = (board.pasteboardItems ?? []).map { item in
+                let copy = NSPasteboardItem()
+                for type in item.types {
+                    if let data = item.data(forType: type) { copy.setData(data, forType: type) }
+                }
+                return copy
+            }
             board.clearContents()
             board.setString(text, forType: .string)
             defer {
                 board.clearContents()
-                if let saved { board.setString(saved, forType: .string) }
+                if !saved.isEmpty { board.writeObjects(saved) }
             }
             try await requireFocus()
             try await press("cmd+v")

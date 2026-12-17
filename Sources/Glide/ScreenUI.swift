@@ -767,17 +767,23 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
 
     func confirm(_ summary: String) async -> Bool {
         cancelConfirm()
-        return await withCheckedContinuation { c in
-            confirmation = c
-            let (panel, glass) = makePanel(radius: 20)
-            let (content, size) = Self.confirmContent(summary, target: self, allow: #selector(allowPressed), deny: #selector(denyPressed))
-            let area = activeScreen().visibleFrame
-            let frame = NSRect(x: area.midX - size.width / 2, y: area.maxY - size.height - 8 - PillModel.height - 10, width: size.width, height: size.height)
-            panel.setFrame(frame, display: false)
-            fill(glass, with: content)
-            fadeIn(panel, to: frame)
-            confirmPanel = panel
-            NSSound(named: "Glass")?.play()
+        // A tool call that is given up on must not leave a live "Do it" behind.
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { c in
+                confirmation = c
+                let (panel, glass) = makePanel(radius: 20)
+                let (content, size) = Self.confirmContent(summary, target: self, allow: #selector(allowPressed), deny: #selector(denyPressed))
+                let area = activeScreen().visibleFrame
+                let frame = NSRect(x: area.midX - size.width / 2, y: area.maxY - size.height - 8 - PillModel.height - 10, width: size.width, height: size.height)
+                panel.setFrame(frame, display: false)
+                fill(glass, with: content)
+                fadeIn(panel, to: frame)
+                confirmPanel = panel
+                NSSound(named: "Glass")?.play()
+                if Task.isCancelled { answer(false) }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.answer(false) }
         }
     }
 

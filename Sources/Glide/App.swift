@@ -96,6 +96,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var taskBegan = Date()
     private var requests = TaskQueue()
     private var cancelledByUser = false
+    private var stopping = false
+    /// Asked while a stop was still landing; runs as its own task once it has.
+    private var afterStop: String?
     /// The start of a request that broke off, waiting for the rest of it.
     private var unfinished: String?
     private var dictating = false
@@ -442,6 +445,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ui.flash("Glide is off. ⌃⌥G turns it back on", seconds: 3)
             return
         }
+        if working, stopping {
+            // It would join the task being stopped, and be lost or run with nothing on screen to stop it.
+            afterStop = text
+            return
+        }
         // A task and dictation must not both be typing.
         if dictating { endDictation("Dictation is off.") }
         // A request that fell through from a shortcut is already in the chat.
@@ -535,6 +543,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             requests.clear()
         }
         ui.showWorking("Stopping")
+        stopping = true
         agent?.stop(by: reason)
     }
 
@@ -575,12 +584,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ui.showCard(why)
             ui.hide()
         }
+        // A question left open belongs to the task that just ended.
+        ui.cancelConfirm()
         working = false
+        stopping = false
         currentTask = nil
         gate.workingOn(nil)
         patience.end()
         safety.end()
         stopStreamWhenIdle()
+        if let next = afterStop {
+            afterStop = nil
+            run(next)
+            return
+        }
         if !cancelledByUser, requests.count > 0 {
             // A beat, so the result of the last task can be read before the next one takes over the bar.
             // The request stays in the queue until then, where Stop and New conversation can still drop it.
@@ -850,6 +867,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             gate.workingOn(nil)
             patience.end()
             working = false
+            stopping = false
+            afterStop = nil
             pointer.hide()
             ui.hide()
             ui.flash("New conversation", seconds: 2)

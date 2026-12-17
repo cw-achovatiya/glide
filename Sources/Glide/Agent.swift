@@ -109,6 +109,10 @@ final class Agent {
     private var input: FileHandle?
     private var buffer = Data()
     private var pending = 0
+    /// Messages claude has been sent and not yet echoed back. It folds a message sent mid-task into the
+    /// running turn, so results can't be counted against messages.
+    private var unread = 0
+    private var resets = 0
     private var stopping = false
     private var stopReason: String?
     private var generation = 0
@@ -139,7 +143,7 @@ final class Agent {
     }
 
     func send(_ text: String) {
-        let started = queue.sync { generation }
+        let (started, session) = queue.sync { (generation, resets) }
         Task {
             var content: [[String: Any]] = []
             var note = ""
@@ -153,6 +157,8 @@ final class Agent {
             let frame = content
             let context = note
             queue.async {
+                // A new conversation drops the request without a word; there is no task left to end.
+                guard self.resets == session else { return }
                 guard self.generation == started else {
                     self.emit(.finished("Stopped."))
                     return
@@ -170,6 +176,7 @@ final class Agent {
                         self.asked = text
                     }
                     self.pending += 1
+                    if self.provider != .antigravity { self.unread += 1 }
                     self.journal?.request(text)
                 } catch {
                     self.emit(.failed(error.localizedDescription))
@@ -196,6 +203,7 @@ final class Agent {
     func reset() {
         server.cancelCalls()
         queue.async {
+            self.resets += 1
             self.kill()
             self.recap.clear()
             try? self.ensureProcess()
@@ -249,6 +257,7 @@ final class Agent {
         let wasStopping = stopping
         journal?.end(wasStopping ? "stopped by the user" : "interrupted", "", stoppedBy: stopReason)
         pending = 0
+        unread = 0
         stopping = false
         stopReason = nil
         if let p, p.isRunning {
@@ -316,7 +325,7 @@ final class Agent {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: command)
         p.arguments = provider == .antigravity ? ACP.arguments : [
-            "-p", "--input-format=stream-json", "--output-format=stream-json", "--verbose",
+            "-p", "--input-format=stream-json", "--output-format=stream-json", "--verbose", "--replay-user-messages",
             "--setting-sources=", "--disable-slash-commands", "--no-chrome", "--no-session-persistence",
             "--strict-mcp-config", "--mcp-config=\(config.path)",
             "--tools=\(current[2])",
@@ -453,17 +462,20 @@ final class Agent {
                 emit(.working(Self.describe(block["name"] as? String ?? "", block["input"] as? [String: Any] ?? [:])))
             }
         case "user":
+            if event["isReplay"] as? Bool == true { unread = max(0, unread - 1) }
             let blocks = (event["message"] as? [String: Any])?["content"] as? [[String: Any]] ?? []
             for block in blocks where block["type"] as? String == "tool_result" && block["is_error"] as? Bool == true {
                 journal?.toolError(id: block["tool_use_id"] as? String ?? "", content: block["content"])
             }
         case "result":
-            pending = max(0, pending - 1)
+            pending = provider == .antigravity ? max(0, pending - 1) : unread
             let text = event["result"] as? String ?? ""
             if fixedModel == nil, let tokens = Tokens(event: event) {
                 Usage.record("task", tokens)
                 journal?.spent(tokens)
             }
+            // A message claude has not read yet starts another turn, so the task is not over.
+            if pending > 0, !stopping, provider != .antigravity { return }
             if stopping || pending == 0 {
                 journal?.end(stopping ? "stopped by the user" : event["is_error"] as? Bool == true ? "failed" : "finished", text, stoppedBy: stopReason)
             }
@@ -471,6 +483,7 @@ final class Agent {
                 stopping = false
                 stopReason = nil
                 pending = 0
+                unread = 0
                 emit(.finished("Stopped."))
             } else if event["is_error"] as? Bool == true {
                 emit(.failed(text.isEmpty ? "Claude could not finish (\(event["subtype"] as? String ?? "unknown"))." : text))
