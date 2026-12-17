@@ -17,7 +17,7 @@ func runSpeechEval(folder: URL) async -> Bool {
         return false
     }
     var ok = true
-    for model in SpeechModel.allCases {
+    for model in SpeechModel.listening {
         let began = Date()
         if model != .apple {
             store.install(model)

@@ -59,6 +59,22 @@ struct SpeechServiceTests {
     }
 }
 
+struct SpeakerTests {
+    @Test(arguments: [
+        ("You have two meetings.", "(spoken) what's on today", false, "You have two meetings."),
+        ("Which file should I open?", "(heard hands-free) open the file", true, "Which file should I open?"),
+        ("Opened Chrome.", "(spoken) open chrome", true, nil),
+        ("You have two meetings.", "what's on today", false, nil),
+    ] as [(String, String, Bool, String?)])
+    func talksOnlyWhenItHelps(reply: String, request: String, acted: Bool, expected: String?) {
+        #expect(Speaker.line(for: reply, request: request, acted: acted, enabled: true) == expected)
+    }
+
+    @Test func quietWhenSwitchedOff() {
+        #expect(Speaker.line(for: "Hello.", request: "(spoken) hi", acted: false, enabled: false) == nil)
+    }
+}
+
 struct SpeechAudioTests {
     private func buffer(seconds: Double, rate: Double) -> AVAudioPCMBuffer {
         let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1)!

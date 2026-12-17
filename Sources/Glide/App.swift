@@ -356,8 +356,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         typing.isWorking = { [weak self] in self?.working == true }
         // Dictated words must never be heard as a request.
         typing.onBegin = { [weak self] in
+            Speaker.shared.stop()
             self?.unfinished = nil
             self?.listener.stop()
+        }
+        // With the microphone open, Glide would hear itself and take it for a request.
+        Speaker.shared.onChange = { [weak self] speaking in
+            guard let self else { return }
+            if speaking { self.listener.stop() } else if !self.listening { self.resumeHandsFree() }
         }
         typing.onEnd = { [weak self] in self?.resumeHandsFree() }
         typing.setEnabled(Power.saved.dictationActive())
@@ -495,6 +501,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @MainActor private func stopTask(by reason: String) {
         ui.cancelConfirm()
+        Speaker.shared.stop()
         guard working else {
             requests.clear()
             ui.hide()
@@ -533,6 +540,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ui.finishTask(text)
             // So the hands-free filter lets the answer to a question through.
             gate.glideSaid(text)
+            if !cancelledByUser, let line = Speaker.line(for: text, request: currentTask, acted: lastStep != nil, enabled: Prefs.speakReplies) {
+                Speaker.shared.speak(line)
+            }
         case .failed(let why):
             stuckMessage = nil
             pointer.hide()
@@ -661,6 +671,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @MainActor private func hotKeyDown() {
         guard holdTimer == nil, !listening, Power.saved.assistantActive() else { return }
+        Speaker.shared.stop()
         let busy = working
         Task { busy ? try? await desktop.start() : try? await desktop.followPointer() }
         holdTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: false) { [weak self] _ in

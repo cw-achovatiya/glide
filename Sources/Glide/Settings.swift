@@ -94,6 +94,10 @@ enum Prefs {
         get { d.string(forKey: "dictationKey").flatMap(DictationKey.init) ?? .rightOption }
         set { d.set(newValue.rawValue, forKey: "dictationKey") }
     }
+    static var speakReplies: Bool {
+        get { bool("speakReplies", default: true) }
+        set { d.set(newValue, forKey: "speakReplies") }
+    }
     static var dictationCleanup: Bool {
         get { bool("dictationCleanup", default: false) }
         set { d.set(newValue, forKey: "dictationCleanup") }

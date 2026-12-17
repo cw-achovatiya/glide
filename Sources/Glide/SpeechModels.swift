@@ -2,11 +2,17 @@ import FluidAudio
 import Foundation
 @preconcurrency import WhisperKit
 
-/// What turns speech into text. `apple` is built into macOS; the others are downloaded in Settings > Voice.
+/// What turns speech into text, and text into speech. `apple` and `systemVoice` are built into macOS;
+/// the others are downloaded in Settings > Models.
 enum SpeechModel: String, CaseIterable, Identifiable {
     case apple, whisperSmall, whisperTurbo, parakeet
+    case systemVoice, kokoro
 
     var id: String { rawValue }
+    var isVoice: Bool { self == .systemVoice || self == .kokoro }
+    var builtIn: Bool { self == .apple || self == .systemVoice }
+    static var listening: [SpeechModel] { allCases.filter { !$0.isVoice } }
+    static var speaking: [SpeechModel] { allCases.filter(\.isVoice) }
 
     var name: String {
         switch self {
@@ -14,12 +20,16 @@ enum SpeechModel: String, CaseIterable, Identifiable {
         case .whisperSmall: return "Whisper Small"
         case .whisperTurbo: return "Whisper Large Turbo"
         case .parakeet: return "Parakeet v3"
+        case .systemVoice: return "Mac voice"
+        case .kokoro: return "Kokoro"
         }
     }
 
     var summary: String {
         switch self {
-        case .apple: return "No download. Uses the language picked below."
+        case .systemVoice: return "No download. Speaks English and Hindi."
+        case .kokoro: return "More natural, for English. Hindi still uses the Mac voice."
+        case .apple: return "No download. Uses the language picked in Voice."
         case .whisperSmall: return "Accurate English, rough Hindi. About a second per sentence."
         case .whisperTurbo: return "Most accurate, including Hindi. About two seconds per sentence."
         case .parakeet: return "Fastest. English and European languages, no Hindi."
@@ -28,10 +38,11 @@ enum SpeechModel: String, CaseIterable, Identifiable {
 
     var megabytes: Int? {
         switch self {
-        case .apple: return nil
+        case .apple, .systemVoice: return nil
         case .whisperSmall: return 480
         case .whisperTurbo: return 610
         case .parakeet: return 470
+        case .kokoro: return 145
         }
     }
 }
@@ -53,8 +64,10 @@ enum SpeechBackend {
 
     static func download(_ model: SpeechModel, into base: URL, progress: @escaping @Sendable (Double) -> Void) async throws {
         switch model {
-        case .apple:
+        case .apple, .systemVoice:
             return
+        case .kokoro:
+            try await Speaker.download(into: base)
         case .parakeet:
             _ = try await AsrModels.download(to: base.appendingPathComponent(parakeetFolder), version: .v3) { progress($0.fractionCompleted) }
         case .whisperSmall, .whisperTurbo:
@@ -66,8 +79,8 @@ enum SpeechBackend {
     /// and fetches Whisper's small tokenizer file into the same folder.
     static func load(_ model: SpeechModel, from base: URL) async throws -> Transcribe {
         switch model {
-        case .apple:
-            throw GlideError("the built-in recogniser is not loaded this way")
+        case .apple, .systemVoice, .kokoro:
+            throw GlideError("\(model.name) is not a downloaded speech recogniser")
         case .parakeet:
             let models = try await AsrModels.load(from: base.appendingPathComponent(parakeetFolder), version: .v3)
             let manager = AsrManager()
@@ -116,6 +129,7 @@ final class SpeechModelStore: ObservableObject {
 
     @Published private(set) var states: [SpeechModel: State] = [:]
     @Published private(set) var selected: SpeechModel
+    @Published private(set) var selectedVoice: SpeechModel
 
     typealias Downloader = @Sendable (SpeechModel, URL, @escaping @Sendable (Double) -> Void) async throws -> Void
     typealias Loader = @Sendable (SpeechModel, URL) async throws -> Transcribe
@@ -134,21 +148,23 @@ final class SpeechModelStore: ObservableObject {
         self.download = download
         service = SpeechService(root: root, load: load)
         selected = defaults.string(forKey: "speechModel").flatMap(SpeechModel.init) ?? .apple
+        selectedVoice = defaults.string(forKey: "voiceModel").flatMap(SpeechModel.init) ?? .systemVoice
         for model in SpeechModel.allCases {
-            states[model] = model == .apple || FileManager.default.fileExists(atPath: marker(model).path) ? .installed : .notInstalled
+            states[model] = model.builtIn || FileManager.default.fileExists(atPath: marker(model).path) ? .installed : .notInstalled
         }
         // A model that is picked but no longer on disk must not leave voice without an engine.
-        if states[selected] != .installed { selected = .apple }
+        if states[selected] != .installed || selected.isVoice { selected = .apple }
+        if states[selectedVoice] != .installed || !selectedVoice.isVoice { selectedVoice = .systemVoice }
     }
 
-    private func folder(_ model: SpeechModel) -> URL { root.appendingPathComponent(model.rawValue) }
+    func folder(_ model: SpeechModel) -> URL { root.appendingPathComponent(model.rawValue) }
     /// Written last, so a download that was cut short never looks installed.
     private func marker(_ model: SpeechModel) -> URL { folder(model).appendingPathComponent(".ready") }
 
     func state(_ model: SpeechModel) -> State { states[model] ?? .notInstalled }
 
     func install(_ model: SpeechModel) {
-        guard model != .apple, tasks[model] == nil, state(model) != .installed else { return }
+        guard !model.builtIn, tasks[model] == nil, state(model) != .installed else { return }
         states[model] = .downloading(0)
         let target = folder(model)
         let download = self.download, service = self.service
@@ -161,7 +177,8 @@ final class SpeechModelStore: ObservableObject {
                 try Task.checkCancellation()
                 self?.states[model] = .preparing
                 // Loading once proves the files work, and gets the slow first compile over with now.
-                try await service.verify(model)
+                // A voice proves itself by speaking once, as part of its download.
+                if !model.isVoice { try await service.verify(model) }
                 try Task.checkCancellation()
                 guard let self else { return }
                 try Data().write(to: self.marker(model))
@@ -186,14 +203,21 @@ final class SpeechModelStore: ObservableObject {
     }
 
     func delete(_ model: SpeechModel) {
-        guard model != .apple, tasks[model] == nil else { return }
+        guard !model.builtIn, tasks[model] == nil else { return }
         if selected == model { select(.apple) }
+        if selectedVoice == model { select(.systemVoice) }
+        if model == .kokoro { Speaker.shared.forget() }
         try? FileManager.default.removeItem(at: folder(model))
         states[model] = .notInstalled
     }
 
     func select(_ model: SpeechModel) {
         guard state(model) == .installed else { return }
+        if model.isVoice {
+            selectedVoice = model
+            defaults.set(model.rawValue, forKey: "voiceModel")
+            return
+        }
         selected = model
         defaults.set(model.rawValue, forKey: "speechModel")
         let service = self.service
