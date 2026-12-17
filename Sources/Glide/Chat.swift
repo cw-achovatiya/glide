@@ -116,18 +116,11 @@ struct ChatView: View {
                         .padding(.bottom, 6)
                     Text(complex ? "What's the job?" : "What can I do for you?").font(.system(size: 15, weight: .semibold))
                     Text(complex
-                         ? "Give me all of it in one go, like “Find 25 leads on LinkedIn and skip anyone in leads.csv in my Downloads”. I'll keep you posted here, and you can change things as I work."
+                         ? "Give me all of it in one go: what you want, any files to use and anything to avoid. I'll keep you posted here, and you can change things as I work."
                          : "Ask by voice or type below. Everything Glide does shows up here.")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 270)
-                    if complex {
-                        Text("Sites like LinkedIn can restrict accounts that browse automatically. Keep the numbers modest.")
-                            .font(.system(size: 11)).foregroundStyle(.orange)
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: 270)
-                            .padding(.top, 6)
-                    }
                 }
                 .padding(32)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -203,13 +196,36 @@ struct ChatView: View {
 
     private var composer: some View {
             HStack(alignment: .bottom, spacing: 8) {
-                TextField(log.turns.last?.outcome == .working ? "Add or change something" : "Ask Glide to do something", text: $draft.text, axis: .vertical)
-                    .textFieldStyle(.plain)
+                // Not a multi-line TextField: that keeps its old wrapping width when the window is resized and cuts text off.
+                Text(draft.text.isEmpty ? " " : draft.text + " ")
                     .font(.system(size: 13))
-                    .lineLimit(1...6)
-                    .padding(.leading, 8)
+                    .lineLimit(6)
+                    .padding(.horizontal, 5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .hidden()
+                    .overlay(alignment: .topLeading) {
+                        if draft.text.isEmpty {
+                            Text(log.turns.last?.outcome == .working ? "Add or change something" : "Ask Glide to do something")
+                                .font(.system(size: 13)).foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .padding(.horizontal, 5)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .overlay {
+                        TextEditor(text: $draft.text)
+                            .font(.system(size: 13))
+                            .scrollContentBackground(.hidden)
+                            .scrollIndicators(.never)
+                            .accessibilityLabel("Message")
+                            .onKeyPress(keys: [.return], phases: .down) { press in
+                                guard !press.modifiers.contains(.shift) else { return .ignored }
+                                submit()
+                                return .handled
+                            }
+                    }
+                    .padding(.leading, 3)
                     .padding(.vertical, 7)
-                    .onSubmit(submit)
                 modeButton("mic.fill", "Talk instead") { voice.on = true }
                 Button(action: submit) {
                     Image(systemName: "arrow.up")

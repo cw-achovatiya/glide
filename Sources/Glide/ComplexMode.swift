@@ -60,7 +60,7 @@ enum ComplexMode {
         let words = text.split { !$0.isLetter && !$0.isNumber }
         if words.count >= 45 { return true }
         guard words.count >= 15 else { return false }
-        let jobs = ["leads", "prospects", "list of", "every ", "each ", "all the", "spreadsheet", "research", "compare", "scrape", "collect"]
+        let jobs = ["find", "list of", "every ", "each ", "all the", "spreadsheet", "research", "compare", "scrape", "collect"]
         let joins = ["and then", "also", "after that", "make sure", "ignore", "skip", "except", "but not"]
         return jobs.contains { text.contains($0) } && joins.contains { text.contains($0) }
     }
