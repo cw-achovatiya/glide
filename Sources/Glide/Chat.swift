@@ -53,12 +53,22 @@ final class ChatLog: ObservableObject {
     private var open: Int? { turns.lastIndex { $0.outcome == .working } }
 }
 
+/// Talking to Glide from the chat window. The app owns the microphone; this is what the window shows of it.
+@MainActor
+final class ChatVoice: ObservableObject {
+    @Published var on = false
+    @Published var listening = false
+    @Published var partial = ""
+    var toggle: () -> Void = {}
+}
+
 struct ChatView: View {
     @ObservedObject var log: ChatLog
     /// Returns false when the message could not be taken, so the draft is kept.
     var send: (String) -> Bool
     var newConversation: () -> Void
     var setComplex: (Bool) -> Void = { _ in }
+    @ObservedObject var voice: ChatVoice
     @StateObject private var draft = Draft()
     @AppStorage(Theme.key) private var theme = Theme.standard
     @AppStorage("complexMode") private var complex = false
@@ -137,6 +147,61 @@ struct ChatView: View {
                     .onChange(of: log.turns) { proxy.scrollTo("end") }
                 }
             }
+            if voice.on { voiceBar } else { composer }
+        }
+        .frame(minWidth: 340, minHeight: 360)
+        .tint(theme.accent ?? .gray)
+    }
+
+    private var voiceBar: some View {
+        VStack(spacing: 10) {
+            Text(voice.listening ? (voice.partial.isEmpty ? "Listening. Tap when you're done" : voice.partial) : "Tap and talk")
+                .font(.system(size: 12))
+                .foregroundStyle(voice.listening && !voice.partial.isEmpty ? Color.primary : .secondary)
+                .multilineTextAlignment(.center)
+                .lineLimit(3)
+                .truncationMode(.head)
+                .frame(maxWidth: .infinity, minHeight: 32, alignment: .bottom)
+            ZStack {
+                Button(action: voice.toggle) {
+                    Image(systemName: voice.listening ? "arrow.up" : "mic.fill")
+                        .font(.system(size: 22, weight: .semibold))
+                        .foregroundStyle(theme.onInk)
+                        .frame(width: 60, height: 60)
+                        .background(theme.ink, in: Circle())
+                        .overlay(Circle().strokeBorder(theme.ink.opacity(voice.listening ? 0.35 : 0), lineWidth: 6).padding(-6))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(voice.listening ? "Send what you said" : "Start talking")
+                HStack {
+                    Spacer()
+                    modeButton("keyboard", "Type instead") { voice.on = false }
+                        // Leaving mid-sentence would strand an open microphone.
+                        .disabled(voice.listening)
+                        .opacity(voice.listening ? 0.4 : 1)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .padding(.bottom, 18)
+    }
+
+    private func modeButton(_ icon: String, _ label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 13, weight: .medium))
+                .frame(width: 30, height: 30)
+                .background(Color.primary.opacity(0.08), in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help(label)
+        .accessibilityLabel(label)
+    }
+
+    private var composer: some View {
             HStack(alignment: .bottom, spacing: 8) {
                 TextField(log.turns.last?.outcome == .working ? "Add or change something" : "Ask Glide to do something", text: $draft.text, axis: .vertical)
                     .textFieldStyle(.plain)
@@ -145,6 +210,7 @@ struct ChatView: View {
                     .padding(.leading, 8)
                     .padding(.vertical, 7)
                     .onSubmit(submit)
+                modeButton("mic.fill", "Talk instead") { voice.on = true }
                 Button(action: submit) {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 13, weight: .bold))
@@ -162,9 +228,6 @@ struct ChatView: View {
             .padding(.horizontal, 12)
             .padding(.bottom, 12)
             .padding(.top, 6)
-        }
-        .frame(minWidth: 340, minHeight: 360)
-        .tint(theme.accent ?? .gray)
     }
 
     private var empty: Bool { draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -201,7 +264,7 @@ private struct TurnView: View {
                     ForEach(Array(turn.steps.enumerated()), id: \.offset) { index, step in
                         let current = turn.outcome == .working && index == turn.steps.count - 1
                         if step.said {
-                            Text(step.text)
+                            Text(markdown(step.text))
                                 .font(.system(size: 12.5)).lineSpacing(3).textSelection(.enabled)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .padding(.vertical, 3)
@@ -229,7 +292,7 @@ private struct TurnView: View {
                 }
                 .padding(.leading, 4)
             case .replied(let text):
-                Text(text).font(.system(size: 13)).lineSpacing(3).textSelection(.enabled)
+                Text(markdown(text)).font(.system(size: 13)).lineSpacing(3).textSelection(.enabled)
                     .padding(.horizontal, 4)
                     .frame(maxWidth: .infinity, alignment: .leading)
             case .failed(let why):
@@ -245,16 +308,37 @@ private struct TurnView: View {
 }
 
 @MainActor
-final class ChatWindow {
+final class ChatWindow: NSObject, NSWindowDelegate {
     private var window: NSWindow?
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard ComplexMode.on else { return true }
+        let working = ChatLog.shared.turns.last?.outcome == .working
+        let alert = NSAlert()
+        alert.messageText = "Close the Complex mode window?"
+        alert.informativeText = (working ? "Glide will keep working on your task. " : "Complex mode stays on. ")
+            + "You can open this window again from Glide in the menu bar."
+        alert.addButton(withTitle: "Keep it open")
+        alert.addButton(withTitle: "Close")
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if voice.listening { voice.toggle() }
+    }
     private let send: (String) -> Bool
     private let newConversation: () -> Void
     private let setComplex: (Bool) -> Void
+    private let voice: ChatVoice
 
-    init(send: @escaping (String) -> Bool, newConversation: @escaping () -> Void, setComplex: @escaping (Bool) -> Void) {
+    var isVisible: Bool { window?.isVisible == true }
+
+    init(voice: ChatVoice, send: @escaping (String) -> Bool, newConversation: @escaping () -> Void, setComplex: @escaping (Bool) -> Void) {
+        self.voice = voice
         self.send = send
         self.newConversation = newConversation
         self.setComplex = setComplex
+        super.init()
     }
 
     /// While Glide clicks, its clicks must reach the app underneath the panel.
@@ -272,12 +356,13 @@ final class ChatWindow {
 
     func show() {
         if window == nil {
-            let w = NSWindow(contentViewController: NSHostingController(rootView: ChatView(log: .shared, send: send, newConversation: newConversation, setComplex: setComplex)))
+            let w = NSWindow(contentViewController: NSHostingController(rootView: ChatView(log: .shared, send: send, newConversation: newConversation, setComplex: setComplex, voice: voice)))
             w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
             w.title = "Glide Chat"
             w.isReleasedWhenClosed = false
+            w.delegate = self
             w.setContentSize(NSSize(width: 400, height: 560))
             w.center()
             w.setFrameAutosaveName("GlideChat")

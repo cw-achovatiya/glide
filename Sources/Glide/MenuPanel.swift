@@ -95,9 +95,14 @@ struct MenuPanel: View {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Complex mode").font(.system(size: 12, weight: .semibold))
-                    Text("For long jobs, with a chat beside your work").font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1)
+                    Text(ComplexMode.on ? "On" : "For long jobs, with a chat beside your work").font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer()
+                if ComplexMode.on {
+                    Button("Open window") { model.openChat() }
+                        .controlSize(.small)
+                        .disabled(!p.assistantActive())
+                }
                 Toggle("Complex mode", isOn: Binding(get: { ComplexMode.on }, set: { model.setComplex($0) }))
                     .toggleStyle(ThemedSwitch())
                     .labelsHidden()

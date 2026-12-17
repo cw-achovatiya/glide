@@ -39,12 +39,19 @@ if let i = arguments.firstIndex(of: "--shot") {
         job.step("Scrolling")
         job.step("12 of 25 found, 4 skipped as already in your list.", said: true)
         job.step("Opening the next page")
+        let talking = ChatVoice()
+        talking.on = true
+        talking.listening = true
+        talking.partial = "Only look at companies in Gujarat"
+        let long = String(repeating: "**What I need from you**\n1. **Who should I look for?** Give me the job titles, industry and country.\n\n", count: 10)
         let views: [(String, NSSize, AnyView)] = [
-            ("chat-complex", NSSize(width: 380, height: 560), AnyView(ChatView(log: job, send: { _ in true }, newConversation: {}))),
+            ("chat-complex", NSSize(width: 380, height: 560), AnyView(ChatView(log: job, send: { _ in true }, newConversation: {}, voice: ChatVoice()))),
+            ("chat-voice", NSSize(width: 380, height: 560), AnyView(ChatView(log: job, send: { _ in true }, newConversation: {}, voice: talking))),
+            ("card", NSSize(width: 380, height: 552), AnyView(CardView(text: long, textHeight: 520, overflows: true, onClose: {}))),
             ("menu", NSSize(width: 320, height: 360), AnyView(MenuPanel(model: MenuModel(), store: .shared))),
             ("menu-blocked", NSSize(width: 320, height: 450), AnyView(MenuPanel(model: MenuModel(), store: .shared, missing: { Array(Permission.all.suffix(3)) }))),
-            ("chat", NSSize(width: 400, height: 560), AnyView(ChatView(log: log, send: { _ in true }, newConversation: {}))),
-            ("chat-empty", NSSize(width: 400, height: 560), AnyView(ChatView(log: ChatLog(), send: { _ in true }, newConversation: {}))),
+            ("chat", NSSize(width: 400, height: 560), AnyView(ChatView(log: log, send: { _ in true }, newConversation: {}, voice: ChatVoice()))),
+            ("chat-empty", NSSize(width: 400, height: 560), AnyView(ChatView(log: ChatLog(), send: { _ in true }, newConversation: {}, voice: ChatVoice()))),
         ]
         for (name, size, view) in views {
             let host = NSHostingView(rootView: view.frame(maxHeight: .infinity, alignment: .top).background(Color(red: 0.13, green: 0.13, blue: 0.14)).environment(\.colorScheme, .dark))

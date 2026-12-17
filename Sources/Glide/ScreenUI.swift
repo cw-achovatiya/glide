@@ -221,15 +221,22 @@ private struct CloseButton: View {
     }
 }
 
+/// What the model wrote, with its bold and code marks drawn instead of printed.
+func markdown(_ text: String) -> AttributedString {
+    let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+    return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+}
+
 struct CardView: View {
     let text: String
     let textHeight: CGFloat
+    let overflows: Bool
     let onClose: () -> Void
     static let width: CGFloat = 380
     static let textWidth: CGFloat = width - 18 - 16 - 12 - 22 - 16 - 14
 
     static func bodyText(_ text: String) -> some View {
-        Text(text).font(.system(size: 14)).lineSpacing(3).foregroundStyle(Look.ink)
+        Text(markdown(text)).font(.system(size: 14)).lineSpacing(3).foregroundStyle(Look.ink)
     }
 
     var body: some View {
@@ -239,9 +246,19 @@ struct CardView: View {
                 Self.bodyText(text)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    // Room to scroll the last line clear of the fade.
+                    .padding(.bottom, overflows ? 24 : 0)
             }
-            .scrollIndicators(.automatic)
+            // A Mac set to always show scroll bars draws a heavy track here; the fade says there is more.
+            .scrollIndicators(.never)
             .frame(height: textHeight)
+            .mask {
+                VStack(spacing: 0) {
+                    Color.black
+                    LinearGradient(colors: [.black, .black.opacity(overflows ? 0 : 1)], startPoint: .top, endPoint: .bottom)
+                        .frame(height: min(24, textHeight))
+                }
+            }
             CloseButton(action: onClose)
         }
         .padding(EdgeInsets(top: 16, leading: 18, bottom: 16, trailing: 14))
@@ -651,9 +668,10 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     }
 
     static func cardContent(_ text: String, onClose: @escaping () -> Void) -> (NSView, NSSize) {
-        let textHeight = min(measure(CardView.bodyText(text), width: CardView.textWidth), 520)
+        let full = measure(CardView.bodyText(text), width: CardView.textWidth)
+        let textHeight = min(full, 520)
         let size = NSSize(width: CardView.width, height: max(textHeight, 22) + 32)
-        let view = ClickHost(rootView: CardView(text: text, textHeight: textHeight, onClose: onClose))
+        let view = ClickHost(rootView: CardView(text: text, textHeight: textHeight, overflows: full > textHeight, onClose: onClose))
         return (view, size)
     }
 

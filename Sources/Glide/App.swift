@@ -63,7 +63,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var stopTimer: Timer?
     private var suggestedComplex = false
     private var releasedByWatchdog = false
-    private var listening = false
+    private var listening = false {
+        didSet {
+            guard !listening else { return }
+            MainActor.assumeIsolated {
+                chatVoice?.listening = false
+                chatVoice?.partial = ""
+            }
+        }
+    }
+    private var chatVoice: ChatVoice?
     private var working = false {
         didSet {
             // Tells the self-improver not to restart Glide in the middle of a task.
@@ -613,7 +622,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ending = text
             ChatLog.shared.ended(.replied(text))
             pointer.hide()
-            ui.finishTask(text)
+            // The docked chat already shows the reply; a card on top of it would say it twice.
+            ui.finishTask(ComplexMode.on && chat?.isVisible == true ? "" : text)
             // So the hands-free filter lets the answer to a question through.
             gate.glideSaid(text)
             // Never over an open microphone: the reply would end up in what is being said.
@@ -800,6 +810,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// The talk button in the chat window: tap to start, tap again to send.
+    @MainActor private func toggleChatVoice() {
+        guard let chatVoice else { return }
+        if chatVoice.listening {
+            hotKeyUp()
+            return
+        }
+        guard !listening, !typing.busy, Power.saved.assistantActive() else {
+            ui.flash(Power.saved.assistantActive() ? "The microphone is busy. Try again in a moment" : "Glide is off. ⌃⌥G turns it back on", seconds: 3)
+            return
+        }
+        Speaker.shared.stop()
+        listener.stop()
+        do {
+            try voice.start { [weak self] partial in
+                guard let self, self.listening else { return }
+                self.chatVoice?.partial = partial
+            }
+            // No key is held here, so a release still owed from an earlier press must not swallow the send.
+            releasedByWatchdog = false
+            listening = true
+            chatVoice.listening = true
+        } catch {
+            resumeHandsFree()
+            ui.flash(error.localizedDescription, seconds: 6)
+        }
+    }
+
     @MainActor private func startListening() {
         holdTimer = nil
         // Push-to-talk owns the microphone while the key is down.
@@ -909,7 +947,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor private func showChat() {
         if chat == nil {
-            chat = ChatWindow(send: { [weak self] text in
+            let talk = ChatVoice()
+            talk.toggle = { [weak self] in MainActor.assumeIsolated { self?.toggleChatVoice() } }
+            chatVoice = talk
+            chat = ChatWindow(voice: talk, send: { [weak self] text in
                                   self?.run(text)
                                   return Power.saved.assistantActive()
                               },
