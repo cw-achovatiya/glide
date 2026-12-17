@@ -789,7 +789,9 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
 
     func cancelConfirm() { answer(false) }
 
-    private func answer(_ value: Bool) {
+    var confirming: Bool { confirmation != nil }
+
+    func answer(_ value: Bool) {
         if let panel = confirmPanel {
             panel.ignoresMouseEvents = true
             fadeOut(panel) { panel.orderOut(nil) }

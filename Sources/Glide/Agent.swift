@@ -142,7 +142,8 @@ final class Agent {
         queue.async { try? self.ensureProcess() }
     }
 
-    func send(_ text: String) {
+    /// `written` runs on the main thread once the message has reached the process.
+    func send(_ text: String, written: (() -> Void)? = nil) {
         let (started, session) = queue.sync { (generation, resets) }
         Task {
             var content: [[String: Any]] = []
@@ -170,6 +171,7 @@ final class Agent {
                     let earlier = self.freshSession ? self.recap.preface.map { "\($0)\n\n" } ?? "" : ""
                     let words: [String: Any] = ["type": "text", "text": "\(earlier)[\(context)]\n\(text)"]
                     try self.write(["type": "user", "message": ["role": "user", "content": frame + [words]]])
+                    if let written { DispatchQueue.main.async(execute: written) }
                     self.freshSession = false
                     if self.pending == 0 {
                         self.toolUses = 0
@@ -493,7 +495,9 @@ final class Agent {
             if pending == 0 {
                 recap.add(asked: asked, answered: text)
                 tasksEnded += 1
-                if contextTokens > Self.freshAboveTokens {
+                if text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("?") {
+                    // The answer to a question needs the session that asked it.
+                } else if contextTokens > Self.freshAboveTokens {
                     startFreshSession()
                 } else {
                     let ended = tasksEnded

@@ -270,6 +270,7 @@ final class Listener {
     private var silence: Timer?
     private var early: Timer?
     private var observer: NSObjectProtocol?
+    private var failures = RecogniserFailures()
     private(set) var running = false
 
     func start() throws {
@@ -387,6 +388,7 @@ final class Listener {
         r.requiresOnDeviceRecognition = true
         request = r
         feed.set(r)
+        let began = Date()
         task = recognizer.recognitionTask(with: r) { [weak self] result, error in
             let heard = result?.bestTranscription.formattedString
             let segmentDone = result?.speechRecognitionMetadata != nil
@@ -408,6 +410,11 @@ final class Listener {
                 }
                 if ended {
                     if self.partial.isEmpty {
+                        if let error, self.failures.isBroken(after: Date().timeIntervalSince(began)) {
+                            self.stop()
+                            self.onFailure?("Voice isn't working on this Mac. Turn on Dictation in System Settings > Keyboard, then turn Hands-free on again. (\(error.localizedDescription))")
+                            return
+                        }
                         // Nothing was said before the recogniser gave up; start over after a beat.
                         self.request = nil
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
@@ -469,6 +476,19 @@ final class Listener {
             guard let self, self.session == session else { return }
             self.onUtterance?(final)
         }
+    }
+}
+
+/// The recogniser also gives up with an error after a stretch of silence, so only errors that keep
+/// coming straight after it starts mean it cannot run at all.
+struct RecogniserFailures {
+    private var inARow = 0
+
+    mutating func isBroken(after seconds: TimeInterval) -> Bool {
+        inARow = seconds < 2 ? inARow + 1 : 0
+        guard inARow >= 5 else { return false }
+        inARow = 0
+        return true
     }
 }
 

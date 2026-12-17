@@ -59,6 +59,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var powerKey: EventHotKeyRef?
     private var pauseTimer: Timer?
     private var holdTimer: Timer?
+    private var releaseTimer: Timer?
+    private var releasedByWatchdog = false
     private var listening = false
     private var working = false {
         didSet {
@@ -267,6 +269,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor private func heard(_ utterance: String) {
         if dictating { return dictate(utterance) }
+        // A bare yes or no means nothing to the gate, which would drop it.
+        if ui.confirming, ConfirmReply(utterance) != nil { return run("(heard hands-free) " + utterance) }
         if !working, Dictation.command(utterance, dictating: false) == .start { return startDictation() }
         let text = unfinished.map { $0 + " " + utterance } ?? utterance
         unfinished = nil
@@ -445,6 +449,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ui.flash("Glide is off. ⌃⌥G turns it back on", seconds: 3)
             return
         }
+        // The task is paused on the card, so an answer must reach the card or nothing moves.
+        if ui.confirming, let reply = ConfirmReply(spokenText(text)) {
+            if reply == .yes, text.hasPrefix("(heard hands-free)") {
+                ui.flash("Click Do it, or hold \(shortcut.label) and say yes", seconds: 5)
+            } else {
+                ui.restore(working: true)
+                ui.answer(reply == .yes)
+            }
+            return
+        }
         if working, stopping {
             // It would join the task being stopped, and be lost or run with nothing on screen to stop it.
             afterStop = text
@@ -479,7 +493,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ui.showWorking("On it")
         // The permissions window activates Glide; keys must go to the user's app, not to us.
         if NSApp.isActive { NSApp.deactivate() }
-        agent.send(text)
+        // Anything but yes or no closes the card, once the words are there for the agent to read.
+        agent.send(text, written: ui.confirming ? { [weak self] in self?.ui.cancelConfirm() } : nil)
     }
 
     @MainActor private func runInstant(_ command: InstantCommand, otherwise text: String) {
@@ -714,6 +729,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor private func hotKeyDown() {
+        releasedByWatchdog = false
         guard holdTimer == nil, !listening, Power.saved.assistantActive() else { return }
         // Right Option is also the Option in ⌥Space.
         typing.makeWay()
@@ -726,6 +742,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor private func hotKeyUp() {
+        releaseTimer?.invalidate()
+        // The real release, arriving after the watchdog already ended the recording.
+        if releasedByWatchdog {
+            releasedByWatchdog = false
+            return
+        }
         holdTimer?.invalidate()
         holdTimer = nil
         // Pressing the key starts the screen capture; a request that is sent cancels this timer.
@@ -759,9 +781,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             listening = true
             ui.showListening("Listening")
+            watchForLostRelease()
         } catch {
             resumeHandsFree()
             ui.flash(error.localizedDescription, seconds: 5)
+        }
+    }
+
+    /// macOS sometimes never delivers the key release, which would leave the microphone open for good.
+    @MainActor private func watchForLostRelease() {
+        let modifiers = shortcut.event.1
+        guard !modifiers.isEmpty else { return }
+        var missing = 0
+        releaseTimer?.invalidate()
+        releaseTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self, self.listening else { return timer.invalidate() }
+                let held = !CGEventSource.flagsState(.hidSystemState).intersection(modifiers).isEmpty
+                missing = held ? 0 : missing + 1
+                guard missing >= 3 else { return }
+                self.hotKeyUp()
+                self.releasedByWatchdog = true
+            }
         }
     }
 
