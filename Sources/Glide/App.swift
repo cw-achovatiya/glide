@@ -100,6 +100,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pointer: GlidePointer!
     private var safety: SafetyGate!
     private var takeover: Takeover!
+    private let hold = Hold()
+    private var yieldTimer: Timer?
     private let patience = Patience()
     private var patienceTimer: Timer?
     private var lastStep: String?
@@ -157,6 +159,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 endDictation("Dictation stopped: \(error.localizedDescription)")
             }
         }
+    }
+
+    /// The user touched the Mac while Glide was acting: Glide waits, then carries on once they have been idle a few seconds.
+    @MainActor private func yieldToUser() {
+        guard hold.take() else { return }
+        patience.pause()
+        ui.flash("Paused while you use your Mac. I'll carry on when you stop", seconds: 60)
+        yieldTimer?.invalidate()
+        yieldTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self else { return timer.invalidate() }
+                let idle = [CGEventType.keyDown, .leftMouseDown, .scrollWheel, .mouseMoved]
+                    .map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }.min() ?? 0
+                guard idle >= 3 || !self.working else { return }
+                timer.invalidate()
+                self.resumeAfterYield()
+            }
+        }
+    }
+
+    @MainActor private func resumeAfterYield() {
+        yieldTimer?.invalidate()
+        yieldTimer = nil
+        guard hold.on else { return }
+        hold.release()
+        patience.resume()
+        if working { ui.showWorking(lastStep ?? "On it") } else { ui.hide() }
     }
 
     @MainActor private func giveUpIfStuck() {
@@ -420,14 +449,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         takeover.start(hotKey: { [weak self] in
             MainActor.assumeIsolated { self?.shortcut.event ?? (0, []) }
         }, onTouch: { [weak self] kind in
-            // In Complex mode the user works alongside Glide; Stop and Esc twice still end the job.
-            guard let self, self.working, !ComplexMode.on, self.safety.interruptible else { return }
-            self.stopTask(by: "takeover: \(kind)")
+            guard let self, self.working, self.safety.interruptible else { return }
+            self.yieldToUser()
         })
+        desktop.hold = hold
         patienceTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.giveUpIfStuck() }
         }
-        server = MCPServer(tools: Tools(desktop: desktop, presenter: ui, gate: safety, patience: patience))
+        server = MCPServer(tools: Tools(desktop: desktop, presenter: ui, gate: safety, patience: patience, hold: hold))
         Task { @MainActor in
             do {
                 try await server.start()
@@ -570,6 +599,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor private func stopTask(by reason: String) {
+        resumeAfterYield()
         ui.cancelConfirm()
         Speaker.shared.stop()
         guard working else {
@@ -640,6 +670,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // A question left open belongs to the task that just ended.
         ui.cancelConfirm()
+        if hold.on { hold.release(); yieldTimer?.invalidate(); yieldTimer = nil; patience.resume() }
         stopTimer?.invalidate()
         working = false
         stopping = false

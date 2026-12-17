@@ -72,6 +72,9 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
     private var lastSilentPress: (point: CGPoint, at: Date)?
 
     var pointer: GlidePointer?
+    var hold: Hold?
+
+    var targetApp: pid_t? { lock.withLock { keyTarget } }
 
     /// Called around synthetic pointer events so Glide's own windows never swallow them.
     var onPointer: ((Bool) async -> Void)?
@@ -276,6 +279,9 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
     }
 
     func requireFocus() async throws {
+        if hold?.on == true {
+            throw GlideError("the user started using the Mac, so nothing more was typed. Call look: it returns when they hand the Mac back.")
+        }
         if lock.withLock({ keysHeld }) {
             throw GlideError("A window was just minimised, so the app now in front was not chosen and nothing was typed. Open or click the window you want to type into first.")
         }
@@ -384,6 +390,7 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
         if CGEventSource.buttonState(.combinedSessionState, button: .left) {
             throw GlideError("the user is dragging something with the mouse; wait a moment and try again")
         }
+        try await waitForStillMouse()
         try Task.checkCancellation()
         let home = CGEvent(source: nil)?.location
         await onPointer?(true)
@@ -393,6 +400,25 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
         if let home { CGWarpMouseCursorPosition(home) }
         CGAssociateMouseAndMouseCursorPosition(1)
         await onPointer?(false)
+    }
+
+    /// Taking the cursor out of a moving hand is jarring. Gives up waiting after about three seconds.
+    private func waitForStillMouse() async throws {
+        var last = CGEvent(source: nil)?.location
+        var still = 0
+        var needed = 1
+        for _ in 0..<30 {
+            try await pause(100)
+            let now = CGEvent(source: nil)?.location
+            if now == last {
+                still += 1
+                if still >= needed { return }
+            } else {
+                still = 0
+                needed = 3
+            }
+            last = now
+        }
     }
 
     private func click(at p: CGPoint, right: Bool, count: Int, modifiers: CGEventFlags) async throws {

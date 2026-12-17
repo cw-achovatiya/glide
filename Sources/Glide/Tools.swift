@@ -14,10 +14,12 @@ final class Tools {
     private let playbook: Playbook
     private let gate: SafetyGate
     private let patience: Patience
+    private let hold: Hold
     private let lock = NSLock()
     private var confirming = false
 
-    init(desktop: Desktop, presenter: Presenter, playbook: Playbook = Playbook(), gate: SafetyGate = SafetyGate(), patience: Patience = Patience()) {
+    init(desktop: Desktop, presenter: Presenter, playbook: Playbook = Playbook(), gate: SafetyGate = SafetyGate(), patience: Patience = Patience(), hold: Hold = Hold()) {
+        self.hold = hold
         self.desktop = CarefulDesktop(desktop)
         self.presenter = presenter
         self.playbook = playbook
@@ -206,8 +208,13 @@ final class Tools {
                 case let other: throw GlideError("unknown action '\(other)'")
                 }
             }
+            if hold.on {
+                try await hold.wait()
+                throw GlideError("nothing was done: the user was using the Mac and has just handed it back. The screen may have changed. Call look first.")
+            }
             try await gate.acting {
                 for (i, action) in actions.enumerated() {
+                    if hold.on { throw GlideError("steps 1-\(i) ran, then the user started using the Mac, so the rest did not run. Call look: it returns when they hand the Mac back.") }
                     if lock.withLock({ confirming }) { throw GlideError("waiting for the user to answer a confirmation; no actions until then") }
                     do {
                         try await gate.check(action, ask: ask)
@@ -221,13 +228,17 @@ final class Tools {
                 }
             }
             await desktop.settle()
+            // A frame taken now would make the user's own app the one Glide types into.
+            try await hold.wait()
             return [Self.text(await desktop.context()), Self.image(try await desktop.frame())]
         case "look":
+            try await hold.wait()
             if let number = args["display"] as? NSNumber {
                 try await desktop.use(display: number.intValue)
             }
             return [Self.text(await desktop.context()), Self.image(try await desktop.frame())]
         case "zoom":
+            try await hold.wait()
             return [Self.image(try await desktop.zoom(x: try num("x", in: args), y: try num("y", in: args),
                                                       width: try num("width", in: args), height: try num("height", in: args)))]
         case "show":
