@@ -575,6 +575,7 @@ struct SettingsView: View {
                 Text("Just talk. Glide acts when you speak to it and ignores the rest. Say \"that's all Glide\" to turn it off. Audio stays on your Mac; what it hears goes to the AI picked in Brain as text to decide.")
             }
         }
+        SpeechModelSection(store: .shared)
         Section {
             Picker(selection: model.binding({ Prefs.language }, { Prefs.language = $0 })) {
                 ForEach(Self.languages, id: \.id) { Text($0.name).tag($0.id) }
@@ -653,6 +654,93 @@ final class SettingsWindow {
         }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+    }
+}
+
+struct SpeechModelSection: View {
+    @ObservedObject var store: SpeechModelStore
+
+    var body: some View {
+        Section {
+            ForEach(SpeechModel.allCases) { row($0) }
+        } header: {
+            Text("Voice engine")
+        } footer: {
+            Text("Downloaded once, then runs on this Mac. If a model isn't ready, Glide uses the built-in one.")
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func row(_ model: SpeechModel) -> some View {
+        let state = store.state(model)
+        return HStack(spacing: 10) {
+            Image(systemName: store.selected == model ? "checkmark.circle.fill" : "circle")
+                .foregroundStyle(store.selected == model ? Color.accentColor : Color.secondary)
+                .opacity(state == .installed ? 1 : 0.35)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(model.name)
+                    if let mb = model.megabytes {
+                        Text("\(mb) MB").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Text(detail(model, state))
+                    .font(.caption)
+                    .foregroundStyle(isFailure(state) ? Color.red : Color.secondary)
+                    .lineLimit(2, reservesSpace: true)
+                    .help(detail(model, state))
+            }
+            Spacer(minLength: 8)
+            controls(model, state).frame(width: 118, alignment: .trailing)
+        }
+    }
+
+    private func isFailure(_ state: SpeechModelStore.State) -> Bool {
+        if case .failed = state { return true }
+        return false
+    }
+
+    private func detail(_ model: SpeechModel, _ state: SpeechModelStore.State) -> String {
+        switch state {
+        case .downloading(let fraction): return "Downloading… \(Int(fraction * 100))%"
+        case .preparing: return "Getting it ready for this Mac. This can take a minute or two."
+        case .failed(let why): return why
+        case .notInstalled, .installed: return model.summary
+        }
+    }
+
+    @ViewBuilder private func controls(_ model: SpeechModel, _ state: SpeechModelStore.State) -> some View {
+        switch state {
+        case .notInstalled:
+            Button("Download") { store.install(model) }
+        case .failed:
+            Button("Try again") { store.install(model) }
+        case .downloading(let fraction):
+            HStack(spacing: 6) {
+                ProgressView(value: fraction).controlSize(.small)
+                Button { store.cancel(model) } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.borderless)
+                    .help("Cancel download")
+                    .accessibilityLabel("Cancel download")
+            }
+        case .preparing:
+            ProgressView().controlSize(.small)
+        case .installed:
+            HStack(spacing: 6) {
+                if store.selected == model {
+                    Text("In use").foregroundStyle(.secondary)
+                } else {
+                    Button("Use") { store.select(model) }
+                }
+                if model != .apple {
+                    Button { store.delete(model) } label: { Image(systemName: "trash") }
+                        .buttonStyle(.borderless)
+                        .help("Delete download")
+                        .accessibilityLabel("Delete \(model.name)")
+                }
+            }
+        }
     }
 }
 
