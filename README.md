@@ -51,6 +51,7 @@ Everything Glide keeps itself is in `~/.glide`:
 | `improve/`, `improve.log` | Learning history, its log, and backups of code it replaced |
 | `system-prompt.txt`, `gate-prompt.txt` | The instructions last given to Claude, including your "Always keep in mind" text |
 | `mcp-*.json`, `busy` | Temporary files used while Glide runs |
+| `reports/` | Problem reports, written when Glide freezes or crashes, or from the menu's Report a problem. App stacks, the voice log, macOS crash reports and audio and display device names. Nothing is sent by itself |
 
 Your settings are in the macOS defaults domain `dev.glide.app`.
 

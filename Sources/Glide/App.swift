@@ -439,6 +439,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         MainActor.assumeIsolated { setUp() }
+        Watchdog { Diagnostics.save("freeze") }.start()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard Diagnostics.troubleSinceLastLaunch() else { return }
+            DispatchQueue.main.async {
+                self?.ui.flash("Glide had a problem last time. Open the menu and choose Report a problem", seconds: 8)
+            }
+        }
     }
 
     @MainActor private func setUp() {
@@ -1202,6 +1209,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menuModel.newConversation = closing { $0.newConversation() }
         menuModel.openSettings = closing { $0.showSettings(.general) }
         menuModel.quit = closing { _ in NSApp.terminate(nil) }
+        menuModel.report = closing { app in
+            app.ui.flash("Preparing the report…", seconds: 10)
+            DispatchQueue.global(qos: .userInitiated).async { [weak app] in
+                let zip = Diagnostics.save("report")
+                DispatchQueue.main.async {
+                    guard let zip else {
+                        app?.ui.flash("Couldn't save the report", seconds: 5)
+                        return
+                    }
+                    // Every earlier report goes too: the freeze being reported is usually one of those.
+                    NSWorkspace.shared.activateFileViewerSelecting([zip])
+                    app?.ui.flash("Send the zip files in this folder", seconds: 8)
+                }
+            }
+        }
         menuModel.stop = closing { $0.stopTask(by: "menu") }
         menuModel.status = { [weak self] in
             MainActor.assumeIsolated {

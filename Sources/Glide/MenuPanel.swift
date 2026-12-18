@@ -38,6 +38,7 @@ final class MenuModel: ObservableObject {
     var newConversation: () -> Void = {}
     var openSettings: () -> Void = {}
     var quit: () -> Void = {}
+    var report: () -> Void = {}
     var status: () -> String? = { nil }
     var stop: () -> Void = {}
 }
@@ -157,6 +158,8 @@ struct MenuPanel: View {
 
             HStack {
                 footer("Settings", icon: "gearshape") { model.openSettings() }
+                Spacer()
+                footer("Report a problem", icon: "ladybug") { model.report() }
                 Spacer()
                 footer("Quit", icon: "power") { model.quit() }
             }
