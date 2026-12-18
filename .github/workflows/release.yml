@@ -1,0 +1,27 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Test
+        run: swift test
+      - name: Build the app
+        run: GLIDE_PACKAGE="$PWD/Glide-${GITHUB_REF_NAME#v}.zip" GLIDE_VERSION="${GITHUB_REF_NAME#v}" ./build.sh
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" Glide-*.zip --title "Glide ${GITHUB_REF_NAME#v}" --generate-notes \
+            --notes "Unzip, move Glide to Applications, then right-click it and choose Open. This build is not notarised by Apple."

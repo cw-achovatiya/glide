@@ -8,6 +8,16 @@ Glide is a menu bar app for macOS that does things on your Mac when you ask. Hol
 - [Claude Code](https://claude.com/claude-code), installed and signed in. Glide looks for `claude` in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` and `~/.claude/local`
 - Swift 6 to build it
 
+## Download
+
+Get the zip from the repository's Releases page, unzip it and move Glide to Applications. The build is not notarised by Apple, so the first time right-click Glide and choose Open (or use System Settings > Privacy & Security > Open Anyway).
+
+To publish a release, push a version tag. GitHub Actions tests, builds and attaches the zip:
+
+```sh
+git tag v2.0 && git push origin v2.0
+```
+
 ## Build and install
 
 ```sh
@@ -34,6 +44,7 @@ On a new install, running terminal commands and editing files is off (Settings >
 ## What leaves your Mac
 
 - **Your requests and pictures of your screen** go to Anthropic through Claude Code while Glide works on a task. So does anything its tools read for that task, including files if you turned that on.
+- **A list of what is on screen in the app in front**: the names, roles and positions of its buttons, fields, links and text, and the values in its fields, read through Accessibility, plus text read from the screen picture when an app lists little. It goes with the pictures above and can include text that never shows in a picture, such as a field's full contents. Password fields are listed without their contents. `defaults write dev.glide.app elementControl -bool false` turns this off.
 - **Web searches and page fetches** happen if "Search the web" is on.
 - **Push-to-talk audio** is turned into text on your Mac when macOS supports that for your language. When it does not, the audio is sent to Apple. Settings > Voice says which applies.
 - **Hands-free** only starts if your language can be recognised on your Mac. Every phrase it hears, including ones not meant for Glide, is sent to Claude as text so it can decide whether you were talking to it.
