@@ -37,7 +37,10 @@ BACKUPS = STATE / "backups"
 EDITABLE = {"Desktop.swift", "ScreenUI.swift", "Pointer.swift", "Voice.swift", "Settings.swift"}
 # Safety checks that live inside editable files. A patch that loses one is rejected.
 MUST_KEEP = {
-    "Desktop.swift": ["try await requireFocus()", "would run a program", "page text, not a request"],
+    "Desktop.swift": [
+        "try await requireFocus()", "would run a program", "page text, not a request",
+        "listed.staleReason(now:", "reader.isCovered(id:", "tableBounds == bounds",
+    ],
     "ScreenUI.swift": ["eventSourceUnixProcessID) == Int64(getpid())", 'keyEquivalent = ""'],
 }
 # A bug fix for this app has no reason to add any of these.

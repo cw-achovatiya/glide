@@ -82,6 +82,12 @@ if let i = arguments.firstIndex(of: "--shot") {
         exit(await runWindowEval() ? 0 : 1)
     }
     app.run()
+} else if arguments.contains("--eval-elements") {
+    app.setActivationPolicy(.prohibited)
+    Task { @MainActor in
+        exit(await runElementsEval() ? 0 : 1)
+    }
+    app.run()
 } else if arguments.contains("--eval-guards") {
     app.setActivationPolicy(.prohibited)
     Task { @MainActor in

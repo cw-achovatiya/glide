@@ -44,7 +44,30 @@ struct InstantTests {
         #expect(Instant.match(text) == command)
     }
 
-    @Test(arguments: ["open orbit", "go back", "go forward", "zoom in"])
+    @Test(arguments: [
+        ("minimise this", InstantCommand.window(.minimized)), ("Minimize this window.", .window(.minimized)),
+        ("search YouTube for lo-fi beats", .web("https://www.youtube.com/results?search_query=lo%20fi%20beats")),
+        ("Search Google for swift testing", .web("https://www.google.com/search?q=swift%20testing")),
+        ("google weather in pune", .web("https://www.google.com/search?q=weather%20in%20pune")),
+    ])
+    func windowsAndSearches(text: String, command: InstantCommand) {
+        #expect(Instant.match(text) == command)
+    }
+
+    @Test(arguments: [
+        "minimise this tab", "minimise", "search youtube for lo-fi and play the first one", "search youtube", "google",
+        "search bing for lo-fi",
+    ])
+    func unclearWindowAndSearchRequestsGoToTheModel(text: String) {
+        #expect(Instant.match(text) == nil)
+    }
+
+    @Test func anAppNamedGoogleSomethingIsNotASearch() {
+        #expect(Instant.match("(spoken) Google Chrome", apps: ["Google Chrome"]) == nil)
+        #expect(Instant.match("google chrome tips", apps: ["Google Chrome"]) == .web("https://www.google.com/search?q=chrome%20tips"))
+    }
+
+    @Test(arguments: ["open orbit", "go back", "go forward", "zoom in", "minimise this", "google lo-fi"])
     func overheardWordsAreCheckedFirstForTheseCommands(text: String) {
         #expect(Instant.match(text, apps: Self.apps)?.needsNoCheck == false)
     }

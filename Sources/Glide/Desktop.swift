@@ -30,12 +30,18 @@ protocol Desktop: AnyObject {
     func context() async -> String
     /// Makes frames, and the coordinates of actions, belong to another display.
     func use(display number: Int) async throws
+    /// The numbered elements of the app in front, read now, in frame pixels. Nil where nothing can be read.
+    func elements() async -> ElementTable?
+    /// Nil when element `id` is still `listed`, on the display being shown and not covered; otherwise why not.
+    func blocker(of id: Int, listed: UIElement) async -> String?
 }
 
 extension Desktop {
     func use(display number: Int) async throws {
         throw GlideError("there is only one display")
     }
+    func elements() async -> ElementTable? { nil }
+    func blocker(of id: Int, listed: UIElement) async -> String? { "elements cannot be checked here" }
 }
 
 let frameLongEdge = 1024.0
@@ -70,6 +76,9 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
     private let queue = DispatchQueue(label: "glide.capture")
     private let source = CGEventSource(stateID: .hidSystemState)
     private var lastSilentPress: (point: CGPoint, at: Date)?
+    private let reader = ElementReader()
+    /// The display area the element table was last read for; ids are refused once frames show another.
+    private var tableBounds = CGRect.zero
 
     var pointer: GlidePointer?
     var hold: Hold?
@@ -131,8 +140,7 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
     }
 
     private func focusedWindow(of pid: pid_t) -> AXUIElement? {
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.6)
+        guard let app = AXAccess.application(pid, timeout: 0.6) else { return nil }
         var window: CFTypeRef?
         guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &window) == .success,
               let w = window, CFGetTypeID(w) == AXUIElementGetTypeID()
@@ -177,16 +185,21 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
         guard let screen = screens.first(where: { $0.number == number && $0.allowed }) else {
             throw GlideError("there is no display \(number) that Glide can use")
         }
-        guard let window = focusedWindow(of: try await appPID(named: app)), let old = frame(of: window) else {
+        let pid = try await appPID(named: app)
+        guard let window = focusedWindow(of: pid), let old = frame(of: window) else {
             throw GlideError("that app has no window that can be moved")
         }
         let area = screen.info.bounds
         var size = CGSize(width: min(old.width, area.width * 0.95), height: min(old.height, area.height * 0.9))
         var origin = CGPoint(x: area.midX - size.width / 2, y: area.midY - size.height / 2)
-        guard let p = AXValueCreate(.cgPoint, &origin), let s = AXValueCreate(.cgSize, &size),
-              AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, p) == .success
-        else { throw GlideError("macOS would not move that window. If it is full screen, take it out of full screen first.") }
-        AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, s)
+        let moved = ElementReader.withEnhancedUIOff(pid: pid) { () -> Bool in
+            guard let p = AXValueCreate(.cgPoint, &origin), let s = AXValueCreate(.cgSize, &size),
+                  AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, p) == .success
+            else { return false }
+            AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, s)
+            return true
+        }
+        guard moved else { throw GlideError("macOS would not move that window. If it is full screen, take it out of full screen first.") }
         try await use(display: number)
     }
 
@@ -337,7 +350,8 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
         if let pid = app?.processIdentifier {
             var window: CFTypeRef?
             var title: CFTypeRef?
-            if AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute as CFString, &window) == .success,
+            if let root = AXAccess.application(pid, timeout: 0.6),
+               AXUIElementCopyAttributeValue(root, kAXFocusedWindowAttribute as CFString, &window) == .success,
                let w = window,
                AXUIElementCopyAttributeValue(w as! AXUIElement, kAXTitleAttribute as CFString, &title) == .success,
                let t = title as? String, !t.isEmpty {
@@ -355,6 +369,24 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
         let note = Displays.describe(screens, viewing: screens.first { $0.info.id == viewing }?.number ?? 0,
                                      pointer: CGEvent(source: nil)?.location ?? .zero, windows: Displays.windows())
         return line + "\n" + note
+    }
+
+    func elements() async -> ElementTable? {
+        guard AXIsProcessTrusted(), let app = await frontmost(), app.processIdentifier != getpid() else { return nil }
+        let (area, k) = lock.withLock { (bounds, scale) }
+        guard area != .zero else { return nil }
+        let table = reader.read(pid: app.processIdentifier, bounds: area, scale: k).table
+        lock.withLock { tableBounds = area }
+        return table
+    }
+
+    func blocker(of id: Int, listed: UIElement) async -> String? {
+        guard lock.withLock({ tableBounds == bounds && bounds != .zero }) else {
+            return "the frames now show another display than the list it came from"
+        }
+        if let reason = listed.staleReason(now: reader.reread(id: id)) { return reason }
+        guard let p = screenRect(x: listed.center.x, y: listed.center.y, width: 0, height: 0)?.origin else { return "no display is being shown" }
+        return reader.isCovered(id: id, at: p) ? "something else is on top of it" : nil
     }
 
     /// A rectangle in frame pixels as global screen points (top-left origin).
@@ -453,7 +485,9 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
         }
         if case let .window(goal, app) = action {
             let pid = try await appPID(named: app)
-            try await WindowControl.reach(goal, with: MacWindow(pid: pid, for: goal))
+            // Finding our own window is an Accessibility query on ourselves, so it runs on the main thread.
+            let window = pid == getpid() ? try await MainActor.run { try MacWindow(pid: pid, for: goal) } : try MacWindow(pid: pid, for: goal)
+            try await WindowControl.reach(goal, with: window)
             noteWindowChange(goal)
             await retarget()
             return
@@ -668,8 +702,8 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
                     }
                     return
                 }
-                if attempt % 5 == 4 {
-                    AXUIElementSetAttributeValue(AXUIElementCreateApplication(match.processIdentifier), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+                if attempt % 5 == 4, let root = AXAccess.application(match.processIdentifier, timeout: 0.6) {
+                    AXUIElementSetAttributeValue(root, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
                 }
             }
             try await pause(100)

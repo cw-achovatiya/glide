@@ -7,7 +7,7 @@ final class MCPServer {
     private(set) var port: UInt16 = 0
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "glide.mcp")
-    private let tools: Tools
+    let tools: Tools
     private var calls: [UUID: Task<Void, Never>] = [:]
 
     init(tools: Tools) { self.tools = tools }

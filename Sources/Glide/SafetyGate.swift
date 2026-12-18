@@ -182,13 +182,19 @@ final class SafetyGate {
         }
     }
 
-    func check(_ action: Action, ask: (String) async -> Bool) async throws {
+    /// `label`: what Glide itself read on the control being clicked (an element list entry or OCR text). It counts
+    /// as a button label when Accessibility finds nothing risky at that point, which it cannot in canvas and OCR-only apps.
+    func check(_ action: Action, label: String? = nil, ask: (String) async -> Bool) async throws {
         if lock.withLock({ halted }) { throw CancellationError() }
         switch action {
         case .click, .key: break
         default: return
         }
-        let target = await probe(action)
+        let probed = await probe(action)
+        var target = probed
+        if let label, RiskRules.risk(of: action, on: probed) == nil {
+            target = ActionTarget(app: probed?.app ?? "", role: "AXButton", names: [label])
+        }
         guard let risk = RiskRules.risk(of: action, on: target) else { return }
         if case let .key(_, times) = action, times > 1 {
             throw GlideError("a key that can \(risk.rawValue) must be pressed once per step")
@@ -201,7 +207,7 @@ final class SafetyGate {
         guard ok else {
             throw GlideError("The user declined. Do not do it, by this or any other route. Leave things as they are and say what is left.")
         }
-        guard await probe(action) == target else {
+        guard await probe(action) == probed else {
             throw GlideError("the screen changed while waiting for the user's answer, so the step did not run. Look again.")
         }
     }
@@ -215,18 +221,15 @@ enum AXProbe {
         switch action {
         case let .click(x, y, _, _, _):
             guard let p = desktop.screenRect(x: x, y: y, width: 0, height: 0)?.origin else { return nil }
-            let system = AXUIElementCreateSystemWide()
-            AXUIElementSetMessagingTimeout(system, 0.6)
-            guard AXUIElementCopyElementAtPosition(system, Float(p.x), Float(p.y), &element) == .success else { return nil }
+            element = AXAccess.element(at: p, timeout: 0.6)
+            guard element != nil else { return nil }
             var pid: pid_t = 0
             if let element, AXUIElementGetPid(element, &pid) == .success {
                 bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? bundle
             }
             element = element.map(control)
         case .key:
-            if let pid = app?.processIdentifier {
-                let root = AXUIElementCreateApplication(pid)
-                AXUIElementSetMessagingTimeout(root, 0.6)
+            if let pid = app?.processIdentifier, let root = AXAccess.application(pid, timeout: 0.6) {
                 element = value(root, kAXFocusedUIElementAttribute).map { $0 as! AXUIElement }
             }
         default:

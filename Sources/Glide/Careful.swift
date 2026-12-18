@@ -7,6 +7,22 @@ final class ActionLog {
     static let shared = ActionLog()
     private let lock = NSLock()
     private var entries: [[String: Any]] = []
+    /// Pictures and element-list lines handed to the model, to compare tasks with and without element control.
+    private var sent = (frames: 0, tableLines: 0)
+
+    func sent(frames: Int, tableLines: Int) {
+        lock.withLock {
+            sent.frames += frames
+            sent.tableLines += tableLines
+        }
+    }
+
+    func drainSent() -> (frames: Int, tableLines: Int) {
+        lock.withLock {
+            defer { sent = (0, 0) }
+            return sent
+        }
+    }
 
     func add(_ action: String, ok: Bool, since start: Date, note: String?) {
         var entry: [String: Any] = ["action": action, "ok": ok, "ms": Int(Date().timeIntervalSince(start) * 1000)]
@@ -103,6 +119,8 @@ final class CarefulDesktop: Desktop {
     func settle() async { await base.settle() }
     func context() async -> String { await base.context() }
     func use(display number: Int) async throws { try await base.use(display: number) }
+    func elements() async -> ElementTable? { await base.elements() }
+    func blocker(of id: Int, listed: UIElement) async -> String? { await base.blocker(of: id, listed: listed) }
 
     func perform(_ action: Action) async throws {
         let start = Date()

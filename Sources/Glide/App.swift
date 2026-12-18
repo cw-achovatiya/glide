@@ -124,6 +124,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var afterStop: String?
     /// The start of a request that broke off, waiting for the rest of it.
     private var unfinished: String?
+    /// Steps of the request being spoken that already ran; reset on each push-to-talk.
+    private var early = EarlyActions()
+    private var earlyRound = 0
+    /// Early steps run one after another, in the order they were said.
+    private var earlyChain: Task<Void, Never>?
+    /// Looks at an unchanged partial again once it has settled.
+    private var earlyTimer: Timer?
     private var dictating = false
     /// Dictated text is typed one utterance after another, in the order it was said.
     private var dictation: Task<Void, Never>?
@@ -589,7 +596,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ui.flash("Accessibility is on. Voice typing and Esc now work.", seconds: 4)
     }
 
-    @MainActor private func run(_ text: String, allowInstant: Bool = true) {
+    @MainActor private func run(_ text: String, allowInstant: Bool = true, alreadyInChat: Bool = false) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, let agent else {
             ui.restore(working: working)
@@ -622,9 +629,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if ComplexMode.suggest() == .complex { setComplex(true) }
         }
         // A request that fell through from a shortcut is already in the chat.
-        if allowInstant { ChatLog.shared.asked(text) }
+        if allowInstant, !alreadyInChat { ChatLog.shared.asked(text) }
         if allowInstant, !working, let command = Instant.match(text) {
-            if case .open(let app) = command { runNative(.open(target: app), otherwise: text) } else { runInstant(command, otherwise: text) }
+            switch command {
+            case .open(let target), .web(let target): runNative(.open(target: target), otherwise: text)
+            default: runInstant(command, otherwise: text)
+            }
             return
         }
         if allowInstant, !working, !ComplexMode.on, let action = NativeParser.parse(text) {
@@ -685,6 +695,93 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // MARK: Early steps while push-to-talk is held
+
+    @MainActor private var earlyAllowed: Bool {
+        Prefs.earlyActions && Power.saved.assistantActive() && !working && !stopping && !dictating && !ui.confirming && !hold.on
+    }
+
+    @MainActor private func heardPartial(_ partial: String) {
+        earlyTimer?.invalidate()
+        guard earlyAllowed else { return }
+        runEarly(early.hear(partial, at: Date()))
+        earlyTimer = Timer.scheduledTimer(withTimeInterval: EarlyActions.settle + 0.05, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.listening, self.earlyAllowed else { return }
+                self.runEarly(self.early.hear(partial, at: Date()))
+            }
+        }
+    }
+
+    @MainActor private func runEarly(_ indices: [Int]) {
+        let round = earlyRound
+        for i in indices {
+            let before = earlyChain
+            earlyChain = Task { @MainActor in
+                // Cancelling the last step in the chain reaches the one still running.
+                await withTaskCancellationHandler { await before?.value } onCancel: { before?.cancel() }
+                guard round == earlyRound else { return }
+                guard early.mayRun(i), earlyAllowed else { return early.mark(i, ok: false) }
+                if NSApp.isActive { NSApp.deactivate() }
+                let ok = await perform(early.steps[i].command)
+                if round == earlyRound { early.mark(i, ok: ok) }
+            }
+        }
+    }
+
+    @MainActor private func perform(_ command: InstantCommand) async -> Bool {
+        switch command {
+        case .open(let target), .web(let target):
+            return await NativeExecutor(system: LiveSystem(desktop: desktop)).run(.open(target: target)).ok
+        default:
+            do {
+                try await Instant.run(command, on: desktop)
+                return true
+            } catch {
+                VoiceLog.add("Early step failed: \(error.localizedDescription)")
+                return false
+            }
+        }
+    }
+
+    /// Esc or Stop while early steps are queued or running: the running one is cancelled and nothing more runs.
+    @MainActor private func cancelEarly() {
+        guard !early.steps.isEmpty, !early.cancelled else { return }
+        early.cancel()
+        earlyChain?.cancel()
+    }
+
+    /// Runs what is left of a request whose start already ran while it was spoken. False when nothing ran early.
+    @MainActor private func finishEarly(_ heard: String) async -> Bool {
+        earlyTimer?.invalidate()
+        defer {
+            early = EarlyActions()
+            earlyRound += 1
+        }
+        guard !early.steps.isEmpty else { return false }
+        if earlyAllowed { runEarly(early.finish(heard)) }
+        await earlyChain?.value
+        if early.cancelled {
+            ui.restore(working: working)
+            ui.flash("Stopped", seconds: 2)
+            stopStreamWhenIdle()
+            return true
+        }
+        guard early.ranAny else { return false }
+        ChatLog.shared.asked("(spoken) " + heard)
+        for step in early.steps where step.state == .done { ChatLog.shared.step(step.text) }
+        let rest = early.request(final: heard) { Instant.match($0) != nil || NativeParser.parse($0) != nil }
+        guard let rest else {
+            ui.restore(working: false)
+            ui.flash("Done", seconds: 2)
+            ChatLog.shared.ended(.replied("Done"))
+            stopStreamWhenIdle()
+            return true
+        }
+        run("(spoken) " + rest, alreadyInChat: true)
+        return true
+    }
+
     /// Does what this request has needed the last two times. If any step fails, the agent takes it from there.
     @MainActor private func replay(_ steps: [Routines.Step], otherwise text: String) {
         idleTimer?.invalidate()
@@ -717,6 +814,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor private func stopTask(by reason: String) {
+        cancelEarly()
         resumeAfterYield()
         if working, reason != "stuck" { NSSound(named: "Pop")?.play() }
         ui.cancelConfirm()
@@ -1079,10 +1177,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor in
                 let heard = await voice.finish()
                 resumeHandsFree()
+                let handled = heard.isEmpty ? false : await finishEarly(heard)
                 if heard.isEmpty {
                     ui.restore(working: working)
                     ui.flash(voice.whyNothing, seconds: voice.whyNothing.count > 40 ? 8 : 2)
-                } else {
+                } else if !handled {
                     run("(spoken) " + heard)
                 }
             }
@@ -1131,10 +1230,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         holdTimer = nil
         // Push-to-talk owns the microphone while the key is down.
         listener.stop()
+        early = EarlyActions()
+        earlyRound += 1
         do {
             try voice.start { [weak self] partial in
                 guard let self, self.listening else { return }
                 self.ui.showListening(partial)
+                self.heardPartial(partial)
             }
             listening = true
             ui.showListening("Listening")
@@ -1172,6 +1274,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                   event.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) != Int64(getpid())
             else { return }
             MainActor.assumeIsolated {
+                if !self.working { self.cancelEarly() }
                 // An Esc that answers a confirmation is a No, not a pause.
                 guard self.working, !ConfirmKeyCapture.owns(event) else { return }
                 // Paused: Esc ends the task. Acting: one Esc pauses it, and the bar shows that it did.

@@ -193,8 +193,7 @@ enum SilentPress {
 
     static func press(at point: CGPoint) -> Bool {
         guard let pid = owner(of: point) else { return false }
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.6)
+        guard let app = AXAccess.application(pid, timeout: 0.6) else { return false }
         var hit: AXUIElement?
         guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit) == .success else { return false }
         var element = hit
@@ -222,7 +221,7 @@ enum SilentPress {
     }
 
     /// The app owning the ordinary window at a point, or nil when a menu, popover or system surface is on top.
-    private static func owner(of point: CGPoint) -> pid_t? {
+    static func owner(of point: CGPoint) -> pid_t? {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return nil }
         for info in list {
             guard let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid != getpid(),

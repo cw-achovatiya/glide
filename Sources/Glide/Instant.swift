@@ -5,12 +5,15 @@ enum InstantCommand: Equatable {
     case scroll(dy: Double)
     case key(String)
     case open(String)
+    case window(WindowGoal)
+    /// A search results page, opened like any URL.
+    case web(String)
 
     /// Safe to run on overheard speech before anything has decided the words were meant for Glide.
     var needsNoCheck: Bool {
         switch self {
         case .scroll: return true
-        case .open: return false
+        case .open, .window, .web: return false
         case .key(let combo): return ["pagedown", "pageup", "ctrl+tab", "ctrl+shift+tab", "cmd+t", "cmd+r"].contains(combo)
         }
     }
@@ -58,7 +61,35 @@ enum Instant {
         "previous tab": .key("ctrl+shift+tab"), "go to the previous tab": .key("ctrl+shift+tab"),
         "new tab": .key("cmd+t"), "open a new tab": .key("cmd+t"),
         "reload the page": .key("cmd+r"), "refresh the page": .key("cmd+r"),
+        // "minimise this tab" is left to the model: a tab cannot be minimised, and guessing could close it.
+        "minimise this": .window(.minimized), "minimize this": .window(.minimized),
+        "minimise this window": .window(.minimized), "minimize this window": .window(.minimized),
+        "minimise the window": .window(.minimized), "minimize the window": .window(.minimized),
+        "minimise window": .window(.minimized), "minimize window": .window(.minimized),
+        "minimise it": .window(.minimized), "minimize it": .window(.minimized),
     ]
+
+    private static let searchSites: [String: String] = [
+        "youtube": "https://www.youtube.com/results?search_query=", "google": "https://www.google.com/search?q=",
+    ]
+
+    /// "search youtube for X", "search google for X" or "google X", with nothing else in the request.
+    /// "google X" that is an app's whole name ("google chrome") is not a search.
+    private static func search(_ words: [String], apps: () -> [String]) -> InstantCommand? {
+        var site: String, query: ArraySlice<String>
+        if words.count >= 4, words[0] == "search", words[2] == "for", let base = searchSites[words[1]] {
+            (site, query) = (base, words.dropFirst(3))
+        } else if words.count >= 2, words[0] == "google", let base = searchSites["google"], InstalledApps.match(words, in: apps()) == nil {
+            (site, query) = (base, words.dropFirst())
+        } else {
+            return nil
+        }
+        let joiners: Set<String> = ["and", "then", "also", "aur", "phir"]
+        guard query.count <= 8, !query.contains(where: joiners.contains),
+              let encoded = query.joined(separator: " ").addingPercentEncoding(withAllowedCharacters: .alphanumerics)
+        else { return nil }
+        return .web(site + encoded)
+    }
 
     static func match(_ text: String, apps: @autoclosure () -> [String] = InstalledApps.names) -> InstantCommand? {
         var words = text.lowercased()
@@ -71,7 +102,7 @@ enum Instant {
         if words.starts(with: ["can", "you"]) || words.starts(with: ["could", "you"]) { words.removeFirst(2) }
         if words.first == "please" { words.removeFirst() }
         if words.last == "please" { words.removeLast() }
-        if let command = commands[words.joined(separator: " ")] { return command }
+        if let command = commands[words.joined(separator: " ")] ?? search(words, apps: apps) { return command }
         guard words.first == "open", words.count >= 2, words.count <= 5 else { return nil }
         var name = Array(words.dropFirst())
         if name.first == "the" { name.removeFirst() }
@@ -79,15 +110,18 @@ enum Instant {
         return InstalledApps.match(name, in: apps()).map(InstantCommand.open)
     }
 
-    /// Keys and scrolling. `.open` runs through `NativeExecutor` instead.
+    /// Keys, scrolling and windows. `.open` and `.web` run through `NativeExecutor` instead.
     static func run(_ command: InstantCommand, on desktop: MacDesktop) async throws {
         if case .open = command { throw GlideError("open runs through NativeExecutor") }
+        if case .web = command { throw GlideError("web runs through NativeExecutor") }
         try await desktop.followPointer()
         // Taking a frame is also what makes the app in front the target for keys.
         _ = try await desktop.frame()
         switch command {
-        case .open:
+        case .open, .web:
             break
+        case .window(let goal):
+            try await desktop.perform(.window(goal, app: nil))
         case .key(let combo):
             try await desktop.perform(.key(combo, times: 1))
         case .scroll(let dy):

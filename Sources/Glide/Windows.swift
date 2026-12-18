@@ -86,11 +86,12 @@ struct MacWindow: WindowDriver {
     private let app: AXUIElement
     private let window: AXUIElement
     private let ownProcess: Bool
+    private let pid: pid_t
 
     init(pid: pid_t, for goal: WindowGoal) throws {
+        self.pid = pid
         ownProcess = pid == getpid()
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 3)
+        guard let app = AXAccess.application(pid, timeout: 3) else { throw GlideError("that window cannot be changed from here") }
         let all = Self.value(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
         // A minimised window can report itself as a dialog, so it counts regardless of subrole.
         let real = all.filter {
@@ -136,9 +137,11 @@ struct MacWindow: WindowDriver {
         let area = await screenArea()
         var origin = area.origin, size = area.size
         guard let position = AXValueCreate(.cgPoint, &origin), let extent = AXValueCreate(.cgSize, &size) else { return }
-        await ax {
-            AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, position)
-            AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, extent)
+        await ax { [pid] in
+            ElementReader.withEnhancedUIOff(pid: pid) {
+                AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, position)
+                AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, extent)
+            }
         }
     }
 
@@ -209,7 +212,9 @@ func runWindowEval() async -> Bool {
     // macOS can refuse activation while the user is busy in another app; Accessibility is allowed to insist.
     for _ in 0..<15 {
         NSApp.activate(ignoringOtherApps: true)
-        AXUIElementSetAttributeValue(AXUIElementCreateApplication(getpid()), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        if let own = AXAccess.application(getpid(), timeout: 3) {
+            AXUIElementSetAttributeValue(own, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        }
         try? await Task.sleep(nanoseconds: 500_000_000)
         if NSApp.isActive, window.isOnActiveSpace { break }
     }

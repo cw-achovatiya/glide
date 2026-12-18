@@ -53,6 +53,7 @@ final class Journal {
         }
         began = Date()
         _ = ActionLog.shared.drain()
+        _ = ActionLog.shared.drainSent()
         tokens = Tokens()
         steps = []
         errors = []
@@ -104,6 +105,9 @@ final class Journal {
         if !errors.isEmpty { e["errors"] = errors }
         let actions = ActionLog.shared.drain()
         if !actions.isEmpty { e["actions"] = actions }
+        let sent = ActionLog.shared.drainSent()
+        e["frames"] = sent.frames
+        e["table_lines"] = sent.tableLines
         guard var line = try? JSONSerialization.data(withJSONObject: e, options: [.sortedKeys]) else { return }
         line.append(0x0A)
         let fm = FileManager.default

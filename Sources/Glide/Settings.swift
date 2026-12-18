@@ -47,6 +47,17 @@ enum Prefs {
         get { bool("fastModelForSimple", default: true) }
         set { d.set(newValue, forKey: "fastModelForSimple") }
     }
+    /// Clear, reversible steps run while push-to-talk is still held; see `EarlyActions`.
+    static var earlyActions: Bool {
+        get { bool("earlyActions", default: true) }
+        set { d.set(newValue, forKey: "earlyActions") }
+    }
+    /// Frames go with a numbered element list, `act` can press by id or name, and results carry only list changes
+    /// when those say enough. Off is the screenshot-only behaviour, kept to compare the two.
+    static var elementControl: Bool {
+        get { bool("elementControl", default: true) }
+        set { d.set(newValue, forKey: "elementControl") }
+    }
     static var instructions: String {
         get { d.string(forKey: "instructions") ?? "" }
         set { d.set(newValue, forKey: "instructions") }

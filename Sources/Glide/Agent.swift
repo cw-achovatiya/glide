@@ -87,6 +87,17 @@ let systemPrompt = """
     sub-agent for a long side job. Only one of you should drive the screen at a time.
     """
 
+/// Added to the prompt while `Prefs.elementControl` is on.
+let elementPrompt = """
+
+
+    Frames from apps usually come with a numbered list of their elements. Act on elements by id, or by role and name for \
+    ones not on screen yet, rather than by x and y. After an act you may get only the list's changes instead of a frame; \
+    check the step worked from those, and call look when you need to see. Act at once on the steps that are already clear; \
+    do not wait to plan the whole task. Batch only as far ahead as you can predict, add expect to the steps whose result \
+    the next ones rely on, and when an act stops on a miss, replan from what it returned.
+    """
+
 /// One long-lived `claude` process. Requests go in as stream-json user messages, so the session stays warm
 /// and remembers the conversation; a message sent while it is working steers the running task.
 final class Agent {
@@ -103,7 +114,7 @@ final class Agent {
         // Test runs get no shell, files or web: they must not be able to touch the real Mac.
         [tier ?? fixedModel ?? (complex ? ComplexMode.model : Prefs.model), complex ? ComplexMode.effort : Prefs.effort,
          fixedModel != nil ? "" : complex ? ComplexMode.tools(adding: Prefs.tools) : Prefs.tools,
-         systemPrompt + (complex ? ComplexMode.prompt : "") + Prefs.promptAdditions,
+         systemPrompt + (Prefs.elementControl ? elementPrompt : "") + (complex ? ComplexMode.prompt : "") + Prefs.promptAdditions,
          fixedProvider?.rawValue ?? Prefs.provider, Prefs.customURL, Prefs.customModel, Providers.customToken]
     }
     private var provider = Provider.claude
@@ -176,18 +187,23 @@ final class Agent {
     private func deliver(_ text: String, written: (() -> Void)?, quick: Bool, since: Int? = nil) {
         let (started, session, helper) = queue.sync { (since ?? generation, resets, quick ? fastAgent(for: text) : nil) }
         if let helper { return helper.send(text, written: written) }
+        // `provider` is set only once the process starts, which is after this frame is taken.
+        let normalized = (fixedProvider ?? Provider(rawValue: Prefs.provider) ?? Providers.lastChoice) == .antigravity
         Task {
             var content: [[String: Any]] = []
             var note = ""
+            var lines = 0
             do {
-                let frame = try await desktop.frame()
-                content.append(["type": "image", "source": ["type": "base64", "media_type": "image/jpeg", "data": frame.base64EncodedString()]])
-                note = await desktop.context()
+                let shot = try await server.tools.screen(normalized: normalized)
+                content.append(["type": "image", "source": ["type": "base64", "media_type": "image/jpeg", "data": shot.frame.base64EncodedString()]])
+                note = shot.note
+                lines = shot.lines
             } catch {
                 note = "No frame available: \(error.localizedDescription)"
             }
             let frame = content
             let context = note
+            let tableLines = lines
             queue.async {
                 // A new conversation drops the request without a word; there is no task left to end.
                 guard self.resets == session else { return }
@@ -212,6 +228,7 @@ final class Agent {
                     self.pending += 1
                     if self.provider != .antigravity { self.unread += 1 }
                     self.journal?.request(text)
+                    ActionLog.shared.sent(frames: frame.count, tableLines: tableLines)
                 } catch {
                     self.emit(.failed(error.localizedDescription))
                 }

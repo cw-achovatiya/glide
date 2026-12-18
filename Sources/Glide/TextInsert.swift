@@ -37,13 +37,7 @@ enum TextInsert {
     }
 
     static func currentFocus() -> Focus? {
-        let system = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(system, 0.3)
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &value) == .success,
-              let value, CFGetTypeID(value) == AXUIElementGetTypeID()
-        else { return nil }
-        let element = value as! AXUIElement
+        guard let element = AXAccess.focusedElement(timeout: 0.3) else { return nil }
         func string(_ name: String) -> String? {
             var v: CFTypeRef?
             AXUIElementCopyAttributeValue(element, name as CFString, &v)
