@@ -244,6 +244,7 @@ final class Gate {
             "--setting-sources=", "--disable-slash-commands", "--effort=low", "--model=\(provider == .custom ? Prefs.customModel : "sonnet")",
             "--system-prompt-file=\(prompt.path)",
         ]
+        p.arguments! += Providers.signInArguments(provider)
         p.currentDirectoryURL = provider == .antigravity ? URL(fileURLWithPath: ACP.workspace) : dir
         var env = Providers.environment(for: command, provider: provider)
         if provider == .custom {

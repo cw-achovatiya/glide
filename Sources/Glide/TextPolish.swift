@@ -45,6 +45,7 @@ final class TextPolish: @unchecked Sendable {
             "--disable-slash-commands", "--effort=low", "--model=\(provider == .custom ? Prefs.customModel : "haiku")",
             "--system-prompt", Self.prompt(cleanup: cleanup),
         ]
+        p.arguments! += Providers.signInArguments(provider)
         p.currentDirectoryURL = Journal.home
         var env = Providers.environment(for: command, provider: provider)
         if provider == .custom {

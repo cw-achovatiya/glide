@@ -168,10 +168,32 @@ enum Providers {
         for key in ["HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "CLAUDE_CONFIG_DIR"] {
             env[key] = parent[key] ?? loginEnvironment[key]
         }
+        if provider == .claude { env.merge(userSignIn(parent.merging(loginEnvironment) { own, _ in own }).env) { $1 } }
         let own = (path as NSString).deletingLastPathComponent
         env["PATH"] = [own, "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", loginPath]
             .filter { !$0.isEmpty }.joined(separator: ":")
         return env
+    }
+
+    /// How the user signs in to Claude, when they set it up in Claude Code's settings file. Glide skips that
+    /// file so their hooks and permissions stay out, which would skip the sign-in too.
+    static func signIn(fromSettings data: Data) -> (env: [String: String], arguments: [String]) {
+        guard let settings = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return ([:], []) }
+        let env = (settings["env"] as? [String: String] ?? [:]).filter { passesThrough($0.key, custom: false) }
+        let helpers = settings.filter { ["apiKeyHelper", "awsAuthRefresh", "awsCredentialExport"].contains($0.key) }
+        guard !helpers.isEmpty, let json = try? JSONSerialization.data(withJSONObject: helpers) else { return (env, []) }
+        return (env, ["--settings", String(decoding: json, as: UTF8.self)])
+    }
+
+    static func userSignIn(_ environment: [String: String] = ProcessInfo.processInfo.environment) -> (env: [String: String], arguments: [String]) {
+        let folder = environment["CLAUDE_CONFIG_DIR"] ?? "\(NSHomeDirectory())/.claude"
+        guard let data = FileManager.default.contents(atPath: "\(folder)/settings.json") else { return ([:], []) }
+        return signIn(fromSettings: data)
+    }
+
+    /// Extra arguments every claude process needs to sign in the way the user does.
+    static func signInArguments(_ provider: Provider) -> [String] {
+        provider == .claude ? userSignIn(loginEnvironment.merging(ProcessInfo.processInfo.environment) { $1 }).arguments : []
     }
 
     /// The claude CLI sent to the custom server. A token is always set: without one claude would send the

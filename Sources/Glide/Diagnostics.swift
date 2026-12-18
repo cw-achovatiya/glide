@@ -56,7 +56,10 @@ enum Diagnostics {
         defer { try? files.removeItem(at: dir) }
         // The sample comes first: a frozen app is usually force quit within seconds.
         run("/usr/bin/sample", ["\(getpid())", "3", "-file", dir.appendingPathComponent("sample.txt").path])
-        let info = "Reason: \(reason)\n\(glideVersion)\nmacOS \(ProcessInfo.processInfo.operatingSystemVersionString)\nHands-free: \(Prefs.handsFree)\n"
+        // Names only, never a key.
+        let signIn = Providers.userSignIn()
+        let fromSettings = signIn.env.keys.sorted() + (signIn.arguments.isEmpty ? [] : ["key helper"])
+        let info = "Reason: \(reason)\n\(glideVersion)\nmacOS \(ProcessInfo.processInfo.operatingSystemVersionString)\nHands-free: \(Prefs.handsFree)\nAI: \(Prefs.provider)\nSign-in from Claude settings: \(fromSettings.joined(separator: ", "))\n"
         try? info.write(to: dir.appendingPathComponent("info.txt"), atomically: true, encoding: .utf8)
         try? files.copyItem(at: glide.appendingPathComponent("voice.log"), to: dir.appendingPathComponent("voice.log"))
         for crash in crashes(since: Date().addingTimeInterval(-7 * 86_400)) {

@@ -451,6 +451,7 @@ final class Agent {
             "--permission-mode=auto", "--permission-prompts=none",
             "--effort=\(current[1])", "--model=\(provider == .custom ? current[6] : current[0])", "--system-prompt-file=\(prompt.path)",
         ]
+        p.arguments! += Providers.signInArguments(provider)
         if provider != .antigravity, complex {
             p.arguments! += ComplexMode.folders.flatMap { ["--add-dir", $0] }
             if provider == .claude, ComplexMode.model != Prefs.model { p.arguments!.append("--fallback-model=\(Prefs.model)") }

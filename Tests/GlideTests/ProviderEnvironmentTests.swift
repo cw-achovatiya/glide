@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import Glide
 
@@ -17,4 +18,12 @@ struct ProviderEnvironmentTests {
         #expect(Providers.passesThrough("NODE_EXTRA_CA_CERTS", custom: true))
         #expect(!Providers.passesThrough("SECRET_TOKEN", custom: false))
     }
+}
+
+@Test func signInIsReadFromClaudeSettingsAndNothingElse() {
+    let settings = #"{"apiKeyHelper":"get-key","hooks":{},"permissions":{},"env":{"ANTHROPIC_API_KEY":"k","EDITOR":"vim"}}"#
+    let signIn = Providers.signIn(fromSettings: Data(settings.utf8))
+    #expect(signIn.env == ["ANTHROPIC_API_KEY": "k"])
+    #expect(signIn.arguments == ["--settings", #"{"apiKeyHelper":"get-key"}"#])
+    #expect(Providers.signIn(fromSettings: Data("{}".utf8)).arguments.isEmpty)
 }
