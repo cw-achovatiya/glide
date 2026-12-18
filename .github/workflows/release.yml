@@ -56,4 +56,5 @@ jobs:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
           gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --title "Glide $VERSION" --generate-notes \
-            --notes "macOS 14 or later, with Claude Code installed and signed in. Unzip, move Glide to Applications, then right-click it and choose Open. This build is not notarised by Apple. SHA256SUMS.txt holds the checksum of the zip."
+            --notes "macOS 14 or later, with Claude Code installed and signed in. Install from Terminal: curl -fsSL https://raw.githubusercontent.com/cw-achovatiya/glide/work/scripts/install.sh | sh
+Or unzip it yourself: Glide is not notarised by Apple, so open it, click Done, then use System Settings > Privacy & Security > Open Anyway. SHA256SUMS.txt holds the checksum of the zip."

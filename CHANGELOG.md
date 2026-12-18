@@ -15,6 +15,7 @@ Next version: 2.0.
 ### Added
 
 - MIT licence.
+- `scripts/install.sh`, a one-line installer, and correct steps for opening a downloaded copy.
 - Contributing, security, support and conduct guides, issue and pull request templates, and tests on pull requests.
 - `scripts/fetch-latest.sh`, which keeps the newest release zip on your Mac.
 

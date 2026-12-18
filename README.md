@@ -25,12 +25,23 @@ Glide is a menu bar app for macOS that does things on your Mac when you ask. Hol
 
 ## Download
 
-1. Open the [latest release](https://github.com/cw-achovatiya/glide/releases/latest) and download the zip.
-2. Unzip it and move **Glide** to your **Applications** folder.
-3. The first time, right-click Glide and choose **Open**. The build is not notarised by Apple, so macOS asks first. You can also use System Settings > Privacy & Security > Open Anyway.
-4. Install [Claude Code](https://claude.com/claude-code) and sign in, if you have not already.
+Open **Terminal**, paste this line and press Return:
 
-Each release also has `SHA256SUMS.txt`, so you can check the zip.
+```sh
+curl -fsSL https://raw.githubusercontent.com/cw-achovatiya/glide/work/scripts/install.sh | sh
+```
+
+It downloads the latest release, checks it against its checksum, puts Glide in Applications and opens it. Then install [Claude Code](https://claude.com/claude-code) and sign in, if you have not already.
+
+Glide is not notarised by Apple. Installing this way skips Apple's malware check, so install it only if you trust this project. [Read the script](scripts/install.sh) first if you like.
+
+### Or download it yourself
+
+1. Get the zip from the [latest release](https://github.com/cw-achovatiya/glide/releases/latest), unzip it and move **Glide** to **Applications**.
+2. Open Glide. macOS says it could not verify it. Click **Done**, not Move to Bin.
+3. Open **System Settings > Privacy & Security**, scroll down and click **Open Anyway** next to Glide.
+
+Each release has `SHA256SUMS.txt`, so you can check the zip.
 
 ### Requirements
 
