@@ -3,14 +3,16 @@
 set -eu
 cd "$(dirname "$0")"
 count=$(git rev-list --count HEAD 2>/dev/null || echo 1)
-# With GLIDE_PACKAGE=<zip> the app is zipped there instead of installed, as the release workflow does.
+# With GLIDE_PACKAGE=<folder> the app is zipped into that folder, with its checksum, instead of installed.
 package=${GLIDE_PACKAGE:-}
+# VERSION holds major.minor; the commit count is the patch number.
+version="$(cat VERSION).$count"
 # Everything that ends up in the app. A release build takes over a minute even with nothing to do.
 fingerprint() {
   {
     echo "$PWD $count"
     swift --version 2>&1
-    find Package.swift Package.resolved build.sh Sources Resources -type f ! -name .DS_Store | LC_ALL=C sort |
+    find Package.swift Package.resolved build.sh VERSION THIRD_PARTY_NOTICES.md Sources Resources -type f ! -name .DS_Store | LC_ALL=C sort |
       while IFS= read -r file; do echo "$file"; shasum <"$file"; done
   } | shasum | cut -c1-40
 }
@@ -39,6 +41,14 @@ cp Resources/AppIcon.icns "$app/Contents/Resources/"
 for bundle in "$products"/*.bundle; do
   [ -e "$bundle" ] && cp -R "$bundle" "$app/Contents/Resources/"
 done
+# Their licences ask to travel with every copy.
+mkdir -p "$app/Contents/Resources/Licenses"
+cp THIRD_PARTY_NOTICES.md "$app/Contents/Resources/Licenses/"
+for dependency in .build/checkouts/*; do
+  for licence in "$dependency"/LICENSE* "$dependency"/NOTICE*; do
+    [ -f "$licence" ] && cp "$licence" "$app/Contents/Resources/Licenses/$(basename "$dependency")-$(basename "$licence")"
+  done
+done
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -60,15 +70,25 @@ PLIST
 # Where the daily self-improvement finds this project. A downloaded copy has no project.
 [ -n "$package" ] || /usr/libexec/PlistBuddy -c "Add :GlideSource string $PWD" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $count" "$app/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string ${GLIDE_VERSION:-1.$count}" "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $version" "$app/Contents/Info.plist"
 # Left out when a source file changed during the build, so the next run builds again.
 [ "$(fingerprint)" != "$stamp" ] || /usr/libexec/PlistBuddy -c "Add :GlideBuildStamp string $stamp" "$app/Contents/Info.plist"
 # A requirement on the identifier, not the binary hash, so macOS keeps Glide's permissions across rebuilds.
 codesign --force --sign - -r='designated => identifier "dev.glide.app"' "$app"
 if [ -n "$package" ]; then
-  ditto -c -k --keepParent "$app" "$package"
+  case $(lipo -archs "$app/Contents/MacOS/Glide") in
+    *" "*) arch=universal ;;
+    *) arch=$(lipo -archs "$app/Contents/MacOS/Glide") ;;
+  esac
+  zip="Glide-$version-macos-$arch.zip"
+  mkdir -p "$package"
+  # Only our own earlier zips, so a release never picks up an old one.
+  rm -f "$package"/Glide-*.zip
+  # Without these the zip carries macOS "._" files that show up as junk elsewhere.
+  ditto -c -k --norsrc --noextattr --keepParent "$app" "$package/$zip"
+  (cd "$package" && shasum -a 256 "$zip" >SHA256SUMS.txt)
   rm -rf "$app"
-  echo "Packaged $package"
+  echo "Packaged $package/$zip"
   exit 0
 fi
 if pgrep -x Glide >/dev/null; then

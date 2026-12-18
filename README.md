@@ -1,30 +1,81 @@
+<div align="center">
+
+<img src="docs/images/icon.png" width="128" height="128" alt="Glide app icon">
+
 # Glide
+
+**Ask your Mac to do something, and watch it happen.**
+
+[![Latest release](https://img.shields.io/github/v/release/cw-achovatiya/glide?label=release)](https://github.com/cw-achovatiya/glide/releases/latest)
+[![Release workflow](https://github.com/cw-achovatiya/glide/actions/workflows/release.yml/badge.svg)](https://github.com/cw-achovatiya/glide/actions/workflows/release.yml)
+![macOS 14+](https://img.shields.io/badge/macOS-14%2B-000000?logo=apple)
+![Swift 6](https://img.shields.io/badge/Swift-6-F05138?logo=swift&logoColor=white)
+
+[Download](#download) · [What it can do](#what-it-can-do) · [Privacy](#what-leaves-your-mac) · [Build from source](#build-and-install)
+
+</div>
+
+---
 
 Glide is a menu bar app for macOS that does things on your Mac when you ask. Hold ⌥Space to talk or tap it to type (you can change the shortcut). Glide looks at your screen, then clicks and types for you. It uses Claude, through the Claude Code command line tool, to decide what to do. Press Esc twice to stop it.
 
-## Requirements
-
-- macOS 14 or later
-- [Claude Code](https://claude.com/claude-code), installed and signed in. Glide looks for `claude` in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` and `~/.claude/local`
-- Swift 6 to build it
+<p align="center">
+  <img src="docs/images/pill-working.png" width="500" alt="Glide's status bar while it works: 'Opening the message', with Pause and Stop buttons">
+</p>
 
 ## Download
 
-Get the zip from the repository's Releases page, unzip it and move Glide to Applications. The build is not notarised by Apple, so the first time right-click Glide and choose Open (or use System Settings > Privacy & Security > Open Anyway).
+1. Open the [latest release](https://github.com/cw-achovatiya/glide/releases/latest) and download the zip.
+2. Unzip it and move **Glide** to your **Applications** folder.
+3. The first time, right-click Glide and choose **Open**. The build is not notarised by Apple, so macOS asks first. You can also use System Settings > Privacy & Security > Open Anyway.
+4. Install [Claude Code](https://claude.com/claude-code) and sign in, if you have not already.
 
-To publish a release, push a version tag. GitHub Actions tests, builds and attaches the zip:
+Each release also has `SHA256SUMS.txt`, so you can check the zip.
 
-```sh
-git tag v2.0 && git push origin v2.0
+### Requirements
+
+- macOS 14 or later
+- [Claude Code](https://claude.com/claude-code), installed and signed in. Glide looks for `claude` in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` and `~/.claude/local`
+- Swift 6, only if you build it yourself
+
+## What it can do
+
+| You do | What happens |
+|---|---|
+| Hold **⌥Space** and speak | Glide hears your request and does it on screen |
+| Tap **⌥Space** and type | Same, without talking |
+| Hold **right ⌥** and speak | Voice typing: Glide types what you say and nothing else. Double-tap to keep it on. The key can be changed |
+| Press **Esc** | Pauses Glide. Press Esc again to stop |
+| Turn on **Hands-free** (Settings > Voice) | Just talk. Glide acts when you speak to it and ignores the rest. Say "that's all Glide" to turn it off |
+| Switch the chat to **Complex** | For long jobs: a stronger model, file access, and you can guide it as it works |
+
+Things you could ask:
+
+- "Open Chrome and search for the weather in Surat"
+- "Reply to the last email saying I'll join at four"
+- "Find 25 leads for our product on LinkedIn and skip anyone already in leads.csv in my Downloads" (Complex mode)
+
+Glide can also answer out loud when you ask by voice (Settings > Voice > Answer out loud). Add standing instructions in Settings > General > Always keep in mind, for example "my browser is Chrome".
+
+<p align="center">
+  <img src="docs/images/chat.png" width="280" alt="Quick chat: Glide opens Chrome, searches and replies with the weather, then starts on an email reply">
+  &nbsp;&nbsp;
+  <img src="docs/images/chat-complex.png" width="266" alt="Complex mode: Glide reports progress on a longer job while it works">
+</p>
+<p align="center"><sub>Sample conversations. Left: a quick task. Right: a long job in Complex mode.</sub></p>
+
+## How it works
+
+```mermaid
+flowchart LR
+    A["You ask<br/>(voice or text)"] --> B["Glide looks at<br/>your screen"]
+    B --> C["Claude decides<br/>the next step"]
+    C --> D["Glide clicks<br/>and types"]
+    D -->|"not done yet"| B
+    D -->|"done"| E["Glide replies"]
 ```
 
-## Build and install
-
-```sh
-./build.sh
-```
-
-This builds Glide, quits a running copy, replaces `/Applications/Glide.app` and opens it. Keep this folder where it is: the optional learning feature runs `improve.py` from here.
+Glide sends your request, a picture of the screen and a list of what is on it to Claude through Claude Code. Claude picks the next step. Glide does it, looks again, and repeats until the task is done. Settings > Brain can also switch to Antigravity or a custom Anthropic-compatible server.
 
 ## Permissions
 
@@ -39,7 +90,13 @@ On first launch Glide opens Settings > Permissions, which also shows whether Cla
 
 ## What Glide is allowed to do
 
-On a new install, running terminal commands and editing files is off (Settings > Brain), and so are learning from your tasks and letting Glide change its own code (Settings > Learning). Web search and helper agents are on. Glide is instructed to ask before it pays for anything.
+On a new install:
+
+- **Off:** running terminal commands and editing files (Settings > Brain).
+- **Off:** learning from your tasks and letting Glide change its own code (Settings > Learning).
+- **On:** web search and helper agents.
+
+Glide is instructed to ask before it pays for anything.
 
 ## What leaves your Mac
 
@@ -77,3 +134,40 @@ defaults delete dev.glide.app
 ```
 
 If you turned on "Open Glide when I log in", turn it off first. You can remove Glide's permissions in System Settings > Privacy & Security.
+
+## Build and install
+
+```sh
+./build.sh
+```
+
+This builds Glide, quits a running copy, replaces `/Applications/Glide.app` and opens it. Keep this folder where it is: the optional learning feature runs `improve.py` from here.
+
+## Releases
+
+Every push to `work` is tested, built and released by GitHub Actions. If no Mac is free, a run every three hours picks it up. Versions are `major.minor.patch`: `VERSION` holds the first two, and the patch is the commit count. Each release has the zip and `SHA256SUMS.txt`.
+
+To keep the newest zip in `~/Glide-latest` on your Mac, run once:
+
+```sh
+./scripts/fetch-latest.sh --schedule
+```
+
+To publish without waiting for GitHub, from a clean checkout so uncommitted edits are not shipped. Push the commit first:
+
+```sh
+git push
+GLIDE_PACKAGE="$PWD/dist" ./build.sh
+gh release create "v$(cat VERSION).$(git rev-list --count HEAD)" dist/* --target "$(git rev-parse HEAD)" --generate-notes
+```
+
+## More
+
+- [Contributing](CONTRIBUTING.md): how to report a bug, suggest a change or send a pull request
+- [Security](SECURITY.md): how to report a security problem privately
+- [Changelog](CHANGELOG.md): what changed in each version
+- [Third-party notices](THIRD_PARTY_NOTICES.md): open source code Glide uses
+
+## Licence
+
+[MIT](LICENSE)

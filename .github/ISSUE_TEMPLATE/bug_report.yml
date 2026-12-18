@@ -1,0 +1,68 @@
+name: Bug report
+description: Glide did something wrong, froze or crashed.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. For a security problem, do not use this form: see SECURITY.md.
+        Screenshots and reports can show private things on your screen. Check them before you attach them.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you asked Glide to do, what it did, and what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Safari
+        2. Hold ⌥Space and say "open a new tab"
+        3. Glide clicks the wrong button
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind of problem
+      options:
+        - Wrong action or answer
+        - Freeze or hang
+        - Crash
+        - Voice or microphone
+        - Settings, menu or windows
+        - Install or permissions
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Glide version
+      placeholder: "1.56"
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and Mac
+      placeholder: macOS 26.1, Apple silicon
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Problem report
+      description: For a freeze or crash, use the menu's Report a problem and attach the file from ~/.glide/reports here.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I am on the latest release.
+          required: true
+        - label: Claude Code is installed and signed in, and the menu shows no missing permission.
+          required: true

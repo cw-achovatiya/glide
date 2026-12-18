@@ -2,13 +2,44 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    branches: [work]
+  # A macOS runner can be unavailable, so a missed release is picked up later.
+  schedule:
+    - cron: "17 */3 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  # Never cancel a publish halfway: it would leave a half-uploaded draft.
+  cancel-in-progress: false
+
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      needed: ${{ steps.version.outputs.needed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(cat VERSION).$(git rev-list --count HEAD)"
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          if gh release view "v$version" >/dev/null 2>&1; then echo needed=false; else echo needed=true; fi >>"$GITHUB_OUTPUT"
+
   release:
+    needs: check
+    if: needs.check.outputs.needed == 'true'
     runs-on: macos-26
     timeout-minutes: 45
     steps:
@@ -17,11 +48,12 @@ jobs:
           fetch-depth: 0
       - name: Test
         run: swift test
-      - name: Build the app
-        run: GLIDE_PACKAGE="$PWD/Glide-${GITHUB_REF_NAME#v}.zip" GLIDE_VERSION="${GITHUB_REF_NAME#v}" ./build.sh
+      - name: Package
+        run: GLIDE_PACKAGE="$PWD/dist" ./build.sh
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
         run: |
-          gh release create "$GITHUB_REF_NAME" Glide-*.zip --title "Glide ${GITHUB_REF_NAME#v}" --generate-notes \
-            --notes "Unzip, move Glide to Applications, then right-click it and choose Open. This build is not notarised by Apple."
+          gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --title "Glide $VERSION" --generate-notes \
+            --notes "macOS 14 or later, with Claude Code installed and signed in. Unzip, move Glide to Applications, then right-click it and choose Open. This build is not notarised by Apple. SHA256SUMS.txt holds the checksum of the zip."
