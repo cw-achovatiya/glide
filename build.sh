@@ -12,6 +12,7 @@ fingerprint() {
   {
     echo "$PWD $count"
     swift --version 2>&1
+    cat updates.pub 2>/dev/null || true
     find Package.swift Package.resolved build.sh VERSION THIRD_PARTY_NOTICES.md Sources Resources -type f ! -name .DS_Store | LC_ALL=C sort |
       while IFS= read -r file; do echo "$file"; shasum <"$file"; done
   } | shasum | cut -c1-40
@@ -69,6 +70,16 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 PLIST
 # Where the daily self-improvement finds this project. A downloaded copy has no project.
 [ -n "$package" ] || /usr/libexec/PlistBuddy -c "Add :GlideSource string $PWD" "$app/Contents/Info.plist"
+# The in-app updater accepts only releases signed by this key's private half; without the file it stays off.
+if [ -f updates.pub ]; then
+  key=$(tr -d ' \n\r\t' <updates.pub)
+  if [ "${#key}" != 44 ] || [ -n "$(printf %s "$key" | tr -d 'A-Za-z0-9+/=')" ] ||
+    [ "$(printf %s "$key" | base64 -D 2>/dev/null | wc -c | tr -d ' ')" != 32 ]; then
+    echo "updates.pub must hold a base64 Ed25519 public key." >&2
+    exit 1
+  fi
+  /usr/libexec/PlistBuddy -c "Add :GlideUpdateKey string $key" "$app/Contents/Info.plist"
+fi
 /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $count" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $version" "$app/Contents/Info.plist"
 # Left out when a source file changed during the build, so the next run builds again.
@@ -83,12 +94,20 @@ if [ -n "$package" ]; then
   zip="Glide-$version-macos-$arch.zip"
   mkdir -p "$package"
   # Only our own earlier zips, so a release never picks up an old one.
-  rm -f "$package"/Glide-*.zip
+  rm -f "$package"/Glide-*.zip "$package"/Glide-*.dmg
   # Without these the zip carries macOS "._" files that show up as junk elsewhere.
   ditto -c -k --norsrc --noextattr --keepParent "$app" "$package/$zip"
-  (cd "$package" && shasum -a 256 "$zip" >SHA256SUMS.txt)
+  # The disk image shows the app beside a shortcut to Applications, to drag it across.
+  dmg="${zip%.zip}.dmg"
+  image=$(mktemp -d)
+  ditto --norsrc --noextattr "$app" "$image/Glide.app"
+  ln -s /Applications "$image/Applications"
+  hdiutil create -quiet -volname Glide -srcfolder "$image" -format UDZO "$package/$dmg"
+  rm -rf "$image"
+  # The zip stays first: the installer and the fetch script read that line.
+  (cd "$package" && shasum -a 256 "$zip" "$dmg" >SHA256SUMS.txt)
   rm -rf "$app"
-  echo "Packaged $package/$zip"
+  echo "Packaged $package/$zip and $dmg"
   exit 0
 fi
 if pgrep -x Glide >/dev/null; then

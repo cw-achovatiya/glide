@@ -8,9 +8,14 @@ Next version: 2.0.
 
 ### Changed
 
-- Releases are built and published automatically on every push to `work`, with a SHA-256 checksum.
+- Releases are built, signed and published to this private repository by a workflow run by hand, with a SHA-256 checksum. Downloading and updating need a GitHub account with access: Glide reads releases as your gh sign-in, or with a token pasted once in Settings, kept in the Keychain.
 - The app carries the licences of the open source code it uses.
 - The README is rewritten, with screenshots and a diagram.
+- Complex mode is gone: every task gets its progress updates and can be guided as it works. File access is its own setting, kept on for anyone who used Complex mode.
+- One conversation for everything: push-to-talk, hands-free and typed requests all show in the same chat. Opening Chat only shows it, docked at the side.
+- The chat has a model picker; changing the model starts fresh with a short summary of the chat.
+- Long tasks are no longer cut off: time and step limits count from Glide's last progress update, not from the start, and a task that stops part way keeps its steps for "continue".
+- A follow-up like "go ahead" stays with the model that knows the task, and a dropped connection is retried once.
 
 ### Added
 
@@ -18,6 +23,11 @@ Next version: 2.0.
 - `scripts/install.sh`, a one-line installer, and correct steps for opening a downloaded copy.
 - Contributing, security, support and conduct guides, issue and pull request templates, and tests on pull requests.
 - `scripts/fetch-latest.sh`, which keeps the newest release zip on your Mac.
+- Saved tasks: name a request in Settings > General, then run it from the menu bar or by saying "run" and its name. The model does it fresh each time, and it is checked exactly like typing its words, so the name never permits a send, post or delete, and hands-free still permits none.
+- Words to know (Settings > Voice): names and Hinglish words passed to Apple's recogniser, Whisper and Parakeet.
+- The Mac and its display stay awake while a task runs, except while it waits for your answer or is paused.
+- Don't interrupt: while a task runs, using the Mac no longer pauses it and hands-free hears only stop words. Esc and every safety question work as before. Switch it from the menu, by voice or with ⌃⌥D (changeable in Settings); it turns off when the task ends.
+- Apps Glide must never touch (Settings > AI): no step, no reading and no picture of them. Their windows are left out of screen capture, the marked area and the pointer ring; Glide refuses when it cannot check.
 
 ## [1.56] - 2026-12-18
 
