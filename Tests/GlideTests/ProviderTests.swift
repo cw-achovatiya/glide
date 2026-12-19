@@ -44,7 +44,21 @@ struct ACPTranslationTests {
         let block = ((event?["message"] as? [String: Any])?["content"] as? [[String: Any]])?.first
         #expect(block?["is_error"] as? Bool == true)
         #expect(block?["content"] as? String == "Nothing was typed")
-        #expect(ACP.event(["sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed"]) == nil)
+        let done = ACP.event(["sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed"])
+        let doneBlock = ((done?["message"] as? [String: Any])?["content"] as? [[String: Any]])?.first
+        #expect(doneBlock?["is_error"] as? Bool == false)
+        #expect(doneBlock?["tool_use_id"] as? String == "c1")
+        #expect(ACP.event(["sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "in_progress"]) == nil)
+    }
+
+    @Test func thoughtsAndPlansBecomeLiveActivity() throws {
+        let thought = try #require(ACP.event(["sessionUpdate": "agent_thought_chunk", "content": ["type": "text", "text": "Mail is open"]]))
+        #expect(Activity.delta(thought) == .thinking("Mail is open"))
+        #expect(ACP.event(["sessionUpdate": "agent_thought_chunk", "content": ["type": "text", "text": ""]]) == nil)
+        let plan = ACP.event(["sessionUpdate": "plan", "entries": [["content": "Open Mail", "status": "completed"],
+                                                                     ["content": "Reply to Sam", "status": "pending"], ["content": ""]]])
+        #expect(plan?["subtype"] as? String == "plan")
+        #expect(plan?["entries"] as? [String] == ["✓ Open Mail", "Reply to Sam"])
     }
 
     @Test func promptResultsCarryTextUsageAndFailures() {

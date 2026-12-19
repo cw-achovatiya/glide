@@ -105,6 +105,15 @@ final class SpeechAudio {
         return said.isEmpty || ["thank you", "thanks for watching", "you", "bye"].contains(said)
     }
 
+    /// Whisper given the word list as a prompt sometimes writes the list back out of silence: nothing but listed
+    /// words, at least two of them. One listed word on its own is kept, since a name can be all someone says.
+    static func repeatsPrompt(_ text: String, words list: [String]) -> Bool {
+        let said = EchoFilter.words(text)
+        let entries = list.map { EchoFilter.words($0) }.filter { !$0.isEmpty }
+        guard !said.isEmpty, Set(said).isSubset(of: Set(entries.flatMap { $0 })) else { return false }
+        return entries.filter { entry in entry.allSatisfy(said.contains) }.count >= 2
+    }
+
     /// A model's output without the markers it uses for non-speech.
     static func clean(_ text: String) -> String {
         text.replacingOccurrences(of: #"\[[^\]]*\]|<\|[^|]*\|>|\((?:music|silence|inaudible|applause|laughter)\)"#,

@@ -49,6 +49,8 @@ struct ConversationTests {
         activity.heard(at: t)
         #expect(activity.isTalking(at: t + 1))
         #expect(!activity.isTalking(at: t + 2))
+        #expect(activity.heard(within: 60, of: t + 59))
+        #expect(!activity.heard(within: 60, of: t + 61))
     }
 
     @Test(arguments: [("return", true), ("cmd+return", true), ("enter", true), ("shift+return", false), ("cmd+t", false)])

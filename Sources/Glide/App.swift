@@ -56,13 +56,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var popover: NSPopover?
     private var chat: ChatWindow?
     private var settings: SettingsWindow?
+    private var guide: GuideWindow?
     private var hotKey: EventHotKeyRef?
     private var actionKeys: [GlideAction: EventHotKeyRef] = [:]
     private var pauseTimer: Timer?
     private var holdTimer: Timer?
     private var releaseTimer: Timer?
     private var stopTimer: Timer?
-    private var suggestedComplex = false
     private var releasedByWatchdog = false
     private var listening = false {
         didSet {
@@ -77,12 +77,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var working = false {
         didSet {
             if working != oldValue, statusItem != nil, listener != nil { MainActor.assumeIsolated { updateIcon() } }
+            MainActor.assumeIsolated { ChatLog.shared.stoppable = working }
+            // Every end of a task, stopped, failed, finished or a new chat, comes through here.
+            MainActor.assumeIsolated {
+                updateAwake()
+                if oldValue, !working { calm.on = false }
+            }
             // Tells the self-improver not to restart Glide in the middle of a task.
             let marker = Journal.home.appendingPathComponent("busy")
             if working {
                 FileManager.default.createFile(atPath: marker.path, contents: nil)
             } else {
                 try? FileManager.default.removeItem(at: marker)
+            }
+        }
+    }
+    private let awake = KeepAwake()
+    private var calm = DoNotInterrupt() {
+        didSet {
+            guard calm != oldValue, statusItem != nil, listener != nil else { return }
+            MainActor.assumeIsolated {
+                updateIcon()
+                menuModel.tick += 1
             }
         }
     }
@@ -106,6 +122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var yieldTimer: Timer?
     private let patience = Patience()
     private var patienceTimer: Timer?
+    private let planner = Planner(file: Planner.defaultFile)
     private var accessibilityTimer: Timer?
     private var wasTrusted = AXIsProcessTrusted()
     /// Action keys another app already holds, shown in Settings.
@@ -121,7 +138,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var cancelledByUser = false
     private var stopping = false
     /// Asked while a stop was still landing; runs as its own task once it has.
-    private var afterStop: String?
+    private var afterStop: (text: String, pictures: [Attachment])?
+    /// Where the pointer was when the user began speaking a request; nil over Glide's own windows.
+    private var requestPointer: CGPoint?
+    private let areaPicker = AreaPicker()
     /// The start of a request that broke off, waiting for the rest of it.
     private var unfinished: String?
     /// Steps of the request being spoken that already ran; reset on each push-to-talk.
@@ -208,6 +228,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if working { ui.resumeWorking(lastStep ?? "On it") } else { ui.hide() }
     }
 
+    /// A plan left open when Glide last closed is offered once, never resumed by itself. Resuming is a new
+    /// request, so it comes with a fresh frame and is checked against the screen before any step.
+    @MainActor private func offerResume() async {
+        guard let plan = planner.snapshot, let label = plan.label, Power.saved.assistantActive(), !working else { return }
+        let goal = TaskPlan.clip(plan.goal, 80)
+        // A card closed by another request also answers no, so no keeps the plan; "continue" or New chat decide later.
+        guard await ui.confirm("Resume “\(goal)” (\(label.lowercased()))? Glide checks the screen first."), !working else { return }
+        run("Resume the unfinished plan. Check the screen first and skip any step that already took effect. Carry on.", allowInstant: false)
+    }
+
+    /// From the menu, its shortcut or by voice. Turning it off by hand says so; the end of a task turns it off quietly.
+    @MainActor private func setDoNotInterrupt(_ on: Bool) {
+        calm.on = on
+        if on {
+            ui.flash(working ? "Don't interrupt is on until this task ends. Esc still pauses."
+                             : "Don't interrupt is on for your next task. Esc still pauses.", seconds: 4)
+        } else {
+            ui.flash("Glide can be interrupted again", seconds: 3)
+        }
+    }
+
+    @MainActor private func updateAwake() {
+        awake.set(KeepAwake.wanted(working: working, asking: ui?.confirming ?? false, paused: hold.on))
+    }
+
     @MainActor private func giveUpIfStuck() {
         guard working, stuckMessage == nil, patience.shouldGiveUp else { return }
         let doing = lastStep.map { " The last thing I tried was: \($0.prefix(1).lowercased() + $0.dropFirst())." } ?? ""
@@ -216,10 +261,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor private func setHandsFree(_ on: Bool) {
-        if on, !Power.saved.assistantActive() {
-            ui.flash("Turn the assistant on first", seconds: 3)
-            settings?.model.tick += 1
-            return
+        // Asking for hands-free means wanting the assistant too.
+        let turnedOnAssistant = on && !Power.saved.assistantActive()
+        if turnedOnAssistant {
+            var next = Power.saved
+            next.assistant = true
+            next.main = true
+            next.pausedUntil = nil
+            setPower(next, announce: false)
         }
         if on {
             // While the microphone is in use for something else, listening starts when that ends.
@@ -242,7 +291,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateIcon()
         menuModel.tick += 1
         // At launch this would replace the message saying the shortcut could not be registered.
-        if !on || hotKey != nil { ui.flash(on ? "Hands-free is on. Just talk." : "Hands-free is off", seconds: 2.5) }
+        if !on || hotKey != nil {
+            ui.flash(turnedOnAssistant ? "Assistant and hands-free are on" : on ? "Hands-free is on. Just talk." : "Hands-free is off", seconds: 2.5)
+        }
         settings?.model.tick += 1
     }
 
@@ -319,7 +370,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor private func updateIcon() {
         let power = Power.saved
         let on = power.assistantActive() || power.dictationActive()
-        let symbol = working ? "ellipsis.circle.fill" : (listener.running ? "paperplane.circle.fill" : (on ? "paperplane.fill" : "paperplane"))
+        let symbol = calm.on && on ? "moon.circle.fill" : working ? "ellipsis.circle.fill" :(listener.running ? "paperplane.circle.fill" : (on ? "paperplane.fill" : "paperplane"))
         statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: on ? "Glide" : "Glide, off")
         statusItem.button?.appearsDisabled = !on
     }
@@ -334,6 +385,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let handledHere = (ui.confirming && ConfirmReply(text) != nil)
             || (!busy && (Dictation.command(text, dictating: false) == .start || Instant.match(text)?.needsNoCheck == true))
             || stopsTalking(text)
+            || DoNotInterrupt.command(text) != nil || calm.heard(text, working: busy) != .usual
         if !handledHere {
             earlyVerdict.start(Heard(text: text, working: busy)) { [gate] in
                 await gate.judge(text, working: busy, remember: false)
@@ -358,6 +410,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if stopsTalking(utterance) { return Speaker.shared.stop() }
         let said = utterance.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
         if working, hold.on, ["continue", "resume", "go on", "carry on", "keep going", "go ahead"].contains(said) { return resumeAfterYield() }
+        if let on = DoNotInterrupt.command(utterance) { return setDoNotInterrupt(on) }
+        switch calm.heard(utterance, working: working) {
+        case .stop: return stopTask(by: "voice")
+        case .turnOff: return setDoNotInterrupt(false)
+        // An answer to Glide's own question still reaches it.
+        case .ignore where !(ui.confirming && ConfirmReply(utterance) != nil):
+            unfinished = nil
+            VoiceLog.add("hands-free: ignored \(utterance.count) characters, don't interrupt is on")
+            return
+        default: break
+        }
         if working, !hold.on, ["pause", "pause it", "hold on", "wait a second", "wait a sec"].contains(said) { return yieldToUser(auto: false) }
         // A bare yes or no means nothing to the gate, which would drop it.
         if ui.confirming, ConfirmReply(utterance) != nil { return run("(heard hands-free) " + utterance) }
@@ -380,6 +443,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             VoiceLog.add("hands-free: heard \(text.count) characters, decided \(verdict.rawValue)")
             // Not `listener.running`: the microphone also closes for a moment while Glide speaks.
             guard Prefs.handsFree, Power.saved.assistantActive(), !typing.busy else { return }
+            // Don't interrupt may have come on while this was being judged.
+            guard calm.heard(text, working: working) == .usual else { return }
             switch verdict {
             case .ignore: listener.gateIgnored()
             case .act: run("(heard hands-free) " + text)
@@ -389,7 +454,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // If the rest never comes, the agent gets what there is and can ask about it.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 9) { [weak self] in
                     MainActor.assumeIsolated {
-                        guard let self, self.unfinished == text, !SpeechActivity.shared.isTalking() else { return }
+                        guard let self, self.unfinished == text, !SpeechActivity.shared.isTalking(),
+                              self.calm.heard(text, working: self.working) == .usual
+                        else { return }
                         self.unfinished = nil
                         self.run("(heard hands-free) " + text)
                     }
@@ -471,6 +538,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         listener.onUtterance = { [weak self] text in self?.heard(text) }
+        listener.onSpeechStart = { [weak self] in self?.requestPointer = Pointing.capture() }
         listener.onPause = { [weak self] text in self?.paused(text) }
         // Hands-free stays on as the user set it, so listening resumes when the microphone is back.
         listener.onFailure = { [weak self] why in
@@ -515,6 +583,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             await MainActor.run {
                 self?.ui.setPassThrough(acting)
                 self?.chat?.setPassThrough(acting)
+                // Glide's own clicks would land on the dim layer instead of the app.
+                if acting { self?.areaPicker.close() }
             }
         }
         ui.onSubmit = { [weak self] text in self?.run(text) }
@@ -537,9 +607,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         desktop.hold = hold
         patienceTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.giveUpIfStuck() }
+            MainActor.assumeIsolated {
+                self?.giveUpIfStuck()
+                self?.updateAwake()
+            }
         }
-        server = MCPServer(tools: Tools(desktop: desktop, presenter: ui, gate: safety, patience: patience, hold: hold, liveSystem: true))
+        ChatLog.shared.plan = planner.snapshot
+        planner.onChange = { plan in
+            DispatchQueue.main.async { MainActor.assumeIsolated { ChatLog.shared.plan = plan } }
+        }
+        server = MCPServer(tools: Tools(desktop: desktop, presenter: ui, gate: safety, patience: patience, hold: hold, planner: planner, liveSystem: true))
         Task { @MainActor in
             do {
                 try await server.start()
@@ -554,13 +631,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             agent.warm()
             if Prefs.handsFree, Power.saved.assistantActive() { setHandsFree(true) }
             applyPower()
+            await offerResume()
         }
-        if !Permission.allGranted { showSettings(.permissions) }
+        if Guide.opensAtLaunch() {
+            showGuide()
+        } else if Prefs.guideDone, !Permission.allGranted {
+            showSettings(.permissions)
+        }
         if CommandLine.arguments.contains("--settings") { showSettings(.general) }
         working = false
         improveTimer = Timer.scheduledTimer(withTimeInterval: 900, repeats: true) { [weak self] _ in
             self?.improveIfDue()
         }
+        // Hands-free listening alone does not count as use: it picks up again after the reopen. Recent speech does,
+        // since a hands-free request is still being judged or waiting for the rest of the sentence.
+        Updater.shared.start(isIdle: { [weak self] in
+            guard let self else { return false }
+            return !self.working && !self.stopping && !self.listening && !self.dictating && !self.typing.busy
+                && self.unfinished == nil && !SpeechActivity.shared.heard(within: 60)
+                && !self.ui.confirming && !Speaker.shared.speaking && self.chatVoice?.listening != true
+                && self.requests.count == 0 && !NSApp.isActive && self.chat?.draft.isEmpty != false
+        })
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -571,7 +662,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         MainActor.assumeIsolated {
             // The menu bar icon can be hidden behind the notch, so opening Glide again must show a window.
-            if chat?.isVisible == true || settings?.isVisible == true { ui.showInput() } else { showSettings(.general) }
+            if Guide.opensAtLaunch() {
+                showGuide()
+            } else if chat?.isVisible == true || settings?.isVisible == true {
+                ui.showInput()
+            } else {
+                showSettings(.general)
+            }
         }
         return false
     }
@@ -581,7 +678,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             MainActor.assumeIsolated { self?.shortcut.event ?? (0, []) }
         }, onTouch: { [weak self] kind in
             // Escape has its own meaning (see installEscapeMonitor).
-            guard let self, kind != "escape", self.working, self.safety.interruptible else { return }
+            guard let self, kind != "escape", self.working, self.safety.interruptible, self.calm.pausesOnTouch(working: self.working) else { return }
             self.yieldToUser(auto: true)
         })
     }
@@ -596,8 +693,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ui.flash("Accessibility is on. Voice typing and Esc now work.", seconds: 4)
     }
 
-    @MainActor private func run(_ text: String, allowInstant: Bool = true, alreadyInChat: Bool = false) {
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    @MainActor private func run(_ text: String, attachments: [Attachment] = [], allowInstant: Bool = true, alreadyInChat: Bool = false) {
+        var text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var allowInstant = allowInstant
+        if attachments.isEmpty, !ui.confirming, let on = DoNotInterrupt.command(text) {
+            ui.restore(working: working)
+            return setDoNotInterrupt(on)
+        }
+        // A saved task by name: its own words go to the model, fresh, and through the same checks.
+        let saved = ui.confirming ? nil : SavedTasks.shared.match(text)
+        let savedTask = saved != nil
+        if let saved {
+            text = SavedTasks.text(for: saved, askedAs: text)
+            allowInstant = false
+        }
+        // Only a spoken request was begun with the pointer where the user meant; it is used once.
+        let spoken = text.hasPrefix("(spoken)") || text.hasPrefix("(heard hands-free)")
+        let pointedAt = spoken ? requestPointer : nil
+        requestPointer = nil
+        // Pictures need the model: a shortcut that opens an app would drop them.
+        allowInstant = allowInstant && attachments.isEmpty
         guard !text.isEmpty, let agent else {
             ui.restore(working: working)
             return
@@ -608,7 +723,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         // The task is paused on the card, so an answer must reach the card or nothing moves.
-        if ui.confirming, let reply = ConfirmReply(spokenText(text)) {
+        if ui.confirming, attachments.isEmpty, let reply = ConfirmReply(spokenText(text)) {
             if reply == .yes, text.hasPrefix("(heard hands-free)") {
                 ui.flash("Click Do it, or hold \(shortcut.label) and say yes", seconds: 5)
             } else {
@@ -619,17 +734,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if working, stopping {
             // It would join the task being stopped, and be lost or run with nothing on screen to stop it.
-            afterStop = text
+            afterStop = (text, attachments)
             return
         }
         // A task and dictation must not both be typing.
         if dictating { endDictation("Dictation is off.") }
-        if allowInstant, !working, !ComplexMode.on, !suggestedComplex, !text.hasPrefix("(heard hands-free)"), ComplexMode.looksComplex(text) {
-            suggestedComplex = true
-            if ComplexMode.suggest() == .complex { setComplex(true) }
-        }
         // A request that fell through from a shortcut is already in the chat.
-        if allowInstant, !alreadyInChat { ChatLog.shared.asked(text) }
+        if !alreadyInChat, allowInstant || !attachments.isEmpty || savedTask { ChatLog.shared.asked(text, attachments: attachments) }
         if allowInstant, !working, let command = Instant.match(text) {
             switch command {
             case .open(let target), .web(let target): runNative(.open(target: target), otherwise: text)
@@ -637,7 +748,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
-        if allowInstant, !working, !ComplexMode.on, let action = NativeParser.parse(text) {
+        if allowInstant, !working, let action = NativeParser.parse(text) {
             runNative(action, otherwise: text)
             return
         }
@@ -646,7 +757,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         safety.begin(request: text)
-        patience.start(long: ComplexMode.on)
+        patience.start()
         if !working {
             Routines.shared.begin(text)
             lastStep = nil
@@ -663,7 +774,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The permissions window activates Glide; keys must go to the user's app, not to us.
         if NSApp.isActive { NSApp.deactivate() }
         // Anything but yes or no closes the card, once the words are there for the agent to read.
-        agent.send(text, written: ui.confirming ? { [weak self] in self?.ui.cancelConfirm() } : nil)
+        agent.send(text, attachments: attachments, pointer: pointedAt, written: ui.confirming ? { [weak self] in self?.ui.cancelConfirm() } : nil)
     }
 
     @MainActor private func runInstant(_ command: InstantCommand, otherwise text: String) {
@@ -821,6 +932,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Speaker.shared.stop()
         guard working else {
             requests.clear()
+            calm.on = false
             ui.hide()
             return
         }
@@ -831,6 +943,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             requests.clear()
         }
         ui.showWorking("Stopping")
+        ChatLog.shared.stopRequested()
         stopping = true
         agent?.stop(by: reason)
         stopTimer?.invalidate()
@@ -838,8 +951,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stopTimer = Timer.scheduledTimer(withTimeInterval: 8, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.working, self.stopping else { return }
-                self.agent?.reset()
+                self.agent?.reset(forgetting: false)
                 self.handle(.finished("Stopped."))
+            }
+        }
+    }
+
+    /// A one-time tip, after the reply has had a moment on screen. Not during the guide, which teaches the same.
+    @MainActor private func showTipSoon(spoken: Bool) {
+        Prefs.tasksFinished += 1
+        guard Prefs.guideDone, let tip = Tips.next(spoken: spoken, finished: Prefs.tasksFinished, shown: Prefs.tipsShown) else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.working, !self.listening, !self.typing.busy, !self.ui.confirming, !Speaker.shared.speaking else { return }
+                Prefs.tipsShown.insert(tip)
+                self.ui.flash(tip, seconds: 5)
             }
         }
     }
@@ -868,7 +994,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         switch event {
         case .said(let text):
-            if working { ChatLog.shared.step(text, said: true) }
+            if working {
+                patience.stepped()
+                ChatLog.shared.step(text, said: true)
+            }
             return
         case .working(let what):
             if working {
@@ -878,6 +1007,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 pointer.say(what)
             }
             return
+        case .tool(let id, let what, let command):
+            if working {
+                lastStep = what
+                ChatLog.shared.toolStarted(id: id, what: what, command: command)
+                let step = planner.isRunning ? planner.snapshot?.label : nil
+                ui.showWorking(step.map { "\($0): \(what)" } ?? what)
+                pointer.say(what)
+            }
+            return
+        case .toolEnded(let id, let failed, let output):
+            if working { ChatLog.shared.toolEnded(id: id, failed: failed, output: output) }
+            return
+        case .live(let thinking, let text):
+            if working { ChatLog.shared.streamed(thinking: thinking, text: text) }
+            return
+        case .plan(let entries):
+            if working { ChatLog.shared.planned(entries) }
+            return
+        case .retrying(let line):
+            if working, !stopping {
+                ChatLog.shared.retrying(line)
+                ui.showWorking(line)
+            }
+            return
         case .finished(let text):
             let text = stuckMessage ?? text
             stuckMessage = nil
@@ -885,7 +1038,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ChatLog.shared.ended(.replied(text))
             pointer.hide()
             // The docked chat already shows the reply; a card on top of it would say it twice.
-            ui.finishTask(ComplexMode.on && chat?.isVisible == true ? "" : text)
+            ui.finishTask(chat?.isVisible == true ? "" : text)
             notifyIfMissed(text)
             // So the hands-free filter lets the answer to a question through.
             gate.glideSaid(text)
@@ -893,7 +1046,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if !cancelledByUser, !listening, !typing.busy, let line = Speaker.line(for: text, request: currentTask, acted: lastStep != nil, enabled: Prefs.speakReplies) {
                 Speaker.shared.speak(line)
             }
+            if !cancelledByUser { showTipSoon(spoken: currentTask?.hasPrefix("(spoken)") == true) }
         case .failed(let why):
+            planner.pause()
             stuckMessage = nil
             ChatLog.shared.ended(.failed(why))
             pointer.hide()
@@ -914,7 +1069,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stopStreamWhenIdle()
         if let next = afterStop {
             afterStop = nil
-            run(next)
+            run(next.text, attachments: next.pictures)
             return
         }
         if !cancelledByUser, requests.count > 0 {
@@ -1022,7 +1177,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .openChat: showChat()
         case .typeRequest: if power.assistantActive() { ui.showInput() }
         case .newChat: newConversation()
-        case .toggleComplex: if power.assistantActive() { setComplex(!ComplexMode.on) }
         case .toggleHandsFree: setHandsFree(!Prefs.handsFree)
         case .toggleAssistant:
             var next = power
@@ -1036,6 +1190,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             setPower(Power(assistant: power.assistant, dictation: power.dictation, pausedUntil: Date().addingTimeInterval(3600)))
         case .stopSpeaking: Speaker.shared.stop()
         case .skipSpeech: Speaker.shared.skip()
+        case .markArea: if power.assistantActive() { markArea() }
+        case .toggleDoNotInterrupt: setDoNotInterrupt(!calm.on)
         }
     }
 
@@ -1153,6 +1309,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Right Option is also the Option in ⌥Space.
         typing.makeWay()
         Speaker.shared.stop()
+        requestPointer = Pointing.capture()
         let busy = working
         Task { busy ? try? await desktop.start() : try? await desktop.followPointer() }
         holdTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: false) { [weak self] _ in
@@ -1172,6 +1329,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Pressing the key starts the screen capture; a request that is sent cancels this timer.
         if !working { stopStreamWhenIdle() }
         if listening {
+            // Talking from Chat sends the pictures waiting there, as the send button would.
+            let fromChat = chatVoice?.listening == true
             listening = false
             ui.showListening("…")
             Task { @MainActor in
@@ -1182,7 +1341,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     ui.restore(working: working)
                     ui.flash(voice.whyNothing, seconds: voice.whyNothing.count > 40 ? 8 : 2)
                 } else if !handled {
-                    run("(spoken) " + heard)
+                    run("(spoken) " + heard, attachments: fromChat ? chat?.draft.takePictures() ?? [] : [])
                 }
             }
         } else {
@@ -1193,6 +1352,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The talk button in the chat window: tap to start, tap again to send.
     @MainActor private func toggleChatVoice() {
         guard let chatVoice else { return }
+        // The pointer is on Chat while talking there; an earlier press of the hotkey must not lend its position.
+        requestPointer = nil
         if chatVoice.listening {
             hotKeyUp()
             return
@@ -1296,7 +1457,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.target = self
         statusItem.button?.action = #selector(togglePanel)
         menuModel.setPower = { [weak self] power in MainActor.assumeIsolated { self?.setPower(power) } }
-        menuModel.setComplex = { [weak self] on in MainActor.assumeIsolated { self?.setComplex(on) } }
         menuModel.setHandsFree = { [weak self] on in MainActor.assumeIsolated { self?.setHandsFree(on) } }
         func closing(_ action: @escaping @MainActor (AppDelegate) -> Void) -> () -> Void {
             { [weak self] in
@@ -1328,6 +1488,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         menuModel.stop = closing { $0.stopTask(by: "menu") }
+        menuModel.showGuide = closing { $0.showGuide(again: Prefs.guideDone) }
+        menuModel.thingsToTry = closing { app in
+            ChatExamples.shared.shown = true
+            app.showChat()
+        }
+        menuModel.shortcuts = closing { $0.showSettings(.general, scrollTo: "shortcuts") }
+        menuModel.checkEverything = closing { app in
+            app.showSettings(.permissions)
+            app.settings?.model.checkNow += 1
+        }
+        menuModel.runSaved = { [weak self] task in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.popover?.performClose(nil)
+                // A name sent while a question is open would be read as its answer, and its words as the request.
+                guard !self.ui.confirming else { return self.ui.flash("Answer Glide's question first", seconds: 3) }
+                self.run(task.name)
+            }
+        }
+        menuModel.doNotInterrupt = { [weak self] in MainActor.assumeIsolated { self?.calm.on ?? false } }
+        menuModel.setDoNotInterrupt = { [weak self] on in MainActor.assumeIsolated { self?.setDoNotInterrupt(on) } }
+        menuModel.editSaved = closing { $0.showSettings(.general, scrollTo: "saved") }
         menuModel.status = { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.working, let task = self.currentTask else { return nil }
@@ -1356,7 +1538,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let p = NSPopover()
             p.behavior = .transient
             p.animates = false
-            let host = NSHostingController(rootView: MenuPanel(model: menuModel, store: .shared))
+            let host = NSHostingController(rootView: MenuPanel(model: menuModel))
             host.sizingOptions = .preferredContentSize
             p.contentViewController = host
             popover = p
@@ -1374,41 +1556,88 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor private func showChat() {
+        makeChat()
+        chat?.show()
+    }
+
+    @MainActor private func makeChat() {
         if chat == nil {
             let talk = ChatVoice()
             talk.toggle = { [weak self] in MainActor.assumeIsolated { self?.toggleChatVoice() } }
             talk.cancel = { [weak self] in MainActor.assumeIsolated { self?.cancelChatVoice() } }
             chatVoice = talk
-            chat = ChatWindow(voice: talk, send: { [weak self] text in
-                                  self?.run(text)
+            chat = ChatWindow(voice: talk, send: { [weak self] text, pictures in
+                                  self?.run(text, attachments: pictures)
                                   return Power.saved.assistantActive()
                               },
                               newConversation: { [weak self] in self?.newConversation() },
-                              setComplex: { [weak self] on in self?.setComplex(on) })
+                              modelChanged: { [weak self] name in self?.modelChanged(to: name) },
+                              stop: { [weak self] in self?.stopTask(by: "chat") })
+            chat?.closedWhileWorking = { [weak self] in
+                self?.ui.flash("Glide is still working. Open Chat from the menu bar to watch.", seconds: 4)
+            }
+            chat?.markArea = { [weak self] in self?.markArea() }
         }
-        chat?.show()
-        chat?.dock(ComplexMode.on)
     }
 
-    @MainActor private func setComplex(_ on: Bool) {
-        ComplexMode.on = on
-        menuModel.tick += 1
-        if on {
-            showChat()
-        } else {
-            chat?.dock(false)
+    /// The marked area joins the message being written in Chat, which opens to show it.
+    @MainActor private func markArea() {
+        makeChat()
+        guard let chat else { return }
+        guard chat.draft.room > 0 else {
+            chat.show()
+            return ui.flash("A message can carry up to \(Attachments.limit) pictures", seconds: 3)
         }
+        guard !areaPicker.isOpen else { return }
+        areaPicker.problem = { [weak self] why in self?.ui.flash(why, seconds: 5) }
+        // Chat is left out of the picture, so it must not sit over what the user marks.
+        let chatWasOpen = chat.isVisible
+        areaPicker.closed = { [weak chat] in if chatWasOpen { chat?.show() } }
+        areaPicker.start { [weak chat] picked in chat?.attach(picked.image, region: picked.rect) }
+        if chatWasOpen, areaPicker.isOpen { chat.hide() }
+    }
+
+    /// `again` starts from the welcome screen, for someone who finished it before.
+    @MainActor private func showGuide(again: Bool = false) {
+        if guide == nil {
+            let g = GuideWindow()
+            g.configure = { [weak self] model in
+                model.openChat = { self?.showChat() }
+                model.openAISettings = { self?.showSettings(.ai) }
+                model.changeShortcut = { self?.changeShortcut() }
+                model.askKeyTaken = { self.map { Power.saved.assistantActive() && $0.hotKey == nil } ?? false }
+                model.isListening = { self?.listening == true }
+                model.turnOnVoiceTyping = {
+                    guard let self else { return }
+                    var next = Power.saved
+                    next.dictation = true
+                    next.main = true
+                    next.pausedUntil = nil
+                    self.setPower(next)
+                }
+            }
+            guide = g
+        }
+        guide?.show(at: again ? .welcome : nil)
+        menuModel.tick += 1
+    }
+
+    /// The new model takes over in a fresh session, which gets the recap of this chat.
+    @MainActor private func modelChanged(to name: String) {
+        agent?.refresh()
+        settings?.model.tick += 1
+        guard !ChatLog.shared.turns.isEmpty else { return }
+        ChatLog.shared.notice("Now using \(name). It starts fresh, with a short summary of this chat.")
     }
 
     @objc private func newConversation() {
         MainActor.assumeIsolated {
-            suggestedComplex = false
             if working {
                 let alert = NSAlert()
-                alert.messageText = "Stop the current task?"
-                alert.informativeText = "Glide is still working. Starting a new conversation stops it and clears this chat."
+                alert.messageText = "Stop and start a new chat?"
+                alert.informativeText = "Glide is still working. A new chat stops it and clears this chat."
                 alert.addButton(withTitle: "Keep going")
-                alert.addButton(withTitle: "Stop and start new").hasDestructiveAction = true
+                alert.addButton(withTitle: "Stop and start a new chat").hasDestructiveAction = true
                 NSApp.activate(ignoringOtherApps: true)
                 guard alert.runModal() == .alertSecondButtonReturn else { return }
             }
@@ -1422,15 +1651,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             gate.workingOn(nil)
             patience.end()
             working = false
+            calm.on = false
             stopping = false
             afterStop = nil
             pointer.hide()
             ui.hide()
-            ui.flash("New conversation", seconds: 2)
+            ui.flash("New chat", seconds: 2)
         }
     }
 
-    @MainActor private func showSettings(_ tab: SettingsTab) {
+    @MainActor private func showSettings(_ tab: SettingsTab, scrollTo section: String? = nil) {
         if settings == nil {
             let w = SettingsWindow()
             w.model.changeShortcut = { [weak self] in self?.changeShortcut() }
@@ -1449,6 +1679,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             settings = w
         }
-        settings?.show(tab)
+        settings?.show(tab, scrollTo: section)
     }
 }

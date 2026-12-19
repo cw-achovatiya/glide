@@ -184,22 +184,24 @@ final class SafetyGate {
 
     /// `label`: what Glide itself read on the control being clicked (an element list entry or OCR text). It counts
     /// as a button label when Accessibility finds nothing risky at that point, which it cannot in canvas and OCR-only apps.
-    func check(_ action: Action, label: String? = nil, ask: (String) async -> Bool) async throws {
+    /// Returns the risk when a risky step was let through.
+    @discardableResult
+    func check(_ action: Action, label: String? = nil, ask: (String) async -> Bool) async throws -> Risk? {
         if lock.withLock({ halted }) { throw CancellationError() }
         switch action {
         case .click, .key: break
-        default: return
+        default: return nil
         }
         let probed = await probe(action)
         var target = probed
         if let label, RiskRules.risk(of: action, on: probed) == nil {
             target = ActionTarget(app: probed?.app ?? "", role: "AXButton", names: [label])
         }
-        guard let risk = RiskRules.risk(of: action, on: target) else { return }
+        guard let risk = RiskRules.risk(of: action, on: target) else { return nil }
         if case let .key(_, times) = action, times > 1 {
             throw GlideError("a key that can \(risk.rawValue) must be pressed once per step")
         }
-        if spend(risk) { return }
+        if spend(risk) { return risk }
         let name = target?.names.first { !$0.isEmpty }.map { " (“\(String($0.prefix(60)))”)" } ?? ""
         let ok = await asking { await ask("Glide is about to \(risk.rawValue)\(name). OK?") }
         try Task.checkCancellation()
@@ -210,6 +212,7 @@ final class SafetyGate {
         guard await probe(action) == probed else {
             throw GlideError("the screen changed while waiting for the user's answer, so the step did not run. Look again.")
         }
+        return risk
     }
 }
 

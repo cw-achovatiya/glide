@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 enum ClaudeStatus: Equatable {
@@ -13,6 +14,16 @@ enum ClaudeStatus: Equatable {
     static func check() async -> ClaudeStatus {
         await withCheckedContinuation { c in
             DispatchQueue.global().async { c.resume(returning: run()) }
+        }
+    }
+
+    /// Another AI chosen in Settings > AI, or picked by Automatic because Claude isn't ready: Claude's state doesn't matter then.
+    static func otherProvider(_ status: ClaudeStatus, provider: String = Prefs.provider, lastChoice: Provider? = Providers.lastChoice) -> Provider? {
+        switch provider {
+        case "antigravity": return .antigravity
+        case "custom": return .custom
+        case "auto" where status != .ready && status != .checking && lastChoice == .antigravity: return .antigravity
+        default: return nil
         }
     }
 
@@ -41,26 +52,41 @@ enum ClaudeStatus: Equatable {
     }
 }
 
+/// Opens Terminal with claude already running, so nobody has to type a command.
+enum ClaudeTerminal {
+    static func openDownloadPage() {
+        if let page = URL(string: "https://claude.com/claude-code") { NSWorkspace.shared.open(page) }
+    }
+
+    /// `[]` signs in, `["update"]` updates. A .command file opens in Terminal without Apple Events permission.
+    static func run(_ arguments: [String]) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let claude = Providers.find("claude") ?? "claude"
+            let line = ([claude] + arguments).map { "'" + $0.replacingOccurrences(of: "'", with: "'\\''") + "'" }.joined(separator: " ")
+            let file = Journal.home.appendingPathComponent(arguments.isEmpty ? "sign-in.command" : "update-claude.command")
+            do {
+                try FileManager.default.createDirectory(at: Journal.home, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                try "#!/bin/sh\nclear\n\(line)\n".write(to: file, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+            } catch {
+                VoiceLog.add("Could not write \(file.lastPathComponent): \(error.localizedDescription)")
+                return
+            }
+            DispatchQueue.main.async { NSWorkspace.shared.open(file) }
+        }
+    }
+}
+
 struct ClaudeStatusRow: View {
     @State private var status = ClaudeStatus.checking
 
     private var advice: String {
         switch status {
         case .checking, .ready: return "So Glide can think, using your Claude account"
-        case .missing: return "Install Claude Code from claude.com/claude-code, then sign in."
-        case .signedOut: return "Open the Terminal app, type claude, and sign in."
-        case .unknown: return "Open the Terminal app, type claude, and check that it starts."
-        case .outdated: return "Open the Terminal app and run: claude update"
-        }
-    }
-
-    /// Another AI chosen in Settings > Brain, or picked by Automatic because Claude isn't ready: Claude's state doesn't matter then.
-    private var otherProvider: Provider? {
-        switch Prefs.provider {
-        case "antigravity": return .antigravity
-        case "custom": return .custom
-        case "auto" where status != .ready && status != .checking && Providers.lastChoice == .antigravity: return .antigravity
-        default: return nil
+        case .missing: return "Install Claude Code. It's free; you sign in with your Claude account."
+        case .signedOut: return "Sign in opens Terminal. Follow the steps there, then come back."
+        case .unknown: return "Glide couldn't check Claude. It tries again by itself."
+        case .outdated: return "Update now opens Terminal and updates it."
         }
     }
 
@@ -70,10 +96,10 @@ struct ClaudeStatusRow: View {
                 .foregroundStyle(.teal)
                 .frame(width: 28, height: 28)
                 .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.teal.opacity(0.14)))
-            if let other = otherProvider {
+            if let other = ClaudeStatus.otherProvider(status) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(other == .custom ? "Custom endpoint" : other.name)
-                    Text("Glide thinks with this AI, as set in Settings > Brain.").font(.caption).foregroundStyle(.secondary)
+                    Text("Glide thinks with this AI, as set in Settings > AI.").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
             } else {
@@ -85,10 +111,10 @@ struct ClaudeStatusRow: View {
                 switch status {
                 case .checking: Text("Checking…").foregroundStyle(.secondary)
                 case .ready: Label("Signed in", systemImage: "checkmark.circle.fill").foregroundStyle(.teal)
-                case .missing: Label("Not installed", systemImage: "exclamationmark.circle.fill").foregroundStyle(.orange)
-                case .signedOut: Label("Not signed in", systemImage: "exclamationmark.circle.fill").foregroundStyle(.orange)
+                case .missing: Button("Open download page", action: ClaudeTerminal.openDownloadPage)
+                case .signedOut: Button("Sign in") { ClaudeTerminal.run([]) }
                 case .unknown: Label("Couldn't check", systemImage: "questionmark.circle.fill").foregroundStyle(.orange)
-                case .outdated: Label("Update needed", systemImage: "exclamationmark.circle.fill").foregroundStyle(.orange)
+                case .outdated: Button("Update now") { ClaudeTerminal.run(["update"]) }
                 }
             }
         }

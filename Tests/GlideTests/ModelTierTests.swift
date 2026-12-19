@@ -2,10 +2,21 @@ import Testing
 @testable import Glide
 
 struct ModelTierTests {
-    private func model(_ request: String, complex: Bool = false, provider: Provider = .claude, enabled: Bool = true,
-                       running: Bool = false) -> String {
-        ModelTier.decide(request: request, complex: complex, selected: "sonnet", provider: provider,
-                         fastEnabled: enabled, running: running).model
+    private func model(_ request: String, provider: Provider = .claude, enabled: Bool = true, running: Bool = false,
+                       earlierTask: Bool = false, unfinished: Bool = false) -> String {
+        ModelTier.decide(request: request, selected: "sonnet", provider: provider, fastEnabled: enabled, running: running,
+                         earlierTask: earlierTask, unfinished: unfinished).model
+    }
+
+    @Test(arguments: ["go ahead", "(spoken) continue", "yes do it", "keep going", "do the rest"])
+    func aFollowUpToAnEarlierTaskStaysOnTheSelectedModel(request: String) {
+        #expect(model(request, earlierTask: true) == "sonnet")
+    }
+
+    @Test func anythingAfterAnUnfinishedTaskStaysOnTheSelectedModel() {
+        #expect(model("open gmail", earlierTask: true, unfinished: true) == "sonnet")
+        #expect(model("open gmail", earlierTask: true) == ModelTier.fast)
+        #expect(model("go ahead") == ModelTier.fast)
     }
 
     @Test(arguments: [
@@ -31,11 +42,10 @@ struct ModelTierTests {
         #expect(model("open gmail", provider: .antigravity) == "sonnet")
         #expect(model("open gmail", provider: .custom) == "sonnet")
         #expect(model("open gmail", running: true) == "sonnet")
-        #expect(model("open gmail", complex: true) == ComplexMode.model)
     }
 
     @Test func reasonNeverContainsTheRequest() {
-        let reason = ModelTier.decide(request: "open secretproject", complex: false, selected: "sonnet", provider: .claude,
+        let reason = ModelTier.decide(request: "open secretproject", selected: "sonnet", provider: .claude,
                                       fastEnabled: true, running: false).reason
         #expect(!reason.contains("secretproject"))
     }

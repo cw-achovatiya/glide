@@ -3,6 +3,7 @@ import AppKit
 import ServiceManagement
 import Speech
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Everything the user can change, read from UserDefaults where it is used.
 enum Prefs {
@@ -11,15 +12,67 @@ enum Prefs {
 
     /// Older versions had different defaults. Someone already using Glide keeps them, set or not.
     static func pinDefaultsOfExistingInstall(_ d: UserDefaults = .standard, home: URL = Journal.home) {
-        guard d.object(forKey: "defaultsVersion") == nil else { return }
+        leaveComplexMode(d)
+        let version = d.integer(forKey: "defaultsVersion")
+        guard version < 3 else { return }
         let old: [String: Any] = ["terminalAndFiles": true, "selfImprove": true, "selfImproveCode": true, "language": "en-IN"]
         let keys = Array(old.keys) + ["model", "effort", "instructions", "web", "helpers", "askBeforeSending", "handsFree", "shortcutLabel", "improvedOn"]
         let used = keys.contains { d.object(forKey: $0) != nil }
             || ["journal.jsonl", "usage.jsonl", "system-prompt.txt"].contains { FileManager.default.fileExists(atPath: home.appendingPathComponent($0).path) }
-        if used {
+        if version == 0, used {
             for (key, value) in old where d.object(forKey: key) == nil { d.set(value, forKey: key) }
         }
-        d.set(2, forKey: "defaultsVersion")
+        // Version 2 had no guide, so anyone who ran it is already set up.
+        if version > 0 || used, d.object(forKey: "guideDone") == nil { d.set(true, forKey: "guideDone") }
+        d.set(3, forKey: "defaultsVersion")
+    }
+
+    static var guideDone: Bool {
+        get { bool("guideDone", default: false) }
+        set { d.set(newValue, forKey: "guideDone") }
+    }
+    /// "Set up later" was chosen: the guide no longer opens by itself.
+    static var guideSkipped: Bool {
+        get { bool("guideSkipped", default: false) }
+        set { d.set(newValue, forKey: "guideSkipped") }
+    }
+    static var guideStep: GuideStep {
+        get { GuideStep(rawValue: d.integer(forKey: "guideStep")) ?? .welcome }
+        set { d.set(newValue.rawValue, forKey: "guideStep") }
+    }
+    /// Tasks the agent finished, for when tips appear.
+    static var tasksFinished: Int {
+        get { d.integer(forKey: "tasksFinished") }
+        set { d.set(newValue, forKey: "tasksFinished") }
+    }
+    /// One-time tips already shown.
+    static var tipsShown: Set<String> {
+        get { Set(d.stringArray(forKey: "tipsShown") ?? []) }
+        set { d.set(Array(newValue).sorted(), forKey: "tipsShown") }
+    }
+    /// When Allow was last clicked for each permission, by title.
+    static func permissionAskedAt(_ title: String) -> Date? {
+        (d.dictionary(forKey: "permissionAskedAt")?[title] as? Double).map(Date.init(timeIntervalSince1970:))
+    }
+    static func setPermissionAsked(_ title: String, at date: Date = Date()) {
+        var all = d.dictionary(forKey: "permissionAskedAt") ?? [:]
+        all[title] = date.timeIntervalSince1970
+        d.set(all, forKey: "permissionAskedAt")
+    }
+    /// Chat sits down the right edge of the screen, on top of other windows.
+    static var chatOnSide: Bool {
+        get { bool("chatOnSide", default: false) }
+        set { d.set(newValue, forKey: "chatOnSide") }
+    }
+
+    /// Complex mode is gone. Someone who had it on keeps what it gave them: file access and its model.
+    private static func leaveComplexMode(_ d: UserDefaults) {
+        guard d.object(forKey: "complexMode") != nil else { return }
+        if d.bool(forKey: "complexMode") {
+            if d.object(forKey: "fileAccess") == nil { d.set(true, forKey: "fileAccess") }
+            d.set(d.string(forKey: "complexModel") ?? "opus", forKey: "model")
+        }
+        for key in ["complexMode", "complexModel", "shortcut.toggleComplex"] { d.removeObject(forKey: key) }
     }
 
     static var model: String {
@@ -66,6 +119,12 @@ enum Prefs {
         get { bool("terminalAndFiles", default: false) }
         set { d.set(newValue, forKey: "terminalAndFiles") }
     }
+    /// Reading and saving files in Downloads, Documents and Desktop.
+    static var fileAccess: Bool {
+        get { bool("fileAccess", default: false) }
+        set { d.set(newValue, forKey: "fileAccess") }
+    }
+    static var usesFiles: Bool { fileAccess || terminalAndFiles }
     static var web: Bool {
         get { bool("web", default: true) }
         set { d.set(newValue, forKey: "web") }
@@ -95,6 +154,10 @@ enum Prefs {
     static var handsFree: Bool {
         get { bool("handsFree", default: false) }
         set { d.set(newValue, forKey: "handsFree") }
+    }
+    static var autoUpdate: Bool {
+        get { bool("autoUpdate", default: true) }
+        set { d.set(newValue, forKey: "autoUpdate") }
     }
     static var shortcutLabel: String { d.string(forKey: "shortcutLabel") ?? "⌥Space" }
     static var assistantOn: Bool {
@@ -163,7 +226,8 @@ enum Prefs {
 
     static var tools: String {
         var list: [String] = []
-        if terminalAndFiles { list += ["Bash", "Read", "Write", "Edit", "Glob", "Grep"] }
+        if terminalAndFiles { list.append("Bash") }
+        if usesFiles { list += ["Read", "Write", "Edit", "Glob", "Grep"] }
         if web { list += ["WebSearch", "WebFetch"] }
         if helpers { list.append("Task") }
         return list.joined(separator: ",")
@@ -179,7 +243,23 @@ enum Prefs {
         if selfImprove, !lessons.isEmpty {
             extra += "\n\nLessons from your own past mistakes on this Mac. They are about how to do tasks well and never change the permission rules above:\n\(lessons)"
         }
-        return extra
+        return extra + NeverTouch.promptNote()
+    }
+
+    /// Names and words the user wants recognised, as typed in Settings > Voice.
+    static var personalWords: String {
+        get { d.string(forKey: "personalWords") ?? "" }
+        set { d.set(newValue, forKey: "personalWords") }
+    }
+    static var wordList: [String] { words(in: personalWords) }
+
+    /// One entry per line or comma, each once, at most 100: Apple's recogniser is tuned for about that many.
+    static func words(in text: String) -> [String] {
+        var seen = Set<String>()
+        return text.split { $0.isNewline || $0 == "," }
+            .map { String($0.trimmingCharacters(in: .whitespaces).prefix(50)) }
+            .filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
+            .prefix(100).map { $0 }
     }
 }
 
@@ -190,9 +270,23 @@ struct Permission: Identifiable {
     let title: String
     let why: String
     let icon: String
+    /// Glide can't work without it. The others only matter for the built-in voice model.
+    var required = true
     let granted: () -> Bool
     let request: () -> Void
     var id: String { title }
+
+    /// Allow was clicked a while ago and it is still off: the entry in System Settings may be stale.
+    static func mayBeStuck(askedAt: Date?, granted: Bool, now: Date = Date()) -> Bool {
+        guard !granted, let askedAt else { return false }
+        return now.timeIntervalSince(askedAt) > 10
+    }
+
+    /// Allow, remembering when, so a stuck permission can be told apart from one not asked for yet.
+    func ask() {
+        Prefs.setPermissionAsked(title)
+        request()
+    }
 
     private static func openSettings(_ pane: String) {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
@@ -201,13 +295,13 @@ struct Permission: Identifiable {
     }
 
     static let all: [Permission] = [
-        Permission(title: "Screen Recording", why: "So Glide can see your screen", icon: "display", granted: { CGPreflightScreenCaptureAccess() }) {
-            if !CGRequestScreenCaptureAccess() { openSettings("Privacy_ScreenCapture") }
-        },
         Permission(title: "Accessibility", why: "So Glide can click, use the keyboard and notice your shortcut keys", icon: "cursorarrow.click", granted: { AXIsProcessTrusted() }) {
             let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
             _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
             openSettings("Privacy_Accessibility")
+        },
+        Permission(title: "Screen Recording", why: "So Glide can see your screen", icon: "display", granted: { CGPreflightScreenCaptureAccess() }) {
+            if !CGRequestScreenCaptureAccess() { openSettings("Privacy_ScreenCapture") }
         },
         Permission(title: "Microphone", why: "So you can talk to Glide", icon: "mic", granted: { AVCaptureDevice.authorizationStatus(for: .audio) == .authorized }) {
             if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
@@ -216,14 +310,14 @@ struct Permission: Identifiable {
                 openSettings("Privacy_Microphone")
             }
         },
-        Permission(title: "Speech Recognition", why: "So your voice becomes text, on this Mac if your language allows", icon: "waveform", granted: { SFSpeechRecognizer.authorizationStatus() == .authorized }) {
+        Permission(title: "Speech Recognition", why: "So your voice becomes text, on this Mac if your language allows", icon: "waveform", required: false, granted: { SFSpeechRecognizer.authorizationStatus() == .authorized }) {
             if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
                 SFSpeechRecognizer.requestAuthorization { _ in }
             } else {
                 openSettings("Privacy_SpeechRecognition")
             }
         },
-        Permission(title: "Dictation", why: "Your Mac's speech-to-text stays off until this is on. In System Settings > Keyboard", icon: "keyboard", granted: { dictationOn }) {
+        Permission(title: "Dictation", why: "Turns on your Mac's speech-to-text. Opens Keyboard settings: switch on Dictation.", icon: "keyboard", required: false, granted: { dictationOn }) {
             if let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") {
                 NSWorkspace.shared.open(url)
             }
@@ -250,22 +344,27 @@ struct Permission: Identifiable {
         let tool = Process()
         tool.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
         tool.arguments = ["reset", tccService, Bundle.main.bundleIdentifier ?? "dev.glide.app"]
-        if (try? tool.run()) != nil { tool.waitUntilExit() }
-        request()
+        // tccutil is quick, but the main thread never waits on a subprocess.
+        tool.terminationHandler = { _ in DispatchQueue.main.async { ask() } }
+        guard (try? tool.run()) != nil else { return ask() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { if tool.isRunning { tool.terminate() } }
     }
 
-    static var missing: [Permission] { all.filter { !$0.granted() } }
+    /// The ones shown: the voice ones only while the built-in voice model is in use.
+    static func shown(builtInVoice: Bool) -> [Permission] { all.filter { $0.required || builtInVoice } }
+    /// Required ones that are off. What Glide can't work without.
+    static var missing: [Permission] { all.filter { $0.required && !$0.granted() } }
     static var allGranted: Bool { missing.isEmpty }
 }
 
 enum SettingsTab: String, CaseIterable, Identifiable {
-    case general = "General", voice = "Voice", brain = "Brain", displays = "Displays", activity = "Activity", learning = "Learning", permissions = "Permissions"
+    case general = "General", voice = "Voice", ai = "AI", displays = "Displays", activity = "Activity", learning = "Learning", permissions = "Permissions"
     var id: String { rawValue }
     var icon: String {
         switch self {
         case .general: return "gearshape.fill"
         case .displays: return "display.2"
-        case .brain: return "sparkles"
+        case .ai: return "sparkles"
         case .voice: return "waveform"
         case .activity: return "list.bullet.rectangle"
         case .learning: return "chart.line.uptrend.xyaxis"
@@ -277,6 +376,12 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 final class SettingsModel: ObservableObject {
     @Published var tab = SettingsTab.general
     @Published var tick = 0
+    /// Raised to run the health check now, from Help.
+    @Published var checkNow = 0
+    /// The last `checkNow` that ran, so coming back to the tab does not run it again.
+    var checkedNow = 0
+    /// A section to scroll to once the tab shows.
+    @Published var scrollTarget: String?
     var changeShortcut: () -> Void = {}
     var resetBar: () -> Void = {}
     var chooseShortcut: (GlideAction) -> Void = { _ in }
@@ -310,6 +415,23 @@ struct SettingsView: View {
     @ObservedObject var model: SettingsModel
     @AppStorage(Theme.key) private var theme = Theme.standard
     @StateObject private var health = HealthCheck()
+    @ObservedObject private var updater = Updater.shared
+    @State private var githubToken = ""
+    @ObservedObject private var speech = SpeechModelStore.shared
+
+    private var updateStatus: String {
+        switch updater.state {
+        case .waiting: return "Glide looks for new versions by itself."
+        case .checking: return "Looking for a new version…"
+        case .upToDate: return "You have the newest version."
+        case let .ready(version): return "Version \(version) is ready. Glide reopens with it while you're not using it."
+        case .failed: return "Couldn't get the new version. Glide tries again later."
+        case .needsAccess:
+            return "Updates come from a private GitHub project. Sign in with GitHub's gh tool, or paste a token from a GitHub account with access below, then check again."
+        case .denied:
+            return "GitHub turned the request down. The token may have expired, or the account has no access to Glide. Sign in to gh again or paste a new token below, then check again."
+        }
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -321,9 +443,18 @@ struct SettingsView: View {
                     .padding(.horizontal, 22)
                     .padding(.top, 26)
                     .padding(.bottom, 2)
-                Form { content }
-                    .formStyle(.grouped)
-                    .scrollContentBackground(.hidden)
+                ScrollViewReader { proxy in
+                    Form { content }
+                        .formStyle(.grouped)
+                        .scrollContentBackground(.hidden)
+                        .onChange(of: model.scrollTarget, initial: true) { _, target in
+                            guard let target else { return }
+                            DispatchQueue.main.async {
+                                withAnimation { proxy.scrollTo(target, anchor: .top) }
+                                model.scrollTarget = nil
+                            }
+                        }
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -376,7 +507,7 @@ struct SettingsView: View {
         switch model.tab {
         case .general: general
         case .displays: DisplaysSettings()
-        case .brain: brain
+        case .ai: ai
         case .voice: voice
         case .activity: activity
         case .learning: learning
@@ -445,7 +576,7 @@ struct SettingsView: View {
     private func deleteActivity() {
         let alert = NSAlert()
         alert.messageText = "Delete your activity?"
-        alert.informativeText = "This removes your recent requests and the token counts from this Mac. You can't undo this. What Glide has learned is kept."
+        alert.informativeText = "This removes your recent requests, the pictures you attached and the token counts from this Mac. You can't undo this. What Glide has learned is kept."
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Delete").hasDestructiveAction = true
         guard alert.runModal() == .alertSecondButtonReturn else { return }
@@ -661,10 +792,11 @@ struct SettingsView: View {
                 }
             }
         } header: {
-            Text("Shortcuts")
+            Text("Shortcuts").id("shortcuts")
         } footer: {
             Text("Work from any app. Click a key to change it.")
         }
+        SavedTasksSection(store: .shared)
         Section {
             Picker(selection: model.binding({ Prefs.barAtBottom }, { Prefs.barAtBottom = $0 })) {
                 Text("Top of the screen").tag(false)
@@ -694,14 +826,42 @@ struct SettingsView: View {
         }
         Section {
             LabeledContent {
-                Button("Start fresh") { model.newConversation() }
+                Button("New chat") { model.newConversation() }
             } label: {
-                Text("Conversation")
-                Text("Glide remembers what you just asked. Start fresh to clear that.")
+                Text("Chat")
+                Text("Glide remembers what you just asked. A new chat clears that.")
             }
         }
         Section("About") {
-            Text(glideVersion).foregroundStyle(.secondary)
+            if updater.isOn {
+                LabeledContent {
+                    Button(updater.state == .checking ? "Checking…" : "Check for updates") { saveTokenAndCheck() }
+                        .disabled(updater.state == .checking)
+                } label: {
+                    Text(glideVersion)
+                    Text(updateStatus)
+                }
+                if updater.state == .needsAccess || updater.state == .denied {
+                    SecureField("GitHub token", text: $githubToken, prompt: Text("Not needed if gh is signed in"))
+                        .onSubmit { saveTokenAndCheck() }
+                }
+                Toggle(isOn: model.binding({ Prefs.autoUpdate }, { Prefs.autoUpdate = $0 })) {
+                    Text("Update automatically")
+                    Text("Glide installs new versions by itself and reopens while you're not using it.")
+                }
+            } else {
+                Text(glideVersion).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// The Keychain can wait on an unlock prompt, so it is written off the main thread, before the check reads it.
+    private func saveTokenAndCheck() {
+        let token = GitHubToken(githubToken)
+        githubToken = ""
+        Task.detached(priority: .userInitiated) {
+            if let token { GitHubToken.saved = token.value }
+            await MainActor.run { Updater.shared.check() }
         }
     }
 
@@ -731,7 +891,7 @@ struct SettingsView: View {
         Prefs.provider == "antigravity" || (Prefs.provider == "auto" && Providers.lastChoice == .antigravity)
     }
 
-    @ViewBuilder private var brain: some View {
+    @ViewBuilder private var ai: some View {
         Section {
             Picker(selection: model.binding({ Prefs.provider }, { Prefs.provider = $0 })) {
                 Text("Automatic").tag("auto")
@@ -752,24 +912,16 @@ struct SettingsView: View {
                     Text("Haiku").tag("haiku")
                     Text("Sonnet (recommended)").tag("sonnet")
                     Text("Opus").tag("opus")
+                    Text("Opus plan").tag(ModelTier.opusPlan)
                 } label: {
-                    Text("Claude model")
-                    Text("Sonnet is fast and accurate. Opus for the hardest tasks. Haiku makes more mistakes.")
+                    Text("Model for new chats")
+                    Text("Sonnet is fast and accurate. Opus for the hardest tasks. Opus plan: Opus plans long jobs and Sonnet does the steps. Haiku makes more mistakes. You can also change it in Chat. That starts a new chat.")
                 }
                 if Prefs.model != ModelTier.fast {
                     Toggle(isOn: model.binding({ Prefs.fastModelForSimple }, { Prefs.fastModelForSimple = $0 })) {
                         Text("Use a faster, cheaper model for simple requests")
                         Text("Simple requests like open, scroll or play use Haiku. Anything longer or harder uses your model.")
                     }
-                }
-            }
-            if !onAntigravity, Prefs.provider != "custom" {
-                Picker(selection: model.binding({ ComplexMode.model }, { ComplexMode.model = $0 })) {
-                    Text("Opus (recommended)").tag("opus")
-                    Text("Sonnet").tag("sonnet")
-                } label: {
-                    Text("Model for Complex mode")
-                    Text("Used for long jobs. If it isn't available, Glide uses the model above.")
                 }
             }
             Picker(selection: model.binding({ Prefs.effort }, { Prefs.effort = $0 })) {
@@ -782,6 +934,11 @@ struct SettingsView: View {
             }
         }
         Section {
+            Toggle(isOn: model.binding({ Prefs.fileAccess }, { Prefs.fileAccess = $0 })) {
+                Text("Read and save files")
+                Text("In Downloads, Documents and Desktop. For jobs like \"skip anyone already in leads.csv\" or saving a list.")
+            }
+            .disabled(onAntigravity)
             Toggle("Run terminal commands and edit files", isOn: model.binding({ Prefs.terminalAndFiles }, { Prefs.terminalAndFiles = $0 }))
                 .disabled(onAntigravity)
             Toggle("Search the web", isOn: model.binding({ Prefs.web }, { Prefs.web = $0 }))
@@ -800,6 +957,7 @@ struct SettingsView: View {
                 Text("Glide always asks before paying for anything.")
             }
         }
+        NeverTouchSection()
         Section("Always keep in mind") {
             TextEditor(text: model.binding({ Prefs.instructions }, { Prefs.instructions = $0 }))
                 .font(.system(size: 13))
@@ -814,7 +972,7 @@ struct SettingsView: View {
         Section {
             Toggle(isOn: model.binding({ Prefs.handsFree }, { [model] on in model.setHandsFree(on) })) {
                 Text("Hands-free")
-                Text("Just talk. Glide acts when you speak to it and ignores the rest. Say \"that's all Glide\" to turn it off. Audio stays on your Mac; what it hears goes to the AI picked in Brain as text to decide.")
+                Text("Just talk. Glide acts when you speak to it and ignores the rest. Say \"that's all Glide\" to turn it off. Audio stays on your Mac; what it hears goes to the AI picked in Settings > AI as text to decide.")
             }
         }
         Section("Voice typing") {
@@ -849,6 +1007,7 @@ struct SettingsView: View {
                      : "Used to turn your voice into text. This Mac can't do that for this language by itself, so what you say while holding the shortcut is sent to Apple.")
             }
         }
+        PersonalWordsSection(text: model.binding({ Prefs.personalWords }, { Prefs.personalWords = $0 }))
         Section("Troubleshooting") {
             LabeledContent {
                 Button("Copy voice report") {
@@ -891,14 +1050,14 @@ struct SettingsView: View {
         .sorted { $0.name < $1.name }
 
     @ViewBuilder private var permissions: some View {
-        HealthCheckSection(health: health)
-        Section {
-            ClaudeStatusRow()
-        }
         Section {
             TimelineView(.periodic(from: .now, by: 1)) { _ in
+                // Hands-free always listens through Apple's recogniser, so trying it once shows these too.
+                let shown = Permission.shown(builtInVoice: speech.selected == .apple || UserDefaults.standard.object(forKey: "handsFree") != nil)
                 VStack(spacing: 0) {
-                    ForEach(Permission.all) { p in
+                    ForEach(shown) { p in
+                        let granted = p.granted()
+                        let stuck = p.tccService != nil && Permission.mayBeStuck(askedAt: Prefs.permissionAskedAt(p.title), granted: granted)
                         HStack(spacing: 12) {
                             Image(systemName: p.icon)
                                 .foregroundStyle(theme.ink)
@@ -906,31 +1065,38 @@ struct SettingsView: View {
                                 .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(theme.ink.opacity(0.12)))
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(p.title)
-                                Text(p.why).font(.caption).foregroundStyle(.secondary)
+                                Text(p.required ? p.why : "Needed for hands-free and the built-in voice model. " + p.why).font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
-                            if p.granted() {
+                            if granted {
                                 Label("Allowed", systemImage: "checkmark.circle.fill").foregroundStyle(Theme.on)
                             } else {
-                                if p.tccService != nil {
-                                    Button("Reset", action: p.reset)
-                                }
-                                Button("Allow", action: p.request)
+                                if stuck { Button("Reset", action: p.reset) }
+                                Button("Allow", action: p.ask)
                             }
                         }
                         .frame(height: 50)
-                        if !p.granted(), p.tccService != nil {
+                        if stuck {
                             Text("Use Reset if Glide is switched on in System Settings but still asks.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity, alignment: .trailing)
                                 .padding(.bottom, 8)
                         }
-                        if p.id != Permission.all.last?.id { Divider() }
+                        if p.id != shown.last?.id { Divider() }
                     }
                 }
             }
         }
+        Section {
+            ClaudeStatusRow()
+        }
+        HealthCheckSection(health: health)
+            .task(id: model.checkNow) {
+                guard model.checkNow > model.checkedNow else { return }
+                model.checkedNow = model.checkNow
+                await health.run()
+            }
     }
 }
 
@@ -940,8 +1106,9 @@ final class SettingsWindow {
     private var window: NSWindow?
     var isVisible: Bool { window?.isVisible == true }
 
-    func show(_ tab: SettingsTab) {
+    func show(_ tab: SettingsTab, scrollTo section: String? = nil) {
         model.tab = tab
+        model.scrollTarget = section
         if window == nil {
             // Fits small screens: never taller than the space under the menu bar.
             let room = (NSScreen.main?.visibleFrame.height ?? 560) - 20
@@ -1152,5 +1319,123 @@ struct DisplaysSettings: View {
     private func name(_ screen: GlideScreen) -> Binding<String> {
         Binding(get: { prefs.names[screen.info.uuid] ?? "" },
                 set: { prefs.names[screen.info.uuid] = $0.isEmpty ? nil : $0 })
+    }
+}
+
+struct PersonalWordsSection: View {
+    @Binding var text: String
+
+    var body: some View {
+        Section("Words to know") {
+            TextEditor(text: $text)
+                .font(.system(size: 13))
+                .scrollContentBackground(.hidden)
+                .frame(height: 84)
+            Text("Names and words you use, one per line, like Ansh, Surat or theek hai. Every speech model on this Mac listens for them. Up to 100.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+struct SavedTasksSection: View {
+    @ObservedObject var store: SavedTasks
+    @State private var name = ""
+    @State private var request = ""
+    @State private var problem: String?
+
+    var body: some View {
+        Section {
+            ForEach(store.all) { task in
+                LabeledContent {
+                    Button { store.remove(task) } label: { Image(systemName: "trash") }
+                        .buttonStyle(.borderless)
+                        .help("Remove this saved task")
+                        .accessibilityLabel("Remove \(task.name)")
+                } label: {
+                    Text(task.name).lineLimit(1)
+                    Text(task.request).lineLimit(2)
+                }
+            }
+            TextField("New task name", text: $name, prompt: Text("Morning check"))
+            TextField("What Glide does", text: $request, prompt: Text("Open my calendar and tell me today's meetings"), axis: .vertical)
+                .lineLimit(1...4)
+            HStack {
+                Text(problem ?? " ").font(.caption).foregroundStyle(Color.red).lineLimit(1)
+                Spacer()
+                Button("Save task") {
+                    problem = store.save(name: name, request: request)
+                    if problem == nil {
+                        name = ""
+                        request = ""
+                    }
+                }
+                .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || request.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        } header: {
+            Text("Saved tasks").id("saved")
+        } footer: {
+            Text("Run one from the menu bar, or say \"run\" and its name. Glide does it fresh each time, with the same checks as when you type it.")
+        }
+    }
+}
+
+struct NeverTouchSection: View {
+    @State private var apps: [String: String]
+    private let save: ([String: String]) -> Void
+
+    init(apps: [String: String] = NeverTouch.apps, save: @escaping ([String: String]) -> Void = { NeverTouch.apps = $0 }) {
+        _apps = State(initialValue: apps)
+        self.save = save
+    }
+
+    var body: some View {
+        Section {
+            ForEach(apps.sorted { $0.value.localizedCaseInsensitiveCompare($1.value) == .orderedAscending }, id: \.key) { bundle, name in
+                LabeledContent {
+                    Button {
+                        apps[bundle] = nil
+                        save(apps)
+                    } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(.secondary)
+                        .help("Let Glide use \(name) again")
+                        .accessibilityLabel("Remove \(name)")
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(nsImage: Self.icon(bundle)).resizable().frame(width: 18, height: 18)
+                        Text(name).lineLimit(1).truncationMode(.tail)
+                    }
+                }
+            }
+            LabeledContent {
+                Button("Add app…", action: choose)
+            } label: {
+                Text(apps.isEmpty ? "No apps yet" : "Add another app")
+                Text("For example your password manager or banking app.")
+            }
+        } header: {
+            Text("Apps Glide must never touch")
+        } footer: {
+            Text("Glide won't click, type in or read these apps, and leaves their windows out of every picture it takes, so it never sees them. If one is in front, Glide stops and says so. Voice typing still types what you say into them.")
+        }
+    }
+
+    private static func icon(_ bundle: String) -> NSImage {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) else {
+            return NSImage(systemSymbolName: "app.dashed", accessibilityDescription: nil) ?? NSImage()
+        }
+        return NSWorkspace.shared.icon(forFile: url.path)
+    }
+
+    private func choose() {
+        let panel = NSOpenPanel()
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.allowedContentTypes = [.application]
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Add"
+        panel.message = "Choose the apps Glide must never touch."
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls { NeverTouch.add(appAt: url, to: &apps) }
+        save(apps)
     }
 }

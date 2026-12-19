@@ -34,12 +34,19 @@ protocol Desktop: AnyObject {
     func elements() async -> ElementTable?
     /// Nil when element `id` is still `listed`, on the display being shown and not covered; otherwise why not.
     func blocker(of id: Int, listed: UIElement) async -> String?
+    /// The display frames show now, in global points (top-left origin). Nil when nothing is captured.
+    func frameBounds() -> CGRect?
+    /// Why `action` may not run because it would land in an app the user told Glide never to touch. Checked before
+    /// the safety gate reads anything there.
+    func refusal(for action: Action) async -> String?
 }
 
 extension Desktop {
     func use(display number: Int) async throws {
         throw GlideError("there is only one display")
     }
+    func frameBounds() -> CGRect? { nil }
+    func refusal(for action: Action) async -> String? { nil }
     func elements() async -> ElementTable? { nil }
     func blocker(of id: Int, listed: UIElement) async -> String? { "elements cannot be checked here" }
 }
@@ -79,6 +86,8 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
     private let reader = ElementReader()
     /// The display area the element table was last read for; ids are refused once frames show another.
     private var tableBounds = CGRect.zero
+    /// Apps on the never-touch list that the running stream leaves out of its frames.
+    private var excluded = Set<pid_t>()
 
     var pointer: GlidePointer?
     var hold: Hold?
@@ -160,8 +169,8 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
     }
 
     private func focusedScreen(in screens: [GlideScreen]) async -> GlideScreen? {
-        guard screens.count > 1, let pid = await frontmost()?.processIdentifier,
-              let window = focusedWindow(of: pid), let rect = frame(of: window)
+        guard screens.count > 1, let front = await frontmost(), !NeverTouch.blocks(bundle: front.bundleIdentifier),
+              let window = focusedWindow(of: front.processIdentifier), let rect = frame(of: window)
         else { return nil }
         return Displays.screen(of: rect, in: screens)
     }
@@ -218,7 +227,8 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
             throw GlideError("no display found")
         }
         let own = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
-        let filter = SCContentFilter(display: display, excludingApplications: own, exceptingWindows: [])
+        let untouchable = content.applications.filter { NeverTouch.blocks(bundle: $0.bundleIdentifier) }
+        let filter = SCContentFilter(display: display, excludingApplications: own + untouchable, exceptingWindows: [])
         let config = SCStreamConfiguration()
         let pixelScale = Double(filter.pointPixelScale)
         config.width = Int(Double(display.width) * pixelScale)
@@ -235,6 +245,7 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
             bounds = CGDisplayBounds(display.displayID)
             scale = min(1, frameLongEdge / max(bounds.width, bounds.height))
             stream = s
+            excluded = Set(untouchable.map(\.processID))
         }
         do { try await s.startCapture() } catch {
             lock.withLock { stream = nil }
@@ -271,11 +282,23 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
 
     private func newest() async throws -> CVPixelBuffer {
         try await start()
+        try await keepUntouchableOut()
         for _ in 0..<60 {
             if let b = lock.withLock({ latest }) { return b }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
         throw GlideError("the screen stream produced no frames")
+    }
+
+    /// A stream's filter only leaves out the apps that had windows when it started. A listed app that has come on
+    /// screen since, or was added to the list since, starts a new stream; if it still is not left out, no frame is given.
+    private func keepUntouchableOut() async throws {
+        let refused = GlideError("An app the user told Glide never to touch is on screen and could not be left out of the picture, so no picture was taken. Try again in a moment.")
+        guard let shown = NeverTouch.shown() else { throw refused }
+        if shown.isSubset(of: lock.withLock({ excluded })) { return }
+        stop()
+        try await start()
+        guard let again = NeverTouch.shown(), again.isSubset(of: lock.withLock({ excluded })) else { throw refused }
     }
 
     private func frontmost() async -> NSRunningApplication? {
@@ -346,8 +369,11 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
         let front = await MainActor.run { NSWorkspace.shared.frontmostApplication }
         let focused = await focusedScreen(in: await Displays.current())
         let app = focused?.allowed == false ? nil : front
+        let untouchable = NeverTouch.blocks(bundle: app?.bundleIdentifier)
         var line = "Frontmost app: \(app?.localizedName ?? "unknown")"
-        if let pid = app?.processIdentifier {
+        if untouchable {
+            line += " (on the user's list of apps Glide must never touch: its windows are left out of the picture, nothing in it is read, and no step can be taken in it)"
+        } else if let pid = app?.processIdentifier {
             var window: CFTypeRef?
             var title: CFTypeRef?
             if let root = AXAccess.application(pid, timeout: 0.6),
@@ -372,7 +398,9 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
     }
 
     func elements() async -> ElementTable? {
-        guard AXIsProcessTrusted(), let app = await frontmost(), app.processIdentifier != getpid() else { return nil }
+        guard AXIsProcessTrusted(), let app = await frontmost(), app.processIdentifier != getpid(),
+              !NeverTouch.blocks(bundle: app.bundleIdentifier)
+        else { return nil }
         let (area, k) = lock.withLock { (bounds, scale) }
         guard area != .zero else { return nil }
         let table = reader.read(pid: app.processIdentifier, bounds: area, scale: k).table
@@ -386,7 +414,14 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
         }
         if let reason = listed.staleReason(now: reader.reread(id: id)) { return reason }
         guard let p = screenRect(x: listed.center.x, y: listed.center.y, width: 0, height: 0)?.origin else { return "no display is being shown" }
+        if NeverTouch.refusal(front: nil, points: [p]) != nil {
+            return "an app the user told Glide never to touch is on top of it"
+        }
         return reader.isCovered(id: id, at: p) ? "something else is on top of it" : nil
+    }
+
+    func frameBounds() -> CGRect? {
+        lock.withLock { bounds == .zero ? nil : bounds }
     }
 
     /// A rectangle in frame pixels as global screen points (top-left origin).
@@ -468,8 +503,40 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    func refusal(for action: Action) async -> String? {
+        let list = NeverTouch.apps
+        guard !list.isEmpty else { return nil }
+        let points: [(Double, Double)]
+        switch action {
+        case .wait:
+            return nil
+        case let .open(target, app):
+            return NeverTouch.blocksOpening(target, app: app, in: list) ? NeverTouch.refusal("The app that opens \(String(target.prefix(80)))") : nil
+        case let .window(_, app), let .moveWindow(_, app):
+            guard let pid = try? await appPID(named: app) else { return nil }
+            let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+            return NeverTouch.blocks(bundle: bundle, in: list) ? NeverTouch.refusal(NeverTouch.name(of: bundle, in: list)) : nil
+        case let .click(x, y, _, _, _), let .move(x, y), let .scroll(x, y, _, _):
+            points = [(x, y)]
+        case let .drag(x, y, toX, toY):
+            points = [(x, y), (toX, toY)]
+        case let .key(combo, _):
+            if let why = NeverTouch.screenshotRefusal(combo) { return why }
+            points = []
+        case .type:
+            points = []
+        }
+        if !points.isEmpty {
+            try? await start()
+            guard frameBounds() != nil else { return "Glide could not tell which app is under that spot, so nothing was done. Look again." }
+        }
+        let global = points.map { point($0.0, $0.1) }
+        return NeverTouch.refusal(front: await frontmost()?.bundleIdentifier, points: global, list: list)
+    }
+
     func perform(_ action: Action) async throws {
         try Task.checkCancellation()
+        if let why = await refusal(for: action) { throw GlideError(why) }
         switch action {
         case let .open(target, app):
             try await openTarget(target, app: app)

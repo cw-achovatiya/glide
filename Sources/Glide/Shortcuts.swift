@@ -3,9 +3,8 @@ import Foundation
 
 /// Things the user can do from anywhere with a key combination they choose.
 enum GlideAction: String, CaseIterable, Identifiable {
-    case toggleGlide, stopTask, pauseTask, openChat, typeRequest, newChat, toggleComplex, toggleHandsFree, toggleAssistant, toggleVoiceTyping, pauseHour
-    // New cases go last: the position is the saved hot key id.
-    case stopSpeaking, skipSpeech
+    case toggleGlide, stopTask, pauseTask, openChat, typeRequest, newChat, toggleHandsFree, toggleAssistant, toggleVoiceTyping, pauseHour
+    case stopSpeaking, skipSpeech, markArea, toggleDoNotInterrupt
 
     var id: String { rawValue }
 
@@ -16,29 +15,41 @@ enum GlideAction: String, CaseIterable, Identifiable {
         case .pauseTask: return "Pause or resume what Glide is doing"
         case .openChat: return "Open the chat"
         case .typeRequest: return "Type a request"
-        case .newChat: return "Start a new chat"
-        case .toggleComplex: return "Complex mode on or off"
+        case .newChat: return "New chat"
         case .toggleHandsFree: return "Hands-free on or off"
         case .toggleAssistant: return "Assistant on or off"
         case .toggleVoiceTyping: return "Voice typing on or off"
         case .pauseHour: return "Pause Glide for an hour"
         case .stopSpeaking: return "Stop Glide talking"
         case .skipSpeech: return "Skip to the next sentence"
+        case .markArea: return "Mark an area on screen"
+        case .toggleDoNotInterrupt: return "Don't interrupt on or off"
         }
     }
 
+    /// Each action's place in the hot key ids. New actions go last; a removed one leaves a gap (nil), so
+    /// no other action changes its id. Slot 6 was Complex mode.
+    private static let slots: [GlideAction?] = [
+        .toggleGlide, .stopTask, .pauseTask, .openChat, .typeRequest, .newChat, nil, .toggleHandsFree, .toggleAssistant,
+        .toggleVoiceTyping, .pauseHour, .stopSpeaking, .skipSpeech, .markArea, .toggleDoNotInterrupt,
+    ]
+
     /// What Carbon calls this key. The Ask Glide key is 1; actions start at 10.
-    var hotKeyID: UInt32 { 10 + UInt32(Self.allCases.firstIndex(of: self) ?? 0) }
+    var hotKeyID: UInt32 { 10 + UInt32(Self.slots.firstIndex(of: self) ?? 0) }
 
     static func from(hotKeyID id: UInt32) -> GlideAction? {
         let i = Int(id) - 10
-        return allCases.indices.contains(i) ? allCases[i] : nil
+        return slots.indices.contains(i) ? slots[i] : nil
     }
 
     var standard: Shortcut? {
         switch self {
         case .toggleGlide: return Shortcut(code: UInt32(kVK_ANSI_G), modifiers: UInt32(controlKey | optionKey), label: "⌃⌥" + Self.keyName(kVK_ANSI_G, "G"))
         case .stopTask: return Shortcut(code: UInt32(kVK_ANSI_Period), modifiers: UInt32(controlKey | optionKey), label: "⌃⌥" + Self.keyName(kVK_ANSI_Period, "."))
+        // The menu bar icon can sit behind the notch, so Chat needs a way in that doesn't use it.
+        case .openChat: return Shortcut(code: UInt32(kVK_ANSI_C), modifiers: UInt32(controlKey | optionKey), label: "⌃⌥" + Self.keyName(kVK_ANSI_C, "C"))
+        case .markArea: return Shortcut(code: UInt32(kVK_ANSI_M), modifiers: UInt32(controlKey | optionKey), label: "⌃⌥" + Self.keyName(kVK_ANSI_M, "M"))
+        case .toggleDoNotInterrupt: return Shortcut(code: UInt32(kVK_ANSI_D), modifiers: UInt32(controlKey | optionKey), label: "⌃⌥" + Self.keyName(kVK_ANSI_D, "D"))
         default: return nil
         }
     }
@@ -54,7 +65,15 @@ enum Shortcuts {
 
     /// The user's choice, else the standard one. Clearing a key is a choice too.
     static func shortcut(for action: GlideAction, _ d: UserDefaults = .standard) -> Shortcut? {
-        guard let saved = d.dictionary(forKey: key(action)) else { return action.standard }
+        guard let saved = d.dictionary(forKey: key(action)) else {
+            // A standard key added in an update must not take a combination the user already gave another action.
+            guard let standard = action.standard else { return nil }
+            let taken = GlideAction.allCases.contains { other in
+                guard other != action, let mine = d.dictionary(forKey: key(other)) else { return false }
+                return mine["code"] as? Int == Int(standard.code) && mine["modifiers"] as? Int == Int(standard.modifiers)
+            }
+            return taken ? nil : standard
+        }
         guard let code = saved["code"] as? Int, let modifiers = saved["modifiers"] as? Int, let label = saved["label"] as? String else { return nil }
         return Shortcut(code: UInt32(code), modifiers: UInt32(modifiers), label: label)
     }

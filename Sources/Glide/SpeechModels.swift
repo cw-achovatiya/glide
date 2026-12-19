@@ -86,6 +86,8 @@ enum SpeechBackend {
             let manager = AsrManager()
             try await manager.loadModels(models)
             return { samples in
+                // Read each time, so a word added in Settings counts from the next sentence.
+                await manager.setCustomVocabulary(Prefs.wordList.map { CustomVocabularyTerm(text: $0) })
                 var state = try TdtDecoderState()
                 return try await manager.transcribe(samples, decoderState: &state).text
             }
@@ -97,8 +99,13 @@ enum SpeechBackend {
             return { samples in
                 // Always detect the language. Told the audio is English, Whisper translates Hindi,
                 // and a translated command can mean something else entirely.
-                let options = DecodingOptions(detectLanguage: true, skipSpecialTokens: true, withoutTimestamps: true)
-                return try await box.value.transcribe(audioArray: samples, decodeOptions: options).map(\.text).joined(separator: " ")
+                var options = DecodingOptions(detectLanguage: true, skipSpecialTokens: true, withoutTimestamps: true)
+                let words = Prefs.wordList
+                if !words.isEmpty, let tokenizer = box.value.tokenizer {
+                    options.promptTokens = tokenizer.encode(text: " " + words.joined(separator: ", "))
+                }
+                let text = try await box.value.transcribe(audioArray: samples, decodeOptions: options).map(\.text).joined(separator: " ")
+                return SpeechAudio.repeatsPrompt(text, words: words) ? "" : text
             }
         }
     }

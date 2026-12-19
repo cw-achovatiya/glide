@@ -110,6 +110,8 @@ private final class FakeDesktop: Desktop {
     }
     func settle() async {}
     func context() async -> String { "" }
+    var refuse: String?
+    func refusal(for action: Action) async -> String? { refuse }
 }
 
 private final class FakePresenter: Presenter {
@@ -131,12 +133,18 @@ struct GatedToolsTests {
     private let presenter = FakePresenter()
     private let gate: SafetyGate
     private let tools: Tools
-    private final class Screen { var target: ActionTarget? = element("Send") }
+    private final class Screen {
+        var target: ActionTarget? = element("Send")
+        var probes = 0
+    }
     private let screen = Screen()
 
     init() {
         let screen = screen
-        gate = SafetyGate(probe: { _ in screen.target }, askBeforeSending: { false })
+        gate = SafetyGate(probe: { _ in
+            screen.probes += 1
+            return screen.target
+        }, askBeforeSending: { false })
         tools = Tools(desktop: desktop, presenter: presenter, gate: gate)
     }
 
@@ -149,6 +157,16 @@ struct GatedToolsTests {
         gate.begin(request: "reply to Rahul")
         let result = await act([press])
         #expect(presenter.asked.count == 1)
+        #expect(desktop.performed.isEmpty)
+        #expect(result["isError"] as? Bool == true)
+    }
+
+    @Test func aStepInANeverTouchAppStopsBeforeTheGateReadsTheScreen() async {
+        gate.begin(request: "send it")
+        desktop.refuse = "Banking is on the user's list of apps Glide must never touch"
+        let result = await act([press])
+        #expect(screen.probes == 0)
+        #expect(presenter.asked.isEmpty)
         #expect(desktop.performed.isEmpty)
         #expect(result["isError"] as? Bool == true)
     }
@@ -167,6 +185,27 @@ struct GatedToolsTests {
         _ = await act([press])
         #expect(presenter.asked.count == 1)
         #expect(desktop.performed.count == 1)
+    }
+
+    @Test func aSendThatRanIsNeverRepeatedByThePlanOnItsOwn() async throws {
+        _ = try tools.planner.set(goal: "Email three people", steps: ["Email Ana", "Email Raj", "Email Li"])
+        tools.planner.turnStarted()
+        gate.begin(request: "send it")
+        _ = await act([press])
+        #expect(desktop.performed.count == 1)
+        guard case .ask = tools.planner.afterTurn(reply: "Sent.", screenUnchanged: false) else {
+            Issue.record("expected Glide to ask")
+            return
+        }
+    }
+
+    @Test func theModelReachesThePlanThroughTools() async {
+        let set = await tools.call("plan_set", ["goal": "Tidy", "steps": ["One", "Two"]])
+        #expect(set["isError"] == nil)
+        let done = await tools.call("step_done", ["evidence": "seen it"])
+        #expect((done["content"] as? [[String: Any]])?.first?["text"] as? String == "Done. Now step 2: Two")
+        let bad = await tools.call("plan_set", ["goal": "Tidy", "steps": "One"])
+        #expect(bad["isError"] as? Bool == true)
     }
 
     @Test func aRequestToSendDoesNotCoverPaying() async {

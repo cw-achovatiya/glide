@@ -46,11 +46,13 @@ final class Journal {
         tokens = tokens + more
     }
 
-    func request(_ text: String) {
+    /// `pictures` are attachment file names; the pictures themselves never go in the journal.
+    func request(_ text: String, pictures: [String] = []) {
         if entry != nil {
-            steps.append("user added while it was working: \(text.prefix(300))")
+            steps.append("user added while it was working: \(text.prefix(300))" + (pictures.isEmpty ? "" : " (pictures: \(pictures.joined(separator: ", ")))"))
             return
         }
+        defer { if !pictures.isEmpty { entry?["pictures"] = pictures } }
         began = Date()
         _ = ActionLog.shared.drain()
         _ = ActionLog.shared.drainSent()
@@ -146,6 +148,7 @@ final class Journal {
                 let path = home.appendingPathComponent(name).path
                 if fm.fileExists(atPath: path), (try? fm.removeItem(atPath: path)) == nil { ok = false }
             }
+            Attachments.removeAll(except: [], in: home.appendingPathComponent("attachments"))
             if !fm.fileExists(atPath: home.appendingPathComponent("journal.jsonl").path) {
                 moveReviewCursor(in: home) { _ in 0 }
             }

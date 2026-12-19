@@ -121,6 +121,8 @@ final class CarefulDesktop: Desktop {
     func use(display number: Int) async throws { try await base.use(display: number) }
     func elements() async -> ElementTable? { await base.elements() }
     func blocker(of id: Int, listed: UIElement) async -> String? { await base.blocker(of: id, listed: listed) }
+    func frameBounds() -> CGRect? { base.frameBounds() }
+    func refusal(for action: Action) async -> String? { await base.refusal(for: action) }
 
     func perform(_ action: Action) async throws {
         let start = Date()

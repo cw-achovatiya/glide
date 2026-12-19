@@ -153,7 +153,7 @@ final class Gate {
         if let session { message = ACP.request(3 + served, "session/prompt", ["sessionId": session, "prompt": [["type": "text", "text": text]]]) }
         guard let p = process, send(message) else {
             kill()
-            return trouble("Check that it is signed in, in Settings > Brain.")
+            return trouble("Check that it is signed in, in Settings > AI.")
         }
         served += 1
         // A hung request must not wedge listening; terminating ends the blocking read below.
@@ -183,7 +183,7 @@ final class Gate {
                 kill()
                 Providers.forget()
                 let text = event["result"] as? String ?? ""
-                return trouble(text.isEmpty ? "Check that the AI is signed in (Settings > Brain)." : String(FriendlyError.message(for: text).prefix(160)))
+                return trouble(text.isEmpty ? "Check that the AI is signed in (Settings > AI)." : String(FriendlyError.message(for: text).prefix(160)))
             }
             let reply = (event["result"] as? String ?? "").uppercased()
             let verdict = [Verdict.ignore, .stop, .exit, .status, .next, .wait, .act].first { reply.contains($0.rawValue) } ?? .ignore
@@ -192,7 +192,7 @@ final class Gate {
         }
         let why = log?.lastLine ?? ""
         kill()
-        return trouble(why.isEmpty ? "Check your internet, and that the AI is signed in (Settings > Brain)." : String(FriendlyError.message(for: why).prefix(160)))
+        return trouble(why.isEmpty ? "Check your internet, and that the AI is signed in (Settings > AI)." : String(FriendlyError.message(for: why).prefix(160)))
     }
 
     private func send(_ message: [String: Any]) -> Bool {
@@ -293,6 +293,8 @@ final class Gate {
 @MainActor
 final class Listener {
     var onUtterance: ((String) -> Void)?
+    /// The first words of an utterance were heard.
+    var onSpeechStart: (() -> Void)?
     /// What has been said so far, as soon as the speaker pauses. They may still go on.
     var onPause: ((String) -> Void)?
     var onFailure: ((String) -> Void)?
@@ -645,6 +647,7 @@ final class Listener {
         r.shouldReportPartialResults = true
         r.addsPunctuation = true
         r.requiresOnDeviceRecognition = true
+        r.contextualStrings = Prefs.wordList
         request = r
         feed.set(r)
         let began = Date()
@@ -657,6 +660,7 @@ final class Listener {
                 if let heard, !heard.isEmpty, heard != self.lastSegment {
                     let full = self.committed.isEmpty ? heard : self.committed + " " + heard
                     if full != self.partial {
+                        if self.partial.isEmpty { self.onSpeechStart?() }
                         self.partial = full
                         if !self.isEcho(full) { SpeechActivity.shared.heard() }
                         self.bargeIn(full)
@@ -846,6 +850,7 @@ final class Listener {
         else { return "" }
         let request = SFSpeechURLRecognitionRequest(url: url)
         request.requiresOnDeviceRecognition = true
+        request.contextualStrings = Prefs.wordList
         request.shouldReportPartialResults = false
         // The recogniser calls back on one queue; this only stops a late error resuming a second time.
         final class Done: @unchecked Sendable { var value = false }

@@ -4,6 +4,15 @@ enum AgentEvent {
     case working(String)
     /// Something the agent wrote to the user while still working.
     case said(String)
+    /// A tool call began. `command` is the shell command, only while terminal access is on.
+    case tool(id: String, what: String, command: String?)
+    /// `output` is the end of a shell command's output, only for calls that came with a command.
+    case toolEnded(id: String, failed: Bool, output: String?)
+    /// Thinking and reply text that streamed in since the last one, never saved.
+    case live(thinking: String, text: String)
+    /// The agent's own plan (Antigravity), sent whole each time it changes.
+    case plan([String])
+    case retrying(String)
     case finished(String)
     case failed(String)
 }
@@ -98,6 +107,39 @@ let elementPrompt = """
     the next ones rely on, and when an act stops on a miss, replan from what it returned.
     """
 
+/// Always in the prompt: how to carry a task of many steps or many items to the end.
+let longTaskPrompt = """
+
+
+    Long tasks, ones with many steps or many items, are done together with the user, who can see what you write in \
+    the chat and can write to you at any time.
+    - For a job of 3 or more steps, first call plan_set with the goal and the steps (with how many, what to skip and \
+    where the result goes). Ask only about something that would change the result; otherwise start. Call step_done as \
+    each step is seen done, step_blocked when you need the user. Glide shows the plan as a checklist and tells you to \
+    carry on when a turn ends with steps left, so end a turn early only to ask the user something.
+    - Every few steps write one short plain sentence about where you are ("12 of 25 found, 4 skipped as already in your \
+    list"), then carry on without waiting.
+    - Before adding an item, check it against what the user said to skip and against what you already have.
+    - Record only what you saw on screen or in a file. Write "not found" for the rest; never guess a name, title, \
+    company, email or number.
+    - Do not stop because a page ended or one approach failed: scroll, paginate or change the search. Finish at the \
+    number asked for, when there is provably no more, or when the user says stop. Report found against asked.
+    - A message from the user mid-task is a conversation: answer a question and keep going, apply a correction to the \
+    plan and to what you already did.
+    - Work at a human pace on websites. On a captcha, login, usage limit or unusual-activity warning, stop and hand it \
+    to the user; do not retry or work around it.
+    - When a long task is done, give the count, what was skipped and anything you could not verify.
+    """
+
+/// Added to `longTaskPrompt` while Glide may use files.
+let taskFilePrompt = """
+
+    - Read every file the user mentions first (Downloads, Documents and Desktop are open to you), and say how many \
+    entries you read from it. If you cannot read it, say so and ask for a CSV or for it to be opened on screen.
+    - Save each result as soon as you have verified it, with where you saw it, in a file in ~/Downloads (CSV for \
+    lists), and say where. Never hold results only in the conversation.
+    """
+
 /// One long-lived `claude` process. Requests go in as stream-json user messages, so the session stays warm
 /// and remembers the conversation; a message sent while it is working steers the running task.
 final class Agent {
@@ -109,24 +151,39 @@ final class Agent {
     /// The fast model, when this is the helper session for simple requests.
     private let tier: String?
     private var launchedWith: [String] = []
-    private var complex: Bool { fixedModel == nil && tier == nil && ComplexMode.on }
+    /// Test runs get no shell, files or web: they must not be able to touch the real Mac.
+    private var usesFiles: Bool {
+        fixedModel == nil && Prefs.usesFiles && Prefs.provider != Provider.antigravity.rawValue
+            && !(Prefs.provider == "auto" && Providers.lastChoice == .antigravity)
+    }
     private var settings: [String] {
-        // Test runs get no shell, files or web: they must not be able to touch the real Mac.
-        [tier ?? fixedModel ?? (complex ? ComplexMode.model : Prefs.model), complex ? ComplexMode.effort : Prefs.effort,
-         fixedModel != nil ? "" : complex ? ComplexMode.tools(adding: Prefs.tools) : Prefs.tools,
-         systemPrompt + (Prefs.elementControl ? elementPrompt : "") + (complex ? ComplexMode.prompt : "") + Prefs.promptAdditions,
+        [tier ?? fixedModel ?? ModelTier.cliModel(Prefs.model, planOpen: planner.isOpen), Prefs.effort, fixedModel != nil ? "" : Prefs.tools,
+         systemPrompt + (Prefs.elementControl ? elementPrompt : "") + longTaskPrompt + (usesFiles ? taskFilePrompt : "")
+             + Prefs.promptAdditions,
          fixedProvider?.rawValue ?? Prefs.provider, Prefs.customURL, Prefs.customModel, Providers.customToken]
+    }
+    private static var fileFolders: [String] {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return ["Downloads", "Documents", "Desktop"].map { home.appendingPathComponent($0).path }
     }
     private var provider = Provider.claude
     private var stderr: StderrLog?  // kept so the log keeps reading after the process is let go
     private var meter = CostMeter()
     // The ACP session (agy): its id once created, prompts waiting for it, prompts not yet answered.
     private var session: String?
-    private var waiting: [[String: Any]] = []
+    private var waiting: [(object: [String: Any], pictures: Int)] = []
+    /// What agy said in its initialize reply; nil until then.
+    private var takesImages: Bool?
     private var prompts: [Int] = []
     private var nextID = 0
     private var reply = ""
+    /// How much of `reply` agy wrote before a tool call and Glide already showed, and the last such message.
+    private var replySaid = 0
+    private var lastSaid = ""
     private var newSession: [String: Any]?
+    private var live = LiveBatch()
+    /// Shell calls of the running task, whose output the chat shows.
+    private var shellCalls: Set<String> = []
 
     private let desktop: Desktop
     private let server: MCPServer
@@ -142,11 +199,20 @@ final class Agent {
     private var stopping = false
     private var stopReason: String?
     private var generation = 0
-    private var toolUses = 0
+    private var budget = StepBudget()
+    /// What the running task has done and said, kept for a new session if it ends part way.
+    private var steps: [String] = []
+    /// A task is sent again at most once after a passing failure.
+    private var retried = false
+    /// Between deciding to send the task again and sending it, when nothing is pending but the task is not over.
+    private var resending = false
     private var contextTokens = 0
     private var recap = Recap()
     /// The request now running, and whether the session it goes to has seen none of the earlier ones.
     private var asked = ""
+    /// The pictures sent with `asked`, so a resend carries them too.
+    private var askedPictures: [Attachment] = []
+    private var askedPointer: CGPoint?
     private var freshSession = true
     /// Exchanges the other session handled, which this session has not been told about yet.
     private var missedExchanges = false
@@ -155,6 +221,8 @@ final class Agent {
     /// `fastAsked` holds the messages of the quick task now running there, empty when none is.
     private var fast: Agent?
     private var fastAsked: [String] = []
+    private var fastPictures: [Attachment] = []
+    private var fastPointer: CGPoint?
     private var fastGeneration = 0
     private var fastEnded = 0
     private static let fastIdle: TimeInterval = 300
@@ -163,6 +231,9 @@ final class Agent {
     private static let freshAboveTokens = 60_000
     private static let freshAfterIdle: TimeInterval = 120
     private lazy var journal: Journal? = fixedModel == nil ? Journal() : nil
+    private var planner: Planner { server.tools.planner }
+    /// The screen when a turn last ended without finishing this plan step, to tell a stuck step from a slow one.
+    private var planStall: (step: Int, frame: Data)?
     private let workdir: URL
 
     init(desktop: Desktop, server: MCPServer, model: String? = nil, provider: Provider? = nil, tier: String? = nil) {
@@ -178,56 +249,113 @@ final class Agent {
         queue.async { try? self.ensureProcess() }
     }
 
-    /// `written` runs on the main thread once the message has reached the process.
-    func send(_ text: String, written: (() -> Void)? = nil) {
-        deliver(text, written: written, quick: true)
+    /// `written` runs on the main thread once the message has reached the process. `pointer` is where the user had
+    /// the pointer when they began asking, in global points.
+    func send(_ text: String, attachments: [Attachment] = [], pointer: CGPoint? = nil, written: (() -> Void)? = nil) {
+        deliver(text, attachments: attachments, pointer: pointer, written: written, quick: true)
+    }
+
+    private static func image(_ data: Data) -> [String: Any] {
+        ["type": "image", "source": ["type": "base64", "media_type": "image/jpeg", "data": data.base64EncodedString()]]
     }
 
     /// `since` is the generation the request belongs to, so a Stop before it is sent still cancels it.
-    private func deliver(_ text: String, written: (() -> Void)?, quick: Bool, since: Int? = nil) {
-        let (started, session, helper) = queue.sync { (since ?? generation, resets, quick ? fastAgent(for: text) : nil) }
-        if let helper { return helper.send(text, written: written) }
+    /// `continuing` is Glide's own message carrying an open plan on.
+    private func deliver(_ text: String, attachments: [Attachment] = [], pointer: CGPoint? = nil, written: (() -> Void)?, quick: Bool,
+                         since: Int? = nil, session: Int? = nil, retrying: Bool = false, continuing: Bool = false) {
+        let (started, session, helper) = queue.sync { (since ?? generation, session ?? resets, quick ? fastAgent(for: text, attachments: attachments, pointer: pointer) : nil) }
+        if let helper { return helper.send(text, attachments: attachments, pointer: pointer, written: written) }
         // `provider` is set only once the process starts, which is after this frame is taken.
         let normalized = (fixedProvider ?? Provider(rawValue: Prefs.provider) ?? Providers.lastChoice) == .antigravity
         Task {
             var content: [[String: Any]] = []
             var note = ""
             var lines = 0
+            var notes: [String] = []
+            var bounds: CGRect?
+            var size: CGSize?
             do {
                 let shot = try await server.tools.screen(normalized: normalized)
-                content.append(["type": "image", "source": ["type": "base64", "media_type": "image/jpeg", "data": shot.frame.base64EncodedString()]])
+                // Read after the frame: taking it can move the capture to another display.
+                bounds = desktop.frameBounds()
+                var frame = shot.frame
+                size = Pointing.pixelSize(of: frame)
+                if let pointer, Pointing.mentionsPlace(text), let bounds, let size,
+                   await Displays.current().first(where: { $0.info.bounds.contains(pointer) })?.allowed == true,
+                   let spot = Pointing.framePoint(pointer, bounds: bounds, frame: size, normalized: false),
+                   let ringed = Pointing.ring(on: frame, at: spot),
+                   let said = Pointing.framePoint(pointer, bounds: bounds, frame: size, normalized: normalized) {
+                    frame = ringed
+                    notes.append(Pointing.pointerNote(said, normalized: normalized))
+                }
+                content.append(Self.image(frame))
                 note = shot.note
                 lines = shot.lines
             } catch {
                 note = "No frame available: \(error.localizedDescription)"
             }
+            let pictures = Attachments.load(attachments)
+            if !pictures.isEmpty {
+                let first = content.count + 1
+                notes.append(pictures.count == 1 ? "The user attached a picture: image \(first)." : "The user attached \(pictures.count) pictures: images \(first) to \(first + pictures.count - 1).")
+            }
+            for (attachment, data) in pictures {
+                content.append(Self.image(data))
+                guard let region = attachment.region else { continue }
+                guard let b = bounds, let size else {
+                    notes.append("Picture \(content.count) is an area the user marked on screen.")
+                    continue
+                }
+                notes.append(Pointing.regionNote(picture: content.count, Pointing.frameRect(region, bounds: b, frame: size, normalized: normalized),
+                                                 normalized: normalized))
+            }
+            if pictures.count < attachments.count { notes.append("\(attachments.count - pictures.count) attached picture(s) could not be read.") }
             let frame = content
-            let context = note
+            let context = ([note] + notes).joined(separator: "\n")
             let tableLines = lines
+            let sentPictures = pictures.count
             queue.async {
+                if retrying { self.resending = false }
                 // A new conversation drops the request without a word; there is no task left to end.
                 guard self.resets == session else { return }
                 guard self.generation == started else {
                     self.emit(.finished("Stopped."))
                     return
                 }
+                // A message the user sent in the gap is already running; its own end decides what follows.
+                if continuing, self.pending > 0 { return }
+                if !retrying {
+                    self.planner.userSpoke(text)
+                    self.planStall = nil
+                }
                 do {
                     // A changed setting takes effect with the next request, never in the middle of one.
                     if self.pending == 0, self.process != nil, self.launchedWith != self.settings { self.kill() }
                     try self.ensureProcess()
                     let earlier = self.freshSession || self.missedExchanges ? self.recap.preface.map { "\($0)\n\n" } ?? "" : ""
-                    let words: [String: Any] = ["type": "text", "text": "\(earlier)[\(context)]\n\(text)"]
-                    try self.write(["type": "user", "message": ["role": "user", "content": frame + [words]]])
+                    // The fast session never gets the plan: it is not routed requests while one is open.
+                    let plan = self.tier == nil ? self.planner.block.map { "\($0)\n" } ?? "" : ""
+                    let words: [String: Any] = ["type": "text", "text": "\(earlier)[\(context)]\n\(plan)\(text)"]
+                    try self.write(["type": "user", "message": ["role": "user", "content": frame + [words]]], pictures: sentPictures)
                     if let written { DispatchQueue.main.async(execute: written) }
                     self.freshSession = false
                     self.missedExchanges = false
-                    if self.pending == 0 {
-                        self.toolUses = 0
-                        self.asked = text
+                    let startsTask = self.pending == 0 && !retrying && !self.resending
+                    if startsTask || continuing { self.planner.turnStarted() }
+                    if startsTask {
+                        self.budget.start()
+                        self.steps = []
+                        self.shellCalls = []
+                        self.retried = false
+                    }
+                    if !retrying {
+                        self.asked = Self.asked(self.asked, adding: text, startsTask: startsTask)
+                        self.askedPictures = (startsTask ? [] : self.askedPictures) + attachments
+                        if startsTask || pointer != nil { self.askedPointer = pointer }
                     }
                     self.pending += 1
                     if self.provider != .antigravity { self.unread += 1 }
-                    self.journal?.request(text)
+                    self.journal?.request(text, pictures: attachments.map(\.file))
                     ActionLog.shared.sent(frames: frame.count, tableLines: tableLines)
                 } catch {
                     self.emit(.failed(error.localizedDescription))
@@ -237,16 +365,21 @@ final class Agent {
     }
 
     /// The helper session to send this request to when it goes to the fast model. Runs on `queue`.
-    private func fastAgent(for text: String) -> Agent? {
+    private func fastAgent(for text: String, attachments: [Attachment], pointer: CGPoint?) -> Agent? {
         // A message during a quick task steers that task.
         if let fast, !fastAsked.isEmpty {
             fastAsked.append(text)
+            fastPictures += attachments
+            if pointer != nil { fastPointer = pointer }
             return fast
         }
+        // The pictures would stay in the helper's session, and a follow-up about them goes to this one.
+        guard attachments.isEmpty else { return nil }
         guard fixedModel == nil, tier == nil, Prefs.model != ModelTier.fast,
-              ModelTier.choose(request: text, complex: complex, selected: Prefs.model,
+              ModelTier.choose(request: text, selected: Prefs.model,
                                provider: Provider(rawValue: Prefs.provider) ?? provider,
-                               fastEnabled: Prefs.fastModelForSimple, running: pending > 0) == ModelTier.fast
+                               fastEnabled: Prefs.fastModelForSimple, running: pending > 0 || resending,
+                               earlierTask: recap.hasExchanges, unfinished: recap.hasUnfinishedTask || planner.isOpen) == ModelTier.fast
         else { return nil }
         let helper = fast ?? Agent(desktop: desktop, server: server, tier: ModelTier.fast)
         if fast == nil {
@@ -257,6 +390,8 @@ final class Agent {
             fast = helper
         }
         fastAsked = [text]
+        fastPictures = attachments
+        fastPointer = pointer
         fastGeneration = generation
         helper.share(recap)
         return helper
@@ -266,10 +401,16 @@ final class Agent {
     /// so the user sees one task and no error.
     private func fromFast(_ event: AgentEvent) {
         guard !fastAsked.isEmpty else { return }
-        if case .working = event { return emit(event) }
-        if case .said = event { return emit(event) }
+        switch event {
+        case .finished, .failed: break
+        default: return emit(event)
+        }
         let asked = fastAsked
+        let pictures = fastPictures
+        let pointer = fastPointer
         fastAsked = []
+        fastPictures = []
+        fastPointer = nil
         fastEnded += 1
         let ended = fastEnded
         queue.asyncAfter(deadline: .now() + Self.fastIdle) { [weak self] in
@@ -290,7 +431,7 @@ final class Agent {
         let retry = asked.joined(separator: "\n")
             + "\n\n(A quicker attempt at this stopped part way. Check the screen before repeating any step.)"
         let started = generation
-        DispatchQueue.main.async { self.deliver(retry, written: nil, quick: false, since: started) }
+        DispatchQueue.main.async { self.deliver(retry, attachments: pictures, pointer: pointer, written: nil, quick: false, since: started) }
     }
 
     /// The other session's recent exchanges, given to the next request this session gets.
@@ -311,6 +452,7 @@ final class Agent {
 
     func stop(by reason: String) {
         server.cancelCalls()
+        if tier == nil { planner.pause() }
         queue.async {
             self.generation += 1
             if !self.fastAsked.isEmpty { self.fast?.stop(by: reason) }
@@ -325,15 +467,21 @@ final class Agent {
         }
     }
 
-    func reset() {
+    /// Ends the session at once. `forgetting` also drops the recap, for a new conversation; a stop that hung keeps it.
+    func reset(forgetting: Bool = true) {
         server.cancelCalls()
         queue.async {
             self.resets += 1
+            // A resend or continue still on its way is dropped by the new count; nothing else would clear this.
+            self.resending = false
             self.fast?.release()
             self.fast = nil
             self.fastAsked = []
             self.kill()
-            self.recap.clear()
+            if forgetting {
+                self.recap.clear()
+                if self.tier == nil { self.planner.discard() }
+            }
             try? self.ensureProcess()
         }
     }
@@ -380,11 +528,16 @@ final class Agent {
         buffer = Data()
         session = nil
         waiting = []
+        takesImages = nil
         prompts = []
         reply = ""
+        replySaid = 0
+        lastSaid = ""
+        live = LiveBatch()
         freshSession = true
         let wasStopping = stopping
         journal?.end(wasStopping ? "stopped by the user" : "interrupted", "", stoppedBy: stopReason)
+        if pending > 0, !asked.isEmpty { recap.add(asked: asked, answered: "Stopped part way.", unfinishedSteps: steps) }
         pending = 0
         unread = 0
         stopping = false
@@ -406,7 +559,8 @@ final class Agent {
         DispatchQueue.main.async { handler?(event) }
     }
 
-    private func write(_ object: [String: Any]) throws {
+    /// `pictures` is how many of the message's images the user attached, as opposed to the screen frame.
+    private func write(_ object: [String: Any], pictures: Int = 0) throws {
         var object = object
         if provider == .antigravity, object["jsonrpc"] == nil {
             // Callers speak claude stream-json; agy gets the same as ACP.
@@ -416,12 +570,15 @@ final class Agent {
             } else {
                 let content = ((object["message"] as? [String: Any])?["content"] as? [[String: Any]]) ?? []
                 guard let session else {
-                    waiting.append(object)
+                    waiting.append((object, pictures))
                     return
                 }
+                // Known by now: prompts wait in `waiting` until initialize has been answered.
+                let images = takesImages ?? false
+                if !images, pictures > 0 { emit(.working("Antigravity can't see pictures, so it got only your words")) }
                 nextID += 1
                 prompts.append(nextID)
-                object = ACP.request(nextID, "session/prompt", ["sessionId": session, "prompt": ACP.prompt(content)])
+                object = ACP.request(nextID, "session/prompt", ["sessionId": session, "prompt": ACP.prompt(content, images: images)])
             }
         }
         var data = try JSONSerialization.data(withJSONObject: object)
@@ -461,6 +618,7 @@ final class Agent {
         p.executableURL = URL(fileURLWithPath: command)
         p.arguments = provider == .antigravity ? ACP.arguments : [
             "-p", "--input-format=stream-json", "--output-format=stream-json", "--verbose", "--replay-user-messages",
+            "--include-partial-messages",
             "--setting-sources=", "--disable-slash-commands", "--no-chrome", "--no-session-persistence",
             "--strict-mcp-config", "--mcp-config=\(config.path)",
             "--tools=\(current[2])",
@@ -469,10 +627,7 @@ final class Agent {
             "--effort=\(current[1])", "--model=\(provider == .custom ? current[6] : current[0])", "--system-prompt-file=\(prompt.path)",
         ]
         p.arguments! += Providers.signInArguments(provider)
-        if provider != .antigravity, complex {
-            p.arguments! += ComplexMode.folders.flatMap { ["--add-dir", $0] }
-            if provider == .claude, ComplexMode.model != Prefs.model { p.arguments!.append("--fallback-model=\(Prefs.model)") }
-        }
+        if provider != .antigravity, usesFiles { p.arguments! += Self.fileFolders.flatMap { ["--add-dir", $0] } }
         p.currentDirectoryURL = provider == .antigravity ? URL(fileURLWithPath: ACP.workspace) : workdir
         var env = Providers.environment(for: command, provider: provider)
         env["MCP_TOOL_TIMEOUT"] = "600000"
@@ -510,8 +665,9 @@ final class Agent {
                     let reason = log.lastLine.isEmpty ? "" : " It said: \(log.lastLine)"
                     // An old CLI, a sign-in or a limit has a plain answer; anything else keeps the CLI's own words.
                     if self.provider != .antigravity, let known = FriendlyError.known(log.lastLine) { return self.emit(.failed(known)) }
+                    if self.retry(because: "the process stopped") { return }
                     self.emit(.failed(self.provider == .custom
-                        ? "The custom model stopped unexpectedly. Check its address, model name and key in Settings > Brain.\(reason)"
+                        ? "The custom model stopped unexpectedly. Check its address, model name and key in Settings > AI.\(reason)"
                         : "\(self.provider.name) stopped unexpectedly. Check that `\(self.provider.command)` is signed in\(self.provider == .antigravity ? " and has quota left" : ""), then try again.\(reason)"))
                 }
             }
@@ -534,11 +690,28 @@ final class Agent {
 
     private func consume(_ data: Data) {
         buffer.append(data)
-        while let nl = buffer.firstIndex(of: 0x0A) {
-            let line = Data(buffer[..<nl])
-            buffer = Data(buffer[buffer.index(after: nl)...])
+        for line in Activity.lines(in: &buffer) {
             guard let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
             handle(event)
+        }
+    }
+
+    /// agy streams one reply for the whole turn; what it wrote before a tool call becomes a said step, as with claude.
+    private func sayReplySoFar() {
+        let fresh = String(reply.dropFirst(replySaid)).trimmingCharacters(in: .whitespacesAndNewlines)
+        replySaid = reply.count
+        guard !fresh.isEmpty else { return }
+        lastSaid = fresh
+        live.dropText()
+        note(fresh)
+        emit(.said(fresh))
+    }
+
+    private func stream(_ delta: Activity.Delta) {
+        guard live.add(delta) else { return }
+        queue.asyncAfter(deadline: .now() + LiveBatch.interval) { [weak self] in
+            guard let self, let batch = self.live.take() else { return }
+            self.emit(.live(thinking: batch.thinking, text: batch.text))
         }
     }
 
@@ -547,12 +720,16 @@ final class Agent {
             try? write(ACP.permissionReply(message))
         } else if let update = (message["params"] as? [String: Any])?["update"] as? [String: Any] {
             if update["sessionUpdate"] as? String == "agent_message_chunk" {
-                reply += (update["content"] as? [String: Any])?["text"] as? String ?? ""
+                let text = (update["content"] as? [String: Any])?["text"] as? String ?? ""
+                reply += text
+                if !text.isEmpty { stream(.text(text)) }
             } else if let event = ACP.event(update) {
+                if update["sessionUpdate"] as? String == "tool_call" { sayReplySoFar() }
                 handle(event)
             }
         } else if let id = message["id"] as? Int, message["method"] == nil {
             if id == 1, message["result"] != nil, let newSession {
+                takesImages = ACP.takesImages(message["result"])
                 try? write(newSession)
             } else if id <= 2 {
                 guard let created = (message["result"] as? [String: Any])?["sessionId"] as? String else {
@@ -567,11 +744,15 @@ final class Agent {
                 try? write(ACP.request(nextID, "session/set_config_option", ["sessionId": created, "configId": "thought_level", "value": launchedWith[1]]))
                 let queued = waiting
                 waiting = []
-                for prompt in queued { try? write(prompt) }
+                for prompt in queued { try? write(prompt.object, pictures: prompt.pictures) }
             } else if prompts.contains(id) {
                 prompts.removeAll { $0 == id }
-                let event = ACP.result(message, text: reply)
+                let unsaid = String(reply.dropFirst(replySaid)).trimmingCharacters(in: .whitespacesAndNewlines)
+                // Like claude's result: the last message, not the ones already shown between tool calls.
+                let event = ACP.result(message, text: unsaid.isEmpty ? lastSaid : unsaid)
                 reply = ""
+                replySaid = 0
+                lastSaid = ""
                 // A message sent while agy works ends the running turn and carries on in the new one.
                 if !prompts.isEmpty {
                     pending = max(0, pending - 1)
@@ -598,25 +779,53 @@ final class Agent {
                 contextTokens = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
                     .reduce(0) { $0 + (usage[$1] as? Int ?? 0) }
             }
-            if complex {
-                for block in blocks where block["type"] as? String == "text" {
-                    let text = (block["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !text.isEmpty { emit(.said(text)) }
-                }
+            for block in blocks where block["type"] as? String == "text" {
+                let text = (block["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { continue }
+                budget.progressed()
+                note(text)
+                live.dropText()
+                emit(.said(text))
             }
             for block in blocks where block["type"] as? String == "tool_use" {
-                toolUses += 1
-                if toolUses == (complex ? ComplexMode.stepLimit : 150) { stop(by: "step limit") }
-                journal?.toolUse(id: block["id"] as? String ?? "", name: block["name"] as? String ?? "", input: block["input"] as? [String: Any] ?? [:])
-                emit(.working(Self.describe(block["name"] as? String ?? "", block["input"] as? [String: Any] ?? [:])))
+                let id = block["id"] as? String ?? ""
+                let name = block["name"] as? String ?? ""
+                let input = block["input"] as? [String: Any] ?? [:]
+                if budget.use() { stop(by: "step limit") }
+                if name == "mcp__glide__act", let say = input["say"] as? String, !say.trimmingCharacters(in: .whitespaces).isEmpty {
+                    budget.progressed()
+                }
+                journal?.toolUse(id: id, name: name, input: input)
+                let what = Self.describe(name, input)
+                note(what)
+                // The running process keeps the tools it started with, whatever Settings say now.
+                let command = name == "Bash" && launchedWith.count > 2 && launchedWith[2].contains("Bash") ? input["command"] as? String : nil
+                if command != nil { shellCalls.insert(id) }
+                emit(.tool(id: id, what: what, command: command))
             }
+        case "stream_event":
+            guard event["parent_tool_use_id"] as? String == nil, let delta = Activity.delta(event) else { return }
+            stream(delta)
         case "user":
             if event["isReplay"] as? Bool == true { unread = max(0, unread - 1) }
             let blocks = (event["message"] as? [String: Any])?["content"] as? [[String: Any]] ?? []
-            for block in blocks where block["type"] as? String == "tool_result" && block["is_error"] as? Bool == true {
-                journal?.toolError(id: block["tool_use_id"] as? String ?? "", content: block["content"])
+            let own = event["parent_tool_use_id"] as? String == nil
+            for block in blocks where block["type"] as? String == "tool_result" {
+                let id = block["tool_use_id"] as? String ?? ""
+                let failed = block["is_error"] as? Bool == true
+                if failed { journal?.toolError(id: id, content: block["content"]) }
+                guard own else { continue }
+                emit(.toolEnded(id: id, failed: failed, output: shellCalls.contains(id) ? Activity.output(block["content"]) : nil))
+            }
+        case "system":
+            switch event["subtype"] as? String {
+            case "api_retry": emit(.retrying(Activity.retryLine(event)))
+            case "plan": emit(.plan(event["entries"] as? [String] ?? []))
+            default: break
             }
         case "result":
+            // Its text arrived whole; pieces still waiting would show it twice.
+            live = LiveBatch()
             pending = provider == .antigravity ? max(0, pending - 1) : unread
             let text = event["result"] as? String ?? ""
             let cost = meter.turn(event)
@@ -629,38 +838,151 @@ final class Agent {
             if stopping || pending == 0 {
                 journal?.end(stopping ? "stopped by the user" : event["is_error"] as? Bool == true ? "failed" : "finished", text, stoppedBy: stopReason)
             }
+            let failed = event["is_error"] as? Bool == true
+            let wasStopping = stopping
             if stopping {
                 stopping = false
                 stopReason = nil
                 pending = 0
                 unread = 0
                 emit(.finished("Stopped."))
-            } else if event["is_error"] as? Bool == true {
+            } else if failed, FriendlyError.transient(text), retry(because: "a passing error") {
+                return
+            } else if failed {
                 let known = provider == .antigravity ? nil : FriendlyError.known(text)
                 // Automatic must look again rather than keep a signed-out or limited provider for 10 minutes.
                 if known != nil { Providers.forget() }
                 emit(.failed(text.isEmpty ? "Claude could not finish (\(event["subtype"] as? String ?? "unknown"))." : known ?? text))
+            } else if tier == nil, pending == 0, planner.isRunning {
+                return planTurnEnded(text)
             } else {
                 emit(.finished(text))
             }
-            if pending == 0 {
-                recap.add(asked: asked, answered: text)
-                tasksEnded += 1
-                if complex || text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("?") {
-                    // A long job, and the answer to a question, need the session they started in.
-                } else if contextTokens > Self.freshAboveTokens {
-                    startFreshSession()
-                } else if tier == nil {  // the helper session is shut down when idle instead, see fromFast
-                    let ended = tasksEnded
-                    queue.asyncAfter(deadline: .now() + Self.freshAfterIdle) { [weak self] in
-                        guard let self, self.tasksEnded == ended else { return }
-                        self.startFreshSession()
-                    }
-                }
-            }
+            if pending == 0 { taskEnded(text, unfinished: wasStopping || failed) }
         default:
             break
         }
+    }
+
+    /// Keeps what a fresh session needs and decides when to replace this one. Runs on `queue`.
+    private func taskEnded(_ text: String, unfinished: Bool) {
+        let asking = text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("?")
+        recap.add(asked: asked, answered: text, unfinishedSteps: unfinished || asking ? steps : nil)
+        tasksEnded += 1
+        if tier == nil { planner.closeIfFinished() }
+        if asking {
+            // The answer to a question needs the session it started in.
+        } else if contextTokens > Self.freshAboveTokens {
+            startFreshSession()
+        } else if tier == nil {  // the helper session is shut down when idle instead, see fromFast
+            let ended = tasksEnded
+            queue.asyncAfter(deadline: .now() + Self.freshAfterIdle) { [weak self] in
+                guard let self, self.tasksEnded == ended else { return }
+                self.startFreshSession()
+            }
+        }
+    }
+
+    /// A turn ended while a plan is running. Glide looks at the screen, then carries the plan on itself, asks the
+    /// user, or ends the task as usual. Runs on `queue`.
+    private func planTurnEnded(_ text: String) {
+        resending = true
+        // So an idle timer from an earlier task does not swap the session mid-plan.
+        tasksEnded += 1
+        let started = generation
+        let session = resets
+        let desktop = desktop
+        Task {
+            let frame = try? await within(3, "no frame") { try await desktop.frame() }
+            self.queue.async { self.decidePlan(text, frame: frame, started: started, session: session) }
+        }
+    }
+
+    private func decidePlan(_ text: String, frame: Data?, started: Int, session: Int) {
+        // A new chat dropped the task; or a message the user sent meanwhile is running, and its own end decides.
+        guard resets == session, pending == 0 else {
+            resending = false
+            return
+        }
+        guard generation == started else {
+            resending = false
+            emit(.finished("Stopped."))
+            return taskEnded("Stopped.", unfinished: true)
+        }
+        var unchanged = false
+        if let step = planner.snapshot?.current, !planner.progressedThisTurn, let frame {
+            if let last = planStall, last.step == step { unchanged = Self.sameScreen(last.frame, frame) }
+            planStall = (step, frame)
+        }
+        switch planner.afterTurn(reply: text, screenUnchanged: unchanged) {
+        case .carryOn:
+            guard let plan = planner.snapshot else {
+                resending = false
+                emit(.finished(text))
+                return taskEnded(text, unfinished: false)
+            }
+            emit(.working("Carrying on: \(plan.label ?? "next step")"))
+            // The plan travels with the message, so a long session, or Opus plan's switch to Sonnet, can start fresh
+            // between steps. The recap and the user's pictures go with it.
+            let replacing = contextTokens > Self.freshAboveTokens || launchedWith != settings
+            if replacing {
+                recap.add(asked: asked, answered: "Carrying on with the plan.", unfinishedSteps: steps)
+                contextTokens = 0
+                kill()
+            }
+            let message = plan.continueMessage(request: asked)
+            let pictures = replacing ? askedPictures : []
+            DispatchQueue.main.async {
+                self.deliver(message, attachments: pictures, written: nil, quick: false, since: started, session: session,
+                             retrying: true, continuing: true)
+            }
+        case .finish:
+            resending = false
+            emit(.finished(text))
+            taskEnded(text, unfinished: false)
+        case .ask(let question):
+            resending = false
+            let reply = text.isEmpty ? question : text + "\n\n" + question
+            emit(.finished(reply))
+            taskEnded(reply, unfinished: true)
+        }
+    }
+
+    /// Small changes such as a clock ticking do not count; a page that moved does.
+    static func sameScreen(_ a: Data, _ b: Data) -> Bool {
+        guard let x = try? Raster(jpeg: a, width: 160, height: 100), let y = try? Raster(jpeg: b, width: 160, height: 100) else { return false }
+        return x.changedCells(from: y) < 4
+    }
+
+    private func note(_ step: String) {
+        guard steps.last != step else { return }
+        steps = Array((steps + [step]).suffix(60))
+    }
+
+    /// Sends the running task once more after a failure that usually passes. False when it was already tried
+    /// again, or when this is the fast session, whose failures go to the selected model instead. Runs on `queue`.
+    private func retry(because why: String) -> Bool {
+        // After a send, post, payment or delete went through, sending the task again could do it twice.
+        guard tier == nil, !retried, !asked.isEmpty, !planner.riskTakenThisTurn else { return false }
+        retried = true
+        resending = true
+        // Kept in case the resend fails too; replaced when the task ends.
+        recap.add(asked: asked, answered: "Stopped part way.", unfinishedSteps: steps)
+        // So an idle timer from an earlier task does not swap the session mid-task.
+        tasksEnded += 1
+        VoiceLog.add("Agent: \(why), sending the task once more")
+        emit(.working("Reconnecting"))
+        let text = asked + "\n\n(From Glide: the connection dropped part way through this. Check the screen first and do not repeat any step that already took effect.)"
+        let started = generation
+        let pictures = askedPictures
+        let pointer = askedPointer
+        DispatchQueue.main.async { self.deliver(text, attachments: pictures, pointer: pointer, written: nil, quick: false, since: started, retrying: true) }
+        return true
+    }
+
+    /// The running task's text: a follow-up sent while it works joins it, so a resend after a failure repeats both.
+    static func asked(_ current: String, adding text: String, startsTask: Bool) -> String {
+        startsTask || current.isEmpty ? text : current + "\n\n(Added while you worked:) " + text
     }
 
     static func describe(_ tool: String, _ input: [String: Any]) -> String {

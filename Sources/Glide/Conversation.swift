@@ -34,6 +34,10 @@ final class SpeechActivity {
     func isTalking(at date: Date = Date()) -> Bool {
         lock.withLock { date.timeIntervalSince(last) < 1.5 }
     }
+
+    func heard(within seconds: TimeInterval, of date: Date = Date()) -> Bool {
+        lock.withLock { date.timeIntervalSince(last) < seconds }
+    }
 }
 
 /// Dictation: what is said is typed as it is, until the user says to send it or to stop. No model is involved,

@@ -17,9 +17,20 @@ struct ExistingInstallTests {
 
     @Test func aNewInstallGetsTheNewDefaults() throws {
         let d = try values()
-        for key in ["terminalAndFiles", "selfImprove", "selfImproveCode", "language"] {
+        for key in ["terminalAndFiles", "selfImprove", "selfImproveCode", "language", "guideDone"] {
             #expect(d.object(forKey: key) == nil)
         }
+    }
+
+    @Test func someoneAlreadyUsingGlideDoesNotGetTheGuide() throws {
+        #expect(try values(files: ["journal.jsonl"]).bool(forKey: "guideDone"))
+        #expect(try values(set: ["defaultsVersion": 2]).bool(forKey: "guideDone"))
+    }
+
+    @Test func aNewUserWhoQuitMidGuideStillGetsIt() throws {
+        let d = try values()
+        Prefs.pinDefaultsOfExistingInstall(d, home: FileManager.default.temporaryDirectory.appendingPathComponent("glide-none-\(UUID().uuidString)"))
+        #expect(d.object(forKey: "guideDone") == nil)
     }
 
     @Test(arguments: ["journal.jsonl", "usage.jsonl", "system-prompt.txt"])
@@ -41,6 +52,22 @@ struct ExistingInstallTests {
     @Test func aNewInstallIsNotTakenForAnOldOneOnItsSecondLaunch() throws {
         let d = try values(set: ["defaultsVersion": 2], files: ["journal.jsonl"])
         #expect(d.object(forKey: "terminalAndFiles") == nil)
+    }
+
+    @Test func someoneWhoHadComplexModeOnKeepsFileAccessAndItsModel() throws {
+        let d = try values(set: ["defaultsVersion": 2, "complexMode": true, "complexModel": "sonnet", "model": "haiku"])
+        #expect(d.object(forKey: "fileAccess") as? Bool == true)
+        #expect(d.string(forKey: "model") == "sonnet")
+        #expect(d.object(forKey: "complexMode") == nil)
+        #expect(d.object(forKey: "complexModel") == nil)
+    }
+
+    @Test func fileAccessStaysOffWithoutComplexMode() throws {
+        #expect(try values().object(forKey: "fileAccess") == nil)
+        let d = try values(set: ["defaultsVersion": 2, "complexMode": false, "model": "haiku"])
+        #expect(d.object(forKey: "fileAccess") == nil)
+        #expect(d.string(forKey: "model") == "haiku")
+        #expect(d.object(forKey: "complexMode") == nil)
     }
 }
 

@@ -174,6 +174,7 @@ final class Voice {
         r.shouldReportPartialResults = true
         r.addsPunctuation = true
         r.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
+        r.contextualStrings = Prefs.wordList
         return r
     }
 
@@ -321,6 +322,7 @@ final class Voice {
         r.shouldReportPartialResults = false
         r.addsPunctuation = true
         r.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
+        r.contextualStrings = Prefs.wordList
         let seconds = Double((try? AVAudioFile(forReading: url).length) ?? 0) / SpeechAudio.rate
         let done = OSAllocatedUnfairLock(initialState: false)
         return await withCheckedContinuation { c in

@@ -4,6 +4,13 @@ import Foundation
 /// anything longer, compound or needing thought stays on the model the user picked.
 enum ModelTier {
     static let fast = "haiku"
+    /// A choice in the picker, not a CLI model: Opus until a plan is set, then Sonnet carries it out.
+    static let opusPlan = "opusplan"
+
+    static func cliModel(_ selected: String, planOpen: Bool) -> String {
+        guard selected == opusPlan else { return selected }
+        return planOpen ? "sonnet" : "opus"
+    }
 
     private static let simpleVerbs: Set<String> = [
         "open", "go", "switch", "scroll", "click", "tap", "play", "pause", "resume", "search", "show", "close",
@@ -16,14 +23,27 @@ enum ModelTier {
         "why", "how", "what", "which", "who", "explain", "compare", "summarise", "summarize", "summary", "write",
         "draft", "reply", "email", "analyse", "analyze", "translate", "research", "find", "kya", "kyun", "kaise",
     ]
+    /// Words that carry on from the last task rather than start a new one.
+    private static let continuing: Set<String> = [
+        "ahead", "continue", "carry", "keep", "proceed", "again", "retry", "yes", "yeah", "yep", "ok", "okay",
+        "rest", "finish", "haan", "chalo",
+    ]
 
-    /// The model, and why, without the request's words so the reason can be logged.
-    static func decide(request: String, complex: Bool, selected: String, provider: Provider, fastEnabled: Bool,
-                       running: Bool) -> (model: String, reason: String) {
-        if complex { return (ComplexMode.model, "complex mode") }
+    /// Whether a request picks up the task before it ("go ahead", "continue", "do the rest").
+    static func continues(_ request: String) -> Bool {
+        Routines.words(of: request).contains(where: continuing.contains)
+    }
+
+    /// The model, and why, without the request's words so the reason can be logged. `earlierTask` is whether
+    /// this conversation already had a task; `unfinished` whether the last one ended part way.
+    static func decide(request: String, selected: String, provider: Provider, fastEnabled: Bool, running: Bool,
+                       earlierTask: Bool = false, unfinished: Bool = false) -> (model: String, reason: String) {
         guard provider == .claude else { return (selected, "provider is \(provider.rawValue)") }
         guard fastEnabled else { return (selected, "fast tier off") }
         guard !running else { return (selected, "follow-up to a running task") }
+        // The fast session does not know the task, so it must not be the one to carry it on.
+        guard !unfinished else { return (selected, "follows an unfinished task") }
+        if earlierTask, continues(request) { return (selected, "carries on the last task") }
         let words = Routines.words(of: request)
         guard !words.isEmpty, words.count <= 12 else { return (selected, "\(words.count) words") }
         let text = spokenText(request, limit: 1000).lowercased()
@@ -37,10 +57,10 @@ enum ModelTier {
     }
 
     /// `decide`, logged.
-    static func choose(request: String, complex: Bool, selected: String, provider: Provider, fastEnabled: Bool,
-                       running: Bool) -> String {
-        let (model, reason) = decide(request: request, complex: complex, selected: selected, provider: provider,
-                                     fastEnabled: fastEnabled, running: running)
+    static func choose(request: String, selected: String, provider: Provider, fastEnabled: Bool, running: Bool,
+                       earlierTask: Bool, unfinished: Bool) -> String {
+        let (model, reason) = decide(request: request, selected: selected, provider: provider, fastEnabled: fastEnabled,
+                                     running: running, earlierTask: earlierTask, unfinished: unfinished)
         VoiceLog.add("Model: \(model) (\(reason))")
         return model
     }

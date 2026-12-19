@@ -21,6 +21,15 @@ struct FriendlyErrorTests {
         #expect(FriendlyError.message(for: "error: unknown option '--permission-prompts=none'") == FriendlyError.update)
     }
 
+    @Test(arguments: [
+        ("API Error: 529 Overloaded", true), ("API Error: 500 Internal server error", true), ("read ECONNRESET", true),
+        ("Request timed out.", true), ("API Error: 429 rate_limit_error", false), ("You've hit your limit · resets 3pm", false),
+        ("Claude isn't signed in", false), ("The page would not load.", false),
+    ])
+    func onlyPassingFailuresAreRetried(text: String, transient: Bool) {
+        #expect(FriendlyError.transient(text) == transient)
+    }
+
     @Test func unknownTextIsKeptButTrimmed() {
         #expect(FriendlyError.message(for: "  The page would not load.\n") == "The page would not load.")
         #expect(FriendlyError.known("The page would not load.") == nil)

@@ -14,7 +14,8 @@ final class LiveSystem: NativeSystem {
     }
 
     func openURL(_ url: URL) async -> Bool {
-        await MainActor.run { NSWorkspace.shared.open(url) }
+        guard !NeverTouch.blocks(appAt: NSWorkspace.shared.urlForApplication(toOpen: url)) else { return false }
+        return await MainActor.run { NSWorkspace.shared.open(url) }
     }
 
     func frontmostBundleID() async -> String? {
@@ -38,6 +39,7 @@ final class LiveSystem: NativeSystem {
     }
 
     func press(_ combo: String, layoutAware: Bool) async throws {
+        if let why = NeverTouch.screenshotRefusal(combo) { throw GlideError(why) }
         let (code, flags) = try Keys.parse(combo, layout: layoutAware ? KeyboardLayout.current : nil)
         let source = CGEventSource(stateID: .hidSystemState)
         for down in [true, false] {

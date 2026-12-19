@@ -25,11 +25,11 @@ enum Providers {
     static func resolve(_ fixed: Provider? = nil) throws -> (Provider, String) {
         if let fixed = fixed ?? Provider(rawValue: Prefs.provider) {
             if fixed == .custom, Prefs.customURL.isEmpty || Prefs.customModel.isEmpty {
-                throw GlideError("Enter your custom server's address and model name in Settings > Brain.")
+                throw GlideError("Enter your custom server's address and model name in Settings > AI.")
             }
             guard let path = find(fixed.command) else {
                 throw GlideError(fixed == .antigravity
-                    ? "The agy command was not found. Install Antigravity and sign in, or pick another AI in Settings > Brain."
+                    ? "The agy command was not found. Install Antigravity and sign in, or pick another AI in Settings > AI."
                     : "The claude command was not found. Install Claude Code and sign in.")
             }
             return (fixed, path)
@@ -95,11 +95,19 @@ enum Providers {
     // MARK: Finding the commands
 
     static func find(_ command: String) -> String? {
-        let home = NSHomeDirectory()
-        let known = ["\(home)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"] + (command == "claude" ? ["\(home)/.claude/local"] : [])
-        return (known + loginPath.split(separator: ":").map(String.init))
+        (usualFolders(for: command) + loginPath.split(separator: ":").map(String.init))
             .map { "\($0)/\(command)" }
             .first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    /// `find` without the login shell's PATH, which can take seconds to read, so it is safe on the main thread.
+    static func installedInUsualPlace(_ command: String) -> Bool {
+        usualFolders(for: command).contains { FileManager.default.isExecutableFile(atPath: "\($0)/\(command)") }
+    }
+
+    private static func usualFolders(for command: String) -> [String] {
+        let home = NSHomeDirectory()
+        return ["\(home)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"] + (command == "claude" ? ["\(home)/.claude/local"] : [])
     }
 
     /// The PATH an interactive login shell sets up, so installs through nvm, volta or asdf are found.
@@ -210,27 +218,32 @@ enum Providers {
 
     // MARK: The custom server's key, kept in the Keychain
 
-    private static let keychainQuery: [String: Any] = [
-        kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: "Glide custom endpoint",
-        kSecAttrAccount as String: "token",
-    ]
-
     static var customToken: String {
-        get {
-            var query = keychainQuery
-            query[kSecReturnData as String] = true
-            var item: CFTypeRef?
-            guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data else { return "" }
-            return String(decoding: data, as: UTF8.self)
-        }
-        set {
-            SecItemDelete(keychainQuery as CFDictionary)
-            guard !newValue.isEmpty else { return }
-            var query = keychainQuery
-            query[kSecValueData as String] = Data(newValue.utf8)
-            SecItemAdd(query as CFDictionary, nil)
-        }
+        get { Keychain.read(service: "Glide custom endpoint") }
+        set { Keychain.write(newValue, service: "Glide custom endpoint") }
+    }
+}
+
+/// A secret Glide keeps in the login Keychain, one per service.
+enum Keychain {
+    private static func query(_ service: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: "token"]
+    }
+
+    static func read(service: String) -> String {
+        var query = query(service)
+        query[kSecReturnData as String] = true
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data else { return "" }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    static func write(_ value: String, service: String) {
+        SecItemDelete(query(service) as CFDictionary)
+        guard !value.isEmpty else { return }
+        var query = query(service)
+        query[kSecValueData as String] = Data(value.utf8)
+        SecItemAdd(query as CFDictionary, nil)
     }
 }
 
@@ -303,14 +316,29 @@ enum ACP {
         ]
     }
 
-    /// Claude message content blocks to ACP prompt blocks.
-    static func prompt(_ content: [[String: Any]]) -> [[String: Any]] {
-        content.compactMap { block in
+    /// Claude message content blocks to ACP prompt blocks. Without `images`, pictures are left out and the model is told.
+    static func prompt(_ content: [[String: Any]], images: Bool = true) -> [[String: Any]] {
+        var dropped = 0
+        var blocks: [[String: Any]] = content.compactMap { block in
             if let source = block["source"] as? [String: Any] {
+                guard images else {
+                    dropped += 1
+                    return nil
+                }
                 return ["type": "image", "mimeType": source["media_type"] ?? "image/jpeg", "data": source["data"] ?? ""]
             }
             return block["type"] as? String == "text" ? block : nil
         }
+        if dropped > 0 {
+            blocks.append(["type": "text", "text": "(Glide left out \(dropped) picture\(dropped == 1 ? "" : "s") from this message: this session cannot take pictures, so you cannot see the screen or anything the user attached. If the request needs them, say so.)"])
+        }
+        return blocks
+    }
+
+    /// Whether agy's initialize reply says prompts may hold images. The protocol treats a missing value as no.
+    static func takesImages(_ result: Any?) -> Bool {
+        let capabilities = (result as? [String: Any])?["agentCapabilities"] as? [String: Any]
+        return (capabilities?["promptCapabilities"] as? [String: Any])?["image"] as? Bool ?? false
     }
 
     /// Only Glide's own tools may run. Everything else agy asks about (shell, edits, reading outside its folder) is refused.
@@ -334,11 +362,21 @@ enum ACP {
             let block: [String: Any] = ["type": "tool_use", "id": update["toolCallId"] ?? "", "name": name,
                                         "input": glide ? raw["Arguments"] ?? [:] : raw]
             return ["type": "assistant", "message": ["content": [block]]]
-        case "tool_call_update" where update["status"] as? String == "failed":
+        case "tool_call_update" where ["failed", "completed"].contains(update["status"] as? String ?? ""):
+            let failed = update["status"] as? String == "failed"
             let text = (update["content"] as? [[String: Any]] ?? [])
                 .compactMap { ($0["content"] as? [String: Any])?["text"] as? String }.joined(separator: " ")
             return ["type": "user", "message": ["content": [["type": "tool_result", "tool_use_id": update["toolCallId"] ?? "",
-                                                             "is_error": true, "content": text.isEmpty ? "failed" : text] as [String: Any]]]]
+                                                             "is_error": failed, "content": text.isEmpty && failed ? "failed" : text] as [String: Any]]]]
+        case "agent_thought_chunk":
+            guard let text = (update["content"] as? [String: Any])?["text"] as? String, !text.isEmpty else { return nil }
+            return Activity.streamEvent(.thinking(text))
+        case "plan":
+            let entries = (update["entries"] as? [[String: Any]] ?? []).compactMap { entry -> String? in
+                guard let text = entry["content"] as? String, !text.isEmpty else { return nil }
+                return entry["status"] as? String == "completed" ? "✓ \(text)" : text
+            }
+            return ["type": "system", "subtype": "plan", "entries": entries]
         case "usage_update":
             return ["type": "assistant", "message": ["content": [[String: Any]](), "usage": ["input_tokens": update["used"] ?? 0]]]
         default:

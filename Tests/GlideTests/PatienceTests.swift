@@ -11,7 +11,7 @@ struct PatienceTests {
     private let clock = Clock()
 
     private func patience() -> Patience {
-        let p = Patience(nudgeAfter: 90, giveUpAfter: 180) { [clock] in clock.time }
+        let p = Patience(nudgeAfter: 90, giveUpAfter: 180, taskLimit: 3600) { [clock] in clock.time }
         p.start()
         return p
     }
@@ -21,8 +21,55 @@ struct PatienceTests {
         clock.advance(89)
         #expect(p.takeNudge() == nil)
         clock.advance(2)
-        #expect(p.takeNudge() != nil)
+        #expect(p.takeNudge()?.contains("carry on") == true)
         #expect(p.takeNudge() == nil)
+    }
+
+    @Test func limitsApplyToEachStepNotTheWholeTask() {
+        let p = patience()
+        for _ in 0..<10 {
+            clock.advance(170)
+            #expect(!p.shouldGiveUp)
+            p.stepped()
+        }
+        clock.advance(100)
+        #expect(p.takeNudge() != nil)
+        p.stepped()
+        clock.advance(100)
+        #expect(p.takeNudge() != nil)
+    }
+
+    @Test func aWholeTaskStillHasACeilingWithAWarningFirst() {
+        let p = patience()
+        for _ in 0..<30 {
+            clock.advance(100)
+            p.stepped()
+        }
+        #expect(p.takeNudge()?.contains("stopped in 10") == true)
+        #expect(!p.shouldGiveUp)
+        for _ in 0..<6 {
+            clock.advance(100)
+            p.stepped()
+        }
+        #expect(p.shouldGiveUp)
+    }
+
+    @Test func theToolBudgetIsPerStepWithATaskCeiling() {
+        var budget = StepBudget()
+        var limits = 0
+        for _ in 0..<1499 {
+            if budget.sinceProgress == 100 { budget.progressed() }
+            if budget.use() { limits += 1 }
+        }
+        #expect(limits == 0)
+        let atCeiling = budget.use()
+        #expect(atCeiling)
+
+        var stalled = StepBudget()
+        for _ in 1..<StepBudget.perStep where stalled.use() { limits += 1 }
+        let atStepLimit = stalled.use()
+        #expect(limits == 0)
+        #expect(atStepLimit)
     }
 
     @Test func givesUpAfterTheHardLimit() {

@@ -801,7 +801,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
 
     func showInput() {
         field.stringValue = draft
-        setPlaceholder(isWorking ? "Add or change something" : "What should I do?")
+        setPlaceholder(isWorking ? "Add or change something" : "What should Glide do?")
         present(.input, input: true)
     }
 

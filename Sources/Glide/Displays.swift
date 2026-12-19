@@ -124,7 +124,7 @@ enum Displays {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
         return list.compactMap { w in
             guard w[kCGWindowLayer as String] as? Int == 0,
-                  w[kCGWindowOwnerPID as String] as? pid_t != getpid(),
+                  let pid = w[kCGWindowOwnerPID as String] as? pid_t, pid != getpid(), !NeverTouch.blocks(pid: pid),
                   let app = w[kCGWindowOwnerName as String] as? String,
                   let dict = w[kCGWindowBounds as String] as? NSDictionary,
                   let frame = CGRect(dictionaryRepresentation: dict), frame.width > 120, frame.height > 80

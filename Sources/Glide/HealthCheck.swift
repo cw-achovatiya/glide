@@ -227,11 +227,12 @@ final class HealthCheck: ObservableObject {
 
     private nonisolated static func claude() async -> HealthItem {
         if Prefs.provider == Provider.antigravity.rawValue {
-            return HealthItem(.skipped, "Glide is set to use Antigravity in Settings > Brain, so Claude Code is not needed.")
+            return HealthItem(.skipped, "Glide is set to use Antigravity in Settings > AI, so Claude Code is not needed.")
         }
         guard let path = Providers.find("claude") else {
             return HealthItem(.fail, "Claude Code is not installed, so Glide cannot think.",
-                              fix: "Install Claude Code from claude.com/claude-code, then open Terminal, type claude and sign in.")
+                              fix: "Install Claude Code from claude.com/claude-code, then sign in.",
+                              actionTitle: "Open download page", action: ClaudeTerminal.openDownloadPage)
         }
         async let status = ClaudeStatus.check()
         async let versionText = offMain { output(path, ["--version"]) ?? "" }
@@ -239,11 +240,13 @@ final class HealthCheck: ObservableObject {
         switch await status {
         case .signedOut:
             return HealthItem(.fail, "Claude Code is installed but not signed in.",
-                              fix: "Open the Terminal app, type claude, and sign in.")
+                              fix: "Click Sign in. A Terminal window opens; follow the steps there.",
+                              actionTitle: "Sign in", action: { ClaudeTerminal.run([]) })
         case .ready:
             break
         case .outdated:
-            return HealthItem(.fail, "Claude Code is too old for Glide.", fix: "Open the Terminal app and run: claude update")
+            return HealthItem(.fail, "Claude Code is too old for Glide.", fix: "Click Update now. A Terminal window opens and updates it.",
+                              actionTitle: "Update now", action: { ClaudeTerminal.run(["update"]) })
         default:
             return HealthItem(.warn, "Claude Code is installed, but Glide could not tell if it is signed in.",
                               fix: "Open the Terminal app, type claude, and check that it starts.")
@@ -251,7 +254,8 @@ final class HealthCheck: ObservableObject {
         let shown = version.isEmpty ? "unknown version" : "version \(version.split(separator: " ").first ?? "")"
         if versionAtLeast(version, minimumClaude) == false {
             return HealthItem(.fail, "Claude Code is signed in but too old (\(shown)). Glide needs \(minimumClaude) or newer.",
-                              fix: "Open the Terminal app and run: claude update")
+                              fix: "Click Update now. A Terminal window opens and updates it.",
+                              actionTitle: "Update now", action: { ClaudeTerminal.run(["update"]) })
         }
         return HealthItem(.ok, "Installed and signed in, \(shown).")
     }
@@ -476,7 +480,8 @@ final class HealthCheck: ObservableObject {
                 config.width = 320
                 config.height = 200
                 let image = try await SCScreenshotManager.captureImage(
-                    contentFilter: SCContentFilter(display: display, excludingWindows: []), configuration: config)
+                    contentFilter: SCContentFilter(display: display, excludingApplications: content.applications.filter { NeverTouch.blocks(bundle: $0.bundleIdentifier) },
+                                                   exceptingWindows: []), configuration: config)
                 return HealthItem(.ok, "Allowed. Took a small test picture of your screen (\(image.width)×\(image.height)); it was not kept.")
             } catch {
                 return HealthItem(.fail, "Screen Recording is on, but a test picture failed: \(error.localizedDescription)",
@@ -540,7 +545,8 @@ struct HealthCheckSection: View {
                 .foregroundStyle(.secondary)
         }
         .task {
-            guard !Prefs.healthChecked else { return }
+            // Before setup is done it would list problems the user has not had a chance to fix.
+            guard !Prefs.healthChecked, Prefs.guideDone else { return }
             Prefs.healthChecked = true
             await health.run()
         }
