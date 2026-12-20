@@ -6,7 +6,7 @@
 
 **Ask your Mac to do something, and watch it happen.**
 
-[![Release workflow](https://github.com/cw-achovatiya/glide/actions/workflows/release.yml/badge.svg)](https://github.com/cw-achovatiya/glide/actions/workflows/release.yml)
+[![Latest release](https://img.shields.io/github/v/release/cw-achovatiya/glide)](https://github.com/cw-achovatiya/glide/releases/latest)
 ![macOS 14+](https://img.shields.io/badge/macOS-14%2B-000000?logo=apple)
 ![Swift 6](https://img.shields.io/badge/Swift-6-F05138?logo=swift&logoColor=white)
 
@@ -32,7 +32,7 @@ No GitHub account is needed. Open **Terminal**, paste this line and press Return
 curl -fsSL https://raw.githubusercontent.com/cw-achovatiya/glide/work/scripts/install.sh | sh
 ```
 
-It installs the latest release, checks it against its checksum, and opens Glide. Run it again any time: it does nothing if you are up to date, updates an older copy (quitting Glide first and reopening it after), and leaves a newer development build alone. Add options after `sh -s --`, for example `... | sh -s -- --check`:
+It installs the latest release, checks it against its checksum, and opens Glide. It shows each step and a download bar, and ends by telling you what is left to do, such as installing or signing in to Claude Code. Run it again any time: it does nothing if you are up to date, updates an older copy (quitting Glide first and reopening it after), and leaves a newer development build alone. Add options after `sh -s --`, for example `... | sh -s -- --check`:
 
 | Option | What it does |
 |---|---|
@@ -94,7 +94,7 @@ Set up Glide on this Mac for me. It is an open source app that lets me control m
 | Tap **⌥Space** and type | Same, without talking |
 | Hold **right ⌥** and speak | Voice typing: Glide types what you say and nothing else. Double-tap to keep it on. The key can be changed |
 | Press **Esc** | Pauses Glide. Press Esc again to stop |
-| Turn on **Hands-free** (Settings > Voice) | Just talk. Glide acts when you speak to it and ignores the rest. Say "that's all Glide" to turn it off |
+| Turn on **Hands-free** (Settings > Voice) | Just talk. Glide acts when you speak to it and ignores the rest. Say "that's all Glide", or press the stop button on the "Listening" pill, to turn it off |
 | Open **Chat** from the menu bar | The whole conversation, spoken or typed, at the side of your screen. Pick the model at the top, add to a task while it works |
 | Turn on **Don't interrupt** (menu bar, **⌃⌥D**, or say "don't interrupt") | While a task runs, your clicks, keys and scrolls no longer pause it, and hands-free hears only "stop" and "you can be interrupted". Esc still pauses and stops, Glide still asks before sending, paying or deleting. It turns off when the task ends; the menu bar icon shows a moon while it is on |
 | Save a task (Settings > General > Saved tasks) | Give a request a name, then run it from the menu bar or say "run" and its name. Glide does it fresh each time, with the same checks as when you type it |
@@ -200,7 +200,7 @@ This builds Glide, quits a running copy, replaces `/Applications/Glide.app` and 
 
 ## Releases
 
-Releases are run by hand: the Release workflow in GitHub Actions tests, builds, signs and publishes to this repository. Versions are `major.minor.patch`: `VERSION` holds the first two, and the patch is the commit count. Each release has the zip, `SHA256SUMS.txt` and its signature `SHA256SUMS.txt.sig`.
+Releases are run by hand: build from a clean clone of the tag with `GLIDE_PACKAGE=dist ./build.sh`, sign with `./scripts/sign-release.sh dist`, then publish with `gh release create`. The Release workflow in GitHub Actions does the same, when started by hand. Versions are `major.minor.patch`: `VERSION` holds the first two, and the patch is the commit count. Each release has the zip, `SHA256SUMS.txt` and its signature `SHA256SUMS.txt.sig`.
 
 To keep the newest zip in `~/Glide-latest` on your Mac (it needs gh signed in), run once:
 
