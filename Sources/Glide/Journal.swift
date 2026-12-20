@@ -29,7 +29,7 @@ final class Journal {
         let fm = FileManager.default
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
-        for name in ["chat.json", "voice.log", "system-prompt.txt", "usage.jsonl", "journal.jsonl"] {
+        for name in ["chat.json", "voice.log", "system-prompt.txt", "usage.jsonl", "journal.jsonl", "metrics.jsonl"] {
             try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dir.appendingPathComponent(name).path)
         }
         return dir
@@ -41,13 +41,27 @@ final class Journal {
     private var tools: [String: String] = [:]
     private var began = Date()
     private var tokens = Tokens()
+    private var metrics: MetricsBuilder?
+    private let lane: String
+    /// An eval agent keeps no journal lines; it writes metrics only when a benchmark names a file for them.
+    private let writesJournal: Bool
+
+    init(lane: String = "model", writesJournal: Bool = true) {
+        self.lane = lane
+        self.writesJournal = writesJournal
+    }
 
     func spent(_ more: Tokens) {
         tokens = tokens + more
     }
 
+    func turn(id: String?, promptTokens: Int) {
+        metrics?.turn(id: id, promptTokens: promptTokens)
+    }
+
+    /// `submitted` is when the request was handed to the agent, before the screenshot was taken.
     /// `pictures` are attachment file names; the pictures themselves never go in the journal.
-    func request(_ text: String, pictures: [String] = []) {
+    func request(_ text: String, pictures: [String] = [], submitted: Date = Date()) {
         if entry != nil {
             steps.append("user added while it was working: \(text.prefix(300))" + (pictures.isEmpty ? "" : " (pictures: \(pictures.joined(separator: ", ")))"))
             return
@@ -61,10 +75,12 @@ final class Journal {
         errors = []
         tools = [:]
         entry = ["at": ISO8601DateFormatter().string(from: began), "request": String(text.prefix(600))]
+        metrics = MetricsBuilder(began: submitted, lane: lane)
     }
 
     func toolUse(id: String, name: String, input: [String: Any]) {
         tools[id] = name
+        metrics?.toolUse(name, at: Date())
         guard entry != nil, steps.count < 60 else { return }
         if name == "mcp__glide__act", let actions = input["actions"] as? [[String: Any]] {
             steps.append("act: " + actions.map { a in
@@ -98,6 +114,11 @@ final class Journal {
     func end(_ outcome: String, _ message: String, stoppedBy: String? = nil) {
         guard var e = entry else { return }
         entry = nil
+        if let builder = metrics, writesJournal || MetricsLog.override != nil {
+            MetricsLog.append(builder.row(journalOutcome: outcome, tokens: tokens, now: Date()))
+        }
+        metrics = nil
+        guard writesJournal else { return }
         e["outcome"] = outcome
         if let stoppedBy { e["stopped_by"] = stoppedBy }
         if tokens.total > 0 { e["tokens"] = tokens.total }
@@ -144,7 +165,7 @@ final class Journal {
         var ok = true
         let ran = withReviewLock(in: home) {
             let fm = FileManager.default
-            for name in ["journal.jsonl", "usage.jsonl"] {
+            for name in ["journal.jsonl", "usage.jsonl", "metrics.jsonl"] {
                 let path = home.appendingPathComponent(name).path
                 if fm.fileExists(atPath: path), (try? fm.removeItem(atPath: path)) == nil { ok = false }
             }

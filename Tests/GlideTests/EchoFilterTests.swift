@@ -44,6 +44,15 @@ struct EchoFilterTests {
         #expect(!Listener.cutsIn("hmm", spoken: spoken, headphones: true))
     }
 
+    @Test func wordsSaidOverGlideSurviveAndPureEchoIsStillDropped() {
+        let heard = "your next meeting is with the design team at 3 PM check the weather tomorrow"
+        #expect(EchoFilter.isEcho(heard, spoken: spoken))
+        #expect(Listener.withoutEcho(heard, spoken: spoken, bargedIn: false) == "check the weather tomorrow")
+        #expect(Listener.withoutEcho(heard, spoken: spoken, bargedIn: true) == "check the weather tomorrow")
+        #expect(Listener.withoutEcho("your next meeting is with the design team", spoken: spoken, bargedIn: false) == "")
+        #expect(Listener.withoutEcho("next meeting is with the desire team at 3", spoken: spoken, bargedIn: true) == "")
+    }
+
     @Test func nothingSpokenOrHeardIsNotEcho() {
         #expect(!EchoFilter.isEcho("your next meeting", spoken: ""))
         #expect(!EchoFilter.isEcho("...", spoken: spoken))

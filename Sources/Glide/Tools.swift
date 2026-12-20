@@ -37,7 +37,7 @@ final class Tools {
         self.playbook = playbook
         self.gate = gate
         self.patience = patience
-        if liveSystem { native = LiveSystem(desktop: self.desktop) }
+        if liveSystem { native = LiveSystem(desktop: self.desktop, gate: gate, ask: { [weak self] in await self?.ask($0) ?? false }) }
     }
 
     private func ask(_ summary: String) async -> Bool {
@@ -47,7 +47,7 @@ final class Tools {
             lock.withLock { confirming = false }
             patience.resume()
         }
-        return await gate.asking { await presenter.confirm(summary) }
+        return await gate.asking { await presenter.confirm(ConfirmText.clean(summary)) }
     }
 
     private static func object(_ properties: [String: Any], _ required: [String]) -> [String: Any] {
@@ -392,6 +392,7 @@ final class Tools {
             guard let native else { throw GlideError("the system tool is not available here; use the screen") }
             if lock.withLock({ confirming }) { throw GlideError("waiting for the user to answer a confirmation; no actions until then") }
             try await hold.wait()
+            if case let .open(target) = action { try await gate.check(.open(target, app: nil), ask: ask) }
             let result = await gate.acting { await NativeExecutor(system: native).run(action) }
             guard result.ok else { throw GlideError(result.text + " Do it on the screen instead.") }
             return [Self.text(result.text)]
@@ -403,9 +404,10 @@ final class Tools {
                                       height: try num("height", in: args), label: args["label"] as? String ?? "")
             return [Self.text("Highlighted.")]
         case "confirm":
-            let ok = await ask(try str("summary", in: args))
+            let summary = try str("summary", in: args)
+            let ok = await ask(summary)
             try Task.checkCancellation()
-            if ok { gate.userApproved() }
+            if ok { gate.userApproved(summary) }
             return [Self.text(ok ? "Approved. Go ahead with exactly that step." : "The user declined. Do not do it. Leave things as they are and say what is left.")]
         case "remember":
             playbook.add(try str("note", in: args))
@@ -525,6 +527,7 @@ final class Tools {
             guard Self.textEntry.contains(e.role) else { throw GlideError("#\(e.id) is a \(e.role); focus only clicks text fields, use press") }
             return ([click], label)
         case .type(let text):
+            if e.role == "password field" { throw GlideError(TypedRules.passwordRefusal) }
             // A click lands the caret mid-text: a one-line field is replaced, a text area is added to at its end.
             guard Self.textEntry.contains(e.role) else { return ([click, .type(text)], label) }
             let caret = e.role == "text area" ? "cmd+down" : "cmd+a"

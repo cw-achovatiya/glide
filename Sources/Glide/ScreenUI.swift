@@ -39,29 +39,41 @@ struct Orb: View {
         Circle().fill(Look.accent)
             .frame(width: size, height: size)
             .shadow(color: Look.light.opacity(0.55), radius: 5)
+            .accessibilityElement()
+            .accessibilityLabel("Glide")
     }
 }
 
 final class LevelSmoother: ObservableObject {
     var value: CGFloat = 0
+    var pace = WaveformPace()
+    var quiet = false
+    func wake() {
+        pace.reset()
+        quiet = false
+    }
     func next(_ target: CGFloat) -> CGFloat {
         value += (target - value) * (target > value ? 0.45 : 0.12)
         return value
     }
 }
 
-/// Live microphone waveform. Paused when `running` is false, so a hidden pill costs nothing.
+/// Live microphone waveform. Paused when `running` is false, so a hidden pill costs nothing, and after a second of
+/// silence, until `AudioLevel.woke` says sound is back.
 struct Waveform: View {
     let bars: Int
     let running: Bool
     @StateObject private var smoother = LevelSmoother()
+    @State private var asleep = false
 
     var body: some View {
         let still = Look.reduceMotion
-        TimelineView(.animation(minimumInterval: 1 / 30, paused: !running)) { context in
+        let gradient = Gradient(colors: [Look.light, Look.deep])
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: !running || asleep)) { context in
             Canvas { g, size in
                 let t = context.date.timeIntervalSinceReferenceDate
                 let level = smoother.next(AudioLevel.current)
+                smoother.quiet = smoother.pace.isQuiet(level: level, now: t)
                 let barWidth: CGFloat = 3
                 let gap = (size.width - barWidth * CGFloat(bars)) / CGFloat(max(bars - 1, 1))
                 let middle = Double(bars - 1) / 2
@@ -74,29 +86,78 @@ struct Waveform: View {
                     let h = max(barWidth, size.height * CGFloat(min(fraction, 1)))
                     let rect = CGRect(x: CGFloat(i) * (barWidth + gap), y: (size.height - h) / 2, width: barWidth, height: h)
                     g.fill(Path(roundedRect: rect, cornerRadius: barWidth / 2),
-                           with: .linearGradient(Gradient(colors: [Look.light, Look.deep]),
+                           with: .linearGradient(gradient,
                                                  startPoint: CGPoint(x: 0, y: rect.minY), endPoint: CGPoint(x: 0, y: rect.maxY)))
                 }
             }
+            .onChange(of: context.date) { _, _ in
+                if smoother.quiet, AudioLevel.current < WaveformPace.quietLevel { asleep = true }
+            }
         }
+        .onReceive(NotificationCenter.default.publisher(for: AudioLevel.woke)) { _ in
+            smoother.wake()
+            asleep = false
+        }
+        .onChange(of: running) { _, on in
+            if on {
+                smoother.wake()
+                asleep = false
+            }
+        }
+        .accessibilityElement()
+        .accessibilityLabel("Listening")
     }
 }
 
 /// A thin teal arc turning slowly while Glide works. Static under Reduce Motion.
 struct Spinner: View {
     let running: Bool
+    /// The task ended well: the arc closes into a ring and a check draws.
+    var done = false
+    @State private var began: Date?
+
     var body: some View {
-        TimelineView(.animation(paused: !running || Look.reduceMotion)) { context in
-            let turn = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.2) / 1.2
+        let still = Look.reduceMotion
+        TimelineView(.animation(paused: !running || still || done)) { context in
+            let turns = PillMotion.spinnerTurns(elapsed: began.map { context.date.timeIntervalSince($0) } ?? 0)
             ZStack {
                 Circle().stroke(Color.white.opacity(0.1), lineWidth: 2)
                 Circle().trim(from: 0, to: 0.7)
                     .stroke(AngularGradient(colors: [Look.deep.opacity(0), Look.light], center: .center, startAngle: .zero, endAngle: .degrees(252)),
                             style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                    .rotationEffect(.degrees(Look.reduceMotion ? -90 : turn * 360))
+                    .rotationEffect(.degrees(still ? -90 : -90 + turns * 360))
+                    .opacity(done ? 0 : 1)
+                    .animation(doneAnimation(PillMotion.ringClose), value: done)
+                Circle().trim(from: 0, to: done ? 1 : 0)
+                    .stroke(Look.light, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .animation(doneAnimation(PillMotion.ringClose), value: done)
+                DoneCheck().trim(from: 0, to: done ? 1 : 0)
+                    .stroke(Look.light, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+                    .animation(doneAnimation(PillMotion.checkDraw, delay: PillMotion.ringClose), value: done)
             }
             .frame(width: 16, height: 16)
         }
+        .onAppear { if running { began = Date() } }
+        .onChange(of: running) { _, on in began = on ? Date() : nil }
+        .accessibilityElement()
+        .accessibilityLabel("Working")
+    }
+
+    /// Drawing is animated; going back to spinning, and Reduce Motion, are instant.
+    private func doneAnimation(_ duration: Double, delay: Double = 0) -> Animation? {
+        done && !Look.reduceMotion ? .easeOut(duration: duration).delay(delay) : nil
+    }
+}
+
+/// The check mark, drawn in the spinner's 16 pt square so a trim can draw it on.
+private struct DoneCheck: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX + rect.width * 0.28, y: rect.minY + rect.height * 0.54))
+        path.addLine(to: CGPoint(x: rect.minX + rect.width * 0.44, y: rect.minY + rect.height * 0.69))
+        path.addLine(to: CGPoint(x: rect.minX + rect.width * 0.72, y: rect.minY + rect.height * 0.35))
+        return path
     }
 }
 
@@ -112,6 +173,10 @@ final class PillModel: ObservableObject {
     @Published var busy = false
     /// The words have been typed: a check mark before the bar goes away.
     @Published var done = false
+    /// The task ended well: the spinner draws its check before the bar's usual ending.
+    @Published var finishing = false
+    /// A new step line fades in; false while a question is open, when the text must change at once.
+    var fadeStep = false
     var onStop: (() -> Void)?
     var onPause: (() -> Void)?
     var onResume: (() -> Void)?
@@ -137,6 +202,9 @@ final class PillModel: ObservableObject {
         let textWidth = (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 14.5, weight: .medium)]).width
         return NSSize(width: min(max(width, ceil(textX + textWidth + 26)), 660), height: height)
     }
+
+    /// The bar's line when it comes back to work: the last step, and the bare word only before the first one.
+    static func workingText(after lastStep: String) -> String { lastStep.isEmpty ? "Working" : lastStep }
 
     static func flashFits(_ text: String) -> Bool {
         let textWidth = (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 14.5, weight: .medium)]).width
@@ -178,25 +246,30 @@ struct PillView: View {
                 HStack(spacing: 0) {
                     leading.frame(width: 36).frame(width: PillModel.textX - 16, alignment: .leading)
                     if model.mode != .input {
-                        Text(model.text)
-                            .font(.system(size: 14.5, weight: .medium))
-                            .foregroundStyle(Look.ink)
-                            .lineLimit(1)
-                            .truncationMode(model.mode == .listening ? .head : .tail)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        ZStack(alignment: .leading) {
+                            Text(model.text)
+                                .font(.system(size: 14.5, weight: .medium))
+                                .foregroundStyle(Look.ink)
+                                .lineLimit(1)
+                                .truncationMode(model.mode == .listening ? .head : .tail)
+                                .id(model.mode == .working ? model.text : "")
+                                .transition(.opacity)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .animation(model.fadeStep ? .easeOut(duration: PillMotion.stepFade) : nil, value: model.text)
                     }
                     Spacer(minLength: 0)
                     if model.mode == .working {
                         HStack(spacing: 6) {
-                            PillButton(title: "Pause", primary: false, help: "Pause and take over (Esc)") { model.onPause?() }
-                            PillButton(title: "Stop", primary: true, help: "Stop the task (Esc twice, or ⌃⌥.)") { model.onStop?() }
+                            PillButton(title: "Pause", key: "esc", primary: false, help: "Pause and take over (Esc)") { model.onPause?() }
+                            PillButton(title: "Stop", key: "esc esc", primary: true, help: "Stop the task (Esc twice, or ⌃⌥.)") { model.onStop?() }
                         }
                         .transition(.opacity.combined(with: .scale(scale: 0.9)))
                     }
                     if model.mode == .paused {
                         HStack(spacing: 6) {
                             PillButton(title: "Resume", primary: true, help: "Carry on") { model.onResume?() }
-                            PillButton(title: "Stop", primary: false, help: "Stop the task (Esc)") { model.onStop?() }
+                            PillButton(title: "Stop", key: "esc", primary: false, help: "Stop the task (Esc)") { model.onStop?() }
                         }
                         .transition(.opacity.combined(with: .scale(scale: 0.9)))
                     }
@@ -227,7 +300,7 @@ struct PillView: View {
             Waveform(bars: 7, running: model.running).frame(width: 34, height: 22)
                 .transition(.opacity.combined(with: .scale(scale: 0.6)))
         case .working:
-            Spinner(running: model.running)
+            Spinner(running: model.running, done: model.finishing)
                 .transition(.opacity.combined(with: .scale(scale: 0.6)))
         case .paused:
             Image(systemName: "pause.fill").font(.system(size: 13, weight: .semibold)).foregroundStyle(Look.ink)
@@ -244,25 +317,32 @@ struct PillView: View {
 /// A labelled button for the bar: words, never an icon alone.
 private struct PillButton: View {
     let title: String
+    /// The key that does the same, shown dimmer after the word.
+    var key = ""
     let primary: Bool
     let help: String
     let action: () -> Void
     @StateObject private var hover = HoverState()
 
     var body: some View {
+        let ink = primary ? Color.black.opacity(0.85) : Look.ink
         Button(action: action) {
-            Text(title)
+            (Text(title) + (key.isEmpty ? Text("") : Text("  " + key).font(.system(size: 11, weight: .medium)).foregroundColor(primary ? Color.black.opacity(0.55) : Look.muted)))
                 .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(primary ? Color.black.opacity(0.85) : Look.ink)
+                .foregroundStyle(ink)
+                .lineLimit(1)
+                .fixedSize()
                 .padding(.horizontal, 12)
                 .frame(height: 28)
                 .background(Capsule().fill(primary ? Color.white.opacity(hover.on ? 1 : 0.92) : Color.white.opacity(hover.on ? 0.22 : 0.13)))
                 .overlay(Capsule().strokeBorder(Color.white.opacity(primary ? 0 : 0.14), lineWidth: 1))
                 .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.press)
         .onHover { hover.on = $0 }
         .help(help)
+        .accessibilityLabel(title)
+        .accessibilityHint(key.isEmpty ? help : "Or press \(key)")
     }
 }
 
@@ -297,7 +377,7 @@ private struct CloseButton: View {
                 .background(Circle().fill(Color.white.opacity(hover.on ? 0.14 : 0.07)))
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.press)
         .onHover { hover.on = $0 }
         .accessibilityLabel("Close")
     }
@@ -353,6 +433,7 @@ struct ConfirmBody: View {
     let summary: String
     /// Capped height; a longer summary scrolls so all of it can be read before approving.
     let textHeight: CGFloat
+    @ObservedObject var countdown: ConfirmCountdownModel
     static let width: CGFloat = 420
     static let textWidth: CGFloat = width - 20 - 30 - 12 - 20
 
@@ -377,7 +458,22 @@ struct ConfirmBody: View {
         }
         .padding(EdgeInsets(top: 18, leading: 20, bottom: 0, trailing: 20))
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .overlay(alignment: .bottomLeading) {
+            if Look.reduceMotion {
+                Text("Answers no in \(countdown.secondsLeft) s")
+                    .font(.system(size: 11)).monospacedDigit().foregroundStyle(Look.muted)
+                    .padding(.leading, 20).padding(.bottom, 24)
+            } else {
+                GeometryReader { box in
+                    Rectangle().fill(Look.light.opacity(0.4))
+                        .frame(width: box.size.width * countdown.fraction, height: 2)
+                        .frame(maxHeight: .infinity, alignment: .bottom)
+                }
+                .allowsHitTesting(false)
+            }
+        }
         .glideChrome(radius: 20)
+        .accessibilityElement(children: .contain)
     }
 }
 
@@ -389,7 +485,7 @@ final class GlideButton: NSButton {
     private let hint: String
     private var hovering = false { didSet { needsDisplay = true } }
 
-    init(title: String, hint: String = "", primary: Bool, target: AnyObject, action: Selector) {
+    init(title: String, hint: String = "", keyName: String = "", primary: Bool, target: AnyObject, action: Selector) {
         self.primary = primary
         self.hint = hint
         super.init(frame: .zero)
@@ -399,6 +495,9 @@ final class GlideButton: NSButton {
         isBordered = false
         refusesFirstResponder = true
         keyEquivalent = ""
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(title)
+        if !keyName.isEmpty { setAccessibilityHelp("Or press \(keyName)") }
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
     }
 
@@ -573,6 +672,17 @@ private func fadeOut(_ panel: NSWindow, shrink: Bool = false, done: @escaping @M
     }, completionHandler: { MainActor.assumeIsolated { done() } })
 }
 
+/// One confirmation card, so a late answer meant for it can tell whether it is still the card on screen.
+@MainActor
+final class ConfirmCard {
+    weak var panel: AnyObject?
+
+    nonisolated static func owns(current: AnyObject?, card: AnyObject?) -> Bool {
+        guard let current, let card else { return false }
+        return current === card
+    }
+}
+
 /// Everything Glide draws: the pill (type, listening, working, resting), answer cards, highlights and confirmations.
 @MainActor
 final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
@@ -618,7 +728,20 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     private var confirmPanel: KeyPanel?
     private let confirmKeys = ConfirmKeyCapture()
     private var confirmation: CheckedContinuation<Bool, Never>?
+    private var confirmTimer: Timer?
+    private var waitingShown = false
+    private static let waitingText = "Waiting for your answer"
+    private var countdown = ConfirmCountdown(now: Date())
+    private let countdownModel = ConfirmCountdownModel()
+    private var announcer = StateAnnouncer()
+    /// The last step the bar showed, so it comes back after a question instead of the bare word "Working".
+    private var lastStep = ""
     private var flashTimer: Timer?
+    private var doneTimer: Timer?
+    private var doneMoment = DoneMoment()
+    private var doneEnding: ((_ notice: String?) -> Void)?
+    /// The answer the bar is flashing right now, so a notice after it joins it instead of replacing it.
+    private var answerFlash: String?
     private var shownThisTask = false
     private var isWorking = false
     /// Text left in the bar when it was closed with Esc; kept until it is sent.
@@ -741,13 +864,18 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     private func present(_ mode: PillMode, text: String = "", input: Bool = false) {
         // Never take the field away from someone who is typing in it.
         if !input, typingInField { return }
+        // First: an ending it runs may start a flash, whose timer this state then replaces.
+        cancelDone(by: mode)
         flashTimer?.invalidate()
+        answerFlash = nil
         generation += 1
         pillHiding = false
         let wasShown = pill.isVisible && pill.alphaValue > 0
         let target = pillFrame(for: mode, text: text)
+        model.fadeStep = PillMotion.fadesStep(mode: mode, confirmOpen: confirmPanel != nil, reduceMotion: Look.reduceMotion)
         model.mode = mode
         model.text = text
+        if let words = mode.spoken { announce(words) }
         if mode != .dictating { model.busy = false }
         if !(mode == .dictating && model.done) { model.done = false }
         model.running = true
@@ -782,10 +910,17 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
 
     private func showResting() { present(.resting) }
 
+    private func announce(_ text: String) {
+        if let words = announcer.next(text) { StateAnnouncer.post(words) }
+    }
+
     /// Fades the pill away, or back to the resting capsule in hands-free mode.
     private func dismissPill() {
         if typingInField { return }
         flashTimer?.invalidate()
+        answerFlash = nil
+        cancelDone()
+        announcer.reset()
         if handsFree { showResting(); return }
         guard pill.isVisible, !pillHiding else { return }
         generation += 1
@@ -847,11 +982,13 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         isWorking = true
         if isPaused { return }
         guard field.isHidden || !pill.isVisible || !pill.isKeyWindow else { return }
+        lastStep = text
         present(.working, text: text)
     }
 
     func resumeWorking(_ text: String) {
         isPaused = false
+        lastStep = text
         present(.working, text: text)
     }
 
@@ -870,7 +1007,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     func restore(working: Bool) {
         if isPaused { return }
         if working {
-            present(.working, text: "Working")
+            present(.working, text: PillModel.workingText(after: lastStep))
         } else {
             hide()
         }
@@ -878,6 +1015,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
 
     func hide() {
         isWorking = false
+        lastStep = ""
         isPaused = false
         dismissPill()
     }
@@ -891,14 +1029,28 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
             return showCard(text)
         }
         present(.flash, text: text)
+        announce(text)
         flashTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.dismissPill() }
         }
     }
 
+    /// A message that can land just as a task ends: it goes under the answer instead of hiding it.
+    func notice(_ text: String, seconds: Double) {
+        if doneMoment.pending, let ending = doneEnding {
+            cancelDone()
+            return ending(text)
+        }
+        if let answer = answerFlash, model.mode == .flash, pill.isVisible, !pillHiding {
+            return flash(DoneMoment.withNotice(answer, text), seconds: seconds)
+        }
+        flash(text, seconds: seconds)
+    }
+
     func beginTask() {
         isPaused = false
         shownThisTask = false
+        lastStep = ""
         closeCard()
         clearMarks()
     }
@@ -919,17 +1071,57 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         return shared > 0.5 * (a.width * a.height + b.width * b.height - shared)
     }
 
-    func finishTask(_ text: String) {
+    private func cancelDone(by mode: PillMode? = nil) {
+        doneTimer?.invalidate()
+        doneTimer = nil
+        let ending = doneEnding
+        doneEnding = nil
+        if model.finishing { model.finishing = false }
+        if doneMoment.cancel(by: mode) { ending?(nil) }
+    }
+
+    /// Draws the check on the spinner, then runs the bar's usual ending. A newer state cancels it.
+    private func playDone(then ending: @escaping (_ notice: String?) -> Void) {
+        doneTimer?.invalidate()
+        let mine = doneMoment.begin()
+        doneEnding = ending
+        model.finishing = true
+        doneTimer = Timer.scheduledTimer(withTimeInterval: PillMotion.doneDuration(reduceMotion: Look.reduceMotion), repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.doneMoment.complete(mine) else { return }
+                self.doneTimer = nil
+                self.doneEnding = nil
+                self.model.finishing = false
+                ending(nil)
+            }
+        }
+    }
+
+    /// `cancelled`: the user stopped the task, so there is nothing to celebrate.
+    func finishTask(_ text: String, cancelled: Bool = false) {
         isWorking = false
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.isEmpty {
+        let ends = { [self] (notice: String?) in showEnding(text, notice: notice) }
+        if DoneMoment.eligible(mode: model.mode, shown: pill.isVisible && !pillHiding, paused: isPaused, confirmOpen: confirmPanel != nil,
+                               cancelled: cancelled, isQuestion: text.hasSuffix("?"), showsContent: !text.isEmpty) {
+            playDone(then: ends)
+        } else {
+            ends(nil)
+        }
+    }
+
+    private func showEnding(_ text: String, notice: String? = nil) {
+        let shown = DoneMoment.withNotice(text, notice)
+        if shown.isEmpty {
             hide()
-        } else if text.hasSuffix("?") || (!shownThisTask && text.count > 70) {
+            announce("Glide is done")
+        } else if text.hasSuffix("?") || (!shownThisTask && shown.count > 70) {
             // A question stays up as a card: a four-second flash is gone before it can be answered.
             hide()
-            showCard(text, persistent: text.hasSuffix("?"))
+            showCard(shown, persistent: text.hasSuffix("?"))
         } else {
-            flash(text, seconds: 4)
+            flash(shown, seconds: 4)
+            answerFlash = shown
         }
     }
 
@@ -993,6 +1185,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         panel.ignoresMouseEvents = passThrough
         fadeIn(panel, to: panel.frame)
         card = panel
+        announce(String(text.prefix(200)))
         if !persistent { scheduleCardDismiss(after: max(10, Double(text.count) / 9)) }
     }
 
@@ -1079,15 +1272,15 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         }
     }
 
-    static func confirmContent(_ summary: String, target: AnyObject, allow: Selector, deny: Selector) -> (NSView, NSSize) {
+    static func confirmContent(_ summary: String, countdown: ConfirmCountdownModel = ConfirmCountdownModel(), target: AnyObject, allow: Selector, deny: Selector) -> (NSView, NSSize) {
         let width = ConfirmBody.width
         let textHeight = min(measure(ConfirmBody.summaryText(summary), width: ConfirmBody.textWidth), 300)
         let size = NSSize(width: width, height: max(textHeight + 5, 30) + 18 + 18 + 32 + 16)
         let root = NSView(frame: NSRect(origin: .zero, size: size))
-        fill(root, with: ClickHost(rootView: ConfirmBody(summary: summary, textHeight: textHeight)))
-        let allowButton = GlideButton(title: "Do it", hint: Prefs.confirmYesKey.glyph, primary: true, target: target, action: allow)
+        fill(root, with: ClickHost(rootView: ConfirmBody(summary: summary, textHeight: textHeight, countdown: countdown)))
+        let allowButton = GlideButton(title: "Do it", hint: Prefs.confirmYesKey.glyph, keyName: Prefs.confirmYesKey.label, primary: true, target: target, action: allow)
         allowButton.frame = NSRect(x: width - 16 - 112, y: 16, width: 112, height: 32)
-        let denyButton = GlideButton(title: "Don't", hint: Prefs.confirmNoKey.glyph, primary: false, target: target, action: deny)
+        let denyButton = GlideButton(title: "Not now", hint: Prefs.confirmNoKey.glyph, keyName: Prefs.confirmNoKey.label, primary: false, target: target, action: deny)
         denyButton.frame = NSRect(x: width - 16 - 112 - 8 - 112, y: 16, width: 112, height: 32)
         root.addSubview(denyButton)
         root.addSubview(allowButton)
@@ -1096,12 +1289,15 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
 
     func confirm(_ summary: String) async -> Bool {
         cancelConfirm()
+        let card = ConfirmCard()
         // A tool call that is given up on must not leave a live "Do it" behind.
         return await withTaskCancellationHandler {
             await withCheckedContinuation { c in
                 confirmation = c
                 let (panel, glass) = makePanel(radius: 20)
-                let (content, size) = Self.confirmContent(summary, target: self, allow: #selector(allowPressed), deny: #selector(denyPressed))
+                countdown = ConfirmCountdown(now: Date())
+                countdownModel.show(countdown)
+                let (content, size) = Self.confirmContent(summary, countdown: countdownModel, target: self, allow: #selector(allowPressed), deny: #selector(denyPressed))
                 let screen = activeScreen()
                 let area = screen.visibleFrame
                 // Beside the bar wherever it is: below it when it is in the upper half of the screen, above it otherwise.
@@ -1114,6 +1310,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
                 fill(glass, with: content)
                 fadeIn(panel, to: frame)
                 confirmPanel = panel
+                card.panel = panel
                 confirmKeys.start(yes: Prefs.confirmYesKey, no: Prefs.confirmNoKey,
                                   fullyShown: { [weak panel] in panel.map { $0.isVisible && $0.alphaValue > 0.99 } ?? false },
                                   onAnswer: { [weak self, weak panel] value in
@@ -1122,10 +1319,26 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
                                       self.answer(value)
                                   })
                 NSSound(named: "Glass")?.play()
+                announce("Glide needs your answer. \(String(summary.prefix(200))) Press \(Prefs.confirmYesKey.label) to do it, or \(Prefs.confirmNoKey.label) for not now.")
+                if pill.isVisible, !pillHiding, model.mode == .working {
+                    model.fadeStep = false
+                    model.text = Self.waitingText
+                    waitingShown = true
+                }
+                confirmTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self, weak panel] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, let panel, self.confirmPanel === panel else { return }
+                        self.countdownTick(panel)
+                    }
+                }
                 if Task.isCancelled { answer(false) }
             }
         } onCancel: {
-            Task { @MainActor [weak self] in self?.answer(false) }
+            // The hop to the main actor is late: by then a newer card may be showing, and its answer is not this one's to give.
+            Task { @MainActor [weak self] in
+                guard let self, ConfirmCard.owns(current: self.confirmPanel, card: card.panel) else { return }
+                self.answer(false)
+            }
         }
     }
 
@@ -1133,7 +1346,23 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
 
     var confirming: Bool { confirmation != nil }
 
+    /// Time is up: exactly what pressing "no" does, so a question nobody answered is never taken as a yes.
+    private func countdownTick(_ panel: NSWindow) {
+        let pointer = NSEvent.mouseLocation
+        let expired = countdown.tick(now: Date(), pointerInside: panel.frame.contains(pointer), pointer: pointer)
+        countdownModel.show(countdown)
+        guard expired else { return }
+        StateAnnouncer.post("Not done. You did not answer.")
+        answer(false)
+    }
+
     func answer(_ value: Bool) {
+        confirmTimer?.invalidate()
+        confirmTimer = nil
+        if waitingShown {
+            waitingShown = false
+            if model.text == Self.waitingText { model.text = PillModel.workingText(after: lastStep) }
+        }
         confirmKeys.stop()
         if let panel = confirmPanel {
             panel.ignoresMouseEvents = true

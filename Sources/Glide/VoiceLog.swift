@@ -51,3 +51,28 @@ enum VoiceLog {
         board.setString(lines.joined(separator: "\n"), forType: .string)
     }
 }
+
+/// How long each step between speech and a started request took. Only times, never words.
+enum SpeechTiming {
+    /// What the hands-free listener measured before the words reached the app.
+    struct Delivered {
+        var waited: TimeInterval
+        var transcribed: Duration
+    }
+
+    static func ms(_ d: Duration) -> Int {
+        let c = d.components
+        return Int(c.seconds * 1000 + c.attoseconds / 1_000_000_000_000_000)
+    }
+
+    static func handsFree(_ d: Delivered, decided: Duration, verdict: String, early: Bool, started: Duration?) -> String {
+        var line = String(format: "timing: hands-free waited %.1fs (pause rule), re-transcribed %d ms, decided %d ms (%@%@)",
+                          d.waited, ms(d.transcribed), ms(decided), verdict, early ? ", from the early check" : "")
+        if let started { line += ", started task \(ms(started)) ms after" }
+        return line
+    }
+
+    static func key(transcribed: Duration, submitted: Duration) -> String {
+        "timing: key transcribed \(ms(transcribed)) ms, submitted \(ms(submitted)) ms after"
+    }
+}

@@ -54,10 +54,14 @@ final class MenuModel: ObservableObject {
 struct MenuPanel: View {
     @ObservedObject var model: MenuModel
     @AppStorage(Theme.key) private var theme = Theme.standard
+    @ObservedObject private var updater = Updater.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var power: () -> Power = { Power.saved }
     var missing: () -> [Permission] = { Permission.missing }
     var setupLeft: () -> Int? = { Guide.stepsLeft() }
     var saved: () -> [SavedTask] = { SavedTasks.shared.all }
+    var updateState: (() -> Updater.State)?
+    var ultraFree: () -> Bool = { Prefs.ultraFree }
 
     var body: some View {
         let blocked = missing()
@@ -70,7 +74,7 @@ struct MenuPanel: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Glide").font(.system(size: 15, weight: .semibold))
                     if let note = note(p) {
-                        Text(note).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1)
+                        Text(note).font(.system(size: 10.5)).foregroundStyle(Self.isUltraNote(note) ? Color.orange : Color.secondary).lineLimit(1)
                     }
                 }
                 Spacer()
@@ -94,6 +98,10 @@ struct MenuPanel: View {
                 .background(card(14))
             }
 
+            if let row = Self.updateRow(updateState?() ?? updater.state) {
+                updateCard(row)
+            }
+
             if let left = setupLeft() {
                 finishSetup(left)
             } else if !blocked.isEmpty {
@@ -102,7 +110,7 @@ struct MenuPanel: View {
 
             HStack(spacing: 8) {
                 tile("Assistant", p.assistant ? "On, \(Prefs.shortcutLabel)" : "Off", icon: "sparkles", isOn: p.assistant, enabled: running,
-                     help: off ?? "Does tasks on your screen") {
+                     help: off ?? (ultraFree() ? "Does tasks on your screen. " + Self.ultraNote : "Does tasks on your screen")) {
                     var next = p
                     next.assistant.toggle()
                     model.setPower(next)
@@ -257,12 +265,45 @@ struct MenuPanel: View {
 
     private func on(_ p: Power) -> Bool { p.assistantActive() || p.dictationActive() }
 
+    static let ultraNote = "Ultra free: asks only before paying or deleting"
+
+    static func isUltraNote(_ note: String) -> Bool { note == ultraNote }
+
+    /// Said when Glide is on: only Ultra free mode, which takes most questions away, is worth a reminder.
+    static func onNote(ultraFree: Bool) -> String? { ultraFree ? ultraNote : nil }
+
+    /// The menu's update row: only when a new version waits or updates cannot be fetched; nothing otherwise.
+    static func updateRow(_ state: Updater.State) -> (title: String, detail: String)? {
+        switch state {
+        case let .ready(version): return ("Update \(version) is ready", "Installs when you are idle")
+        case .needsAccess: return ("Updates need a sign-in", "Sign in to GitHub in Settings")
+        case .denied: return ("GitHub refused the update", "Check your access in Settings")
+        default: return nil
+        }
+    }
+
+    private func updateCard(_ row: (title: String, detail: String)) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.down.circle").foregroundStyle(theme.ink).frame(width: 18)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(row.title).font(.system(size: 11.5, weight: .semibold))
+                Text(row.detail).font(.system(size: 10.5)).foregroundStyle(.secondary)
+            }
+            .lineLimit(1)
+            Spacer()
+            Button("Settings", action: model.openSettings).controlSize(.small).accessibilityLabel("Open Settings")
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 46)
+        .background(card(14))
+    }
+
     /// Only said when something is unusual; "on" needs no words.
     private func note(_ p: Power) -> String? {
         if let until = p.pausedUntil, p.paused() {
             return "Paused until \(until.formatted(date: .omitted, time: .shortened))"
         }
-        return on(p) ? nil : "Off. " + (Shortcuts.label(.toggleGlide).map { "\($0) turns it on" } ?? "Turn it on here")
+        return on(p) ? Self.onNote(ultraFree: ultraFree()) : "Off. " + (Shortcuts.label(.toggleGlide).map { "\($0) turns it on" } ?? "Turn it on here")
     }
 
     private func card(_ radius: CGFloat) -> some View {
@@ -278,9 +319,11 @@ struct MenuPanel: View {
             VStack(alignment: .leading, spacing: 0) {
                 Image(systemName: icon)
                     .font(.system(size: 14, weight: .semibold))
+                    .symbolEffect(.bounce, options: .nonRepeating, value: reduceMotion ? false : lit)
                     .foregroundStyle(lit ? theme.onInk : Color.primary.opacity(0.85))
                     .frame(width: 32, height: 32)
                     .background(Circle().fill(lit ? theme.ink : Color.primary.opacity(0.12)))
+                    .animation(Motion.tileColour(reduceMotion: reduceMotion), value: lit)
                 Spacer(minLength: 10)
                 Text(title).font(.system(size: 11.5, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.85)
                 Text(detail).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1)
@@ -340,8 +383,10 @@ private struct PressStyle: ButtonStyle {
 
         var body: some View {
             configuration.label
-                .opacity(!enabled ? 0.4 : configuration.isPressed ? 0.7 : 1)
+                .opacity(enabled ? 1 : 0.4)
                 .brightness(enabled && hover.on ? 0.05 : 0)
+                .animation(.easeOut(duration: 0.12), value: hover.on)
+                .pressFeedback(configuration.isPressed)
                 .onHover { hover.on = $0 }
         }
     }

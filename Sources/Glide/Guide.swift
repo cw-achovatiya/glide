@@ -116,6 +116,7 @@ struct GuideView: View {
     @ObservedObject var model: GuideModel
     @ObservedObject var log: ChatLog
     @AppStorage(Theme.key) private var theme = Theme.standard
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 0.5)) { _ in
@@ -127,7 +128,14 @@ struct GuideView: View {
             VStack(spacing: 0) {
                 progress
                 Spacer(minLength: 12)
-                content(tried: tried)
+                // The step lives in the model, outside this timeline, and `id` keeps the view's identity between ticks,
+                // so only a real step change runs the transition.
+                ZStack {
+                    content(tried: tried)
+                        .id(model.step)
+                        .transition(Motion.guideTransition(reduceMotion: reduceMotion))
+                }
+                .animation(Motion.guideStep(reduceMotion: reduceMotion), value: model.step)
                 Spacer(minLength: 12)
                 footer(can: can)
             }
@@ -161,6 +169,7 @@ struct GuideView: View {
                 Capsule()
                     .fill(n <= model.step.number ? theme.ink : Color.primary.opacity(0.15))
                     .frame(width: n == model.step.number ? 18 : 6, height: 6)
+                    .animation(Motion.guideDots(reduceMotion: reduceMotion), value: model.step)
             }
             Spacer()
             Text("Step \(model.step.number) of \(GuideStep.counted)")
@@ -266,20 +275,7 @@ struct GuideView: View {
                             .lineLimit(2)
                     }
                     Spacer(minLength: 8)
-                    if granted {
-                        Label("Allowed", systemImage: "checkmark.circle.fill")
-                            .font(.system(size: 12))
-                            .foregroundStyle(Theme.on)
-                            .frame(width: 112, alignment: .trailing)
-                    } else if p.tccService == "ScreenCapture", Permission.mayBeStuck(askedAt: asked, granted: granted) {
-                        Button("Reopen Glide") { Updater.reopen(Bundle.main.bundleURL) }
-                            .frame(width: 112, alignment: .trailing)
-                            .help("If it's switched on in System Settings, Glide needs to reopen to see it")
-                    } else {
-                        Button("Allow", action: p.ask)
-                            .frame(width: 112, alignment: .trailing)
-                            .accessibilityLabel("Allow \(p.title)")
-                    }
+                    PermissionAction(permission: p, granted: granted, stuck: p.tccService == "ScreenCapture" && Permission.mayBeStuck(askedAt: asked, granted: granted))
                 }
                 .frame(height: 46)
                 if p.id != Permission.all.filter(\.required).last?.id { Divider() }
@@ -450,7 +446,7 @@ struct GuideView: View {
             HStack(spacing: 10) {
                 if model.step != .finish {
                     Button("Set up later") { model.finish(false) }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.press)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -463,6 +459,41 @@ struct GuideView: View {
                     .keyboardShortcut(.defaultAction)
             }
             .frame(height: 32)
+        }
+    }
+}
+
+/// The right end of a permission row. A view of its own, so it remembers across the guide's 0.5 s refresh that the
+/// permission was off a moment ago and the tick bounces once when it turns on, not each time the guide opens.
+private struct PermissionAction: View {
+    let permission: Permission
+    let granted: Bool
+    let stuck: Bool
+    @State private var allowedNow = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Group {
+            if granted {
+                Label {
+                    Text("Allowed")
+                } icon: {
+                    Image(systemName: "checkmark.circle.fill")
+                        .symbolEffect(.bounce, options: .nonRepeating, value: allowedNow)
+                }
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.on)
+            } else if stuck {
+                Button("Reopen Glide") { Updater.reopen(Bundle.main.bundleURL) }
+                    .help("If it's switched on in System Settings, Glide needs to reopen to see it")
+            } else {
+                Button("Allow", action: permission.ask)
+                    .accessibilityLabel("Allow \(permission.title)")
+            }
+        }
+        .frame(width: 112, alignment: .trailing)
+        .onChange(of: granted) { was, now in
+            if now, !was, !reduceMotion { allowedNow += 1 }
         }
     }
 }
@@ -489,8 +520,9 @@ private struct GuideButton: ButtonStyle {
                 .frame(minWidth: 96)
                 .frame(height: 32)
                 .background(primary ? theme.ink : Color.primary.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                .opacity(!enabled ? 0.4 : configuration.isPressed ? 0.75 : 1)
+                .opacity(enabled ? 1 : 0.4)
                 .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .pressFeedback(configuration.isPressed)
         }
     }
 }

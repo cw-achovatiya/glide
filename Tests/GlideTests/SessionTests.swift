@@ -4,7 +4,7 @@ import Testing
 
 struct UtterancePauseTests {
     @Test(arguments: [
-        ("open my calendar", 1.1), ("Scroll down.", 0.55), ("stop", 1.1), ("Stop, don't send that", 1.1),
+        ("open my calendar", 0.8), ("Scroll down.", 0.55), ("stop", 1.1), ("Stop, don't send that", 1.1),
         ("Now I want you to ask about something", 2.6), ("Can you properly refine the message, so it seems like?", 3.0),
         ("open the folder and", 2.6), ("Chrome kholo aur", 2.6),
         ("download it as HTML and send it to Keval bhai", 3.0), ("tell Neha the build is done", 3.0),

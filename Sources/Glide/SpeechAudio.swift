@@ -53,6 +53,11 @@ final class SpeechAudio {
         }
     }
 
+    /// A copy of everything heard so far, left in place. Copied here, not on the audio thread's next append.
+    func peek() -> [Float] {
+        lock.withLock { truncated ? [] : samples.withUnsafeBufferPointer { Array($0) } }
+    }
+
     private func flush() {
         guard let converter else { return }
         if let out = Self.drain(converter), let data = out.floatChannelData?[0] {

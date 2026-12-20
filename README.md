@@ -46,6 +46,23 @@ Glide is not notarised by Apple. Installing this way skips Apple's malware check
 
 Each release has `SHA256SUMS.txt`, so you can check the zip, and `SHA256SUMS.txt.sig`, its signature.
 
+### Or let Claude Code set it up
+
+If you already use [Claude Code](https://claude.com/claude-code), paste this into it. It installs Glide with you and waits whenever you need to act.
+
+```text
+Set up Glide on this Mac for me. It is a private, open source app that lets me control my Mac by voice. Go step by step and wait for me when I need to act.
+
+1. Check that I have macOS 14 or later and that the gh tool is installed and signed in (gh auth status). If not, tell me how to fix it and wait.
+2. Read the install script with: gh api repos/cw-achovatiya/glide/contents/scripts/install.sh?ref=work -H "Accept: application/vnd.github.raw". Tell me in a few lines what the install will do. Do not run anything until I say yes.
+3. Run: gh release download --repo cw-achovatiya/glide --pattern install.sh --output - | sh
+4. Check that Claude Code is installed and signed in (claude auth status). Never ask me for a key or password in this chat.
+5. Walk me through the macOS permissions Glide asks for, one at a time. I will allow each one myself.
+6. macOS may say it could not verify Glide. Tell me to click Done, then open System Settings > Privacy & Security and click Open Anyway.
+7. Leave "ask before send, post, pay and delete" on.
+8. Finish with a test: I hold the talk key and say "Open Notes".
+```
+
 ### Requirements
 
 - macOS 14 or later
@@ -74,7 +91,7 @@ Things you could ask:
 Glide can also answer out loud when you ask by voice (Settings > Voice > Answer out loud). Add standing instructions in Settings > General > Always keep in mind, for example "my browser is Chrome". Names and Hinglish words Glide mishears go in Settings > Voice > Words to know; every speech model listens for them. While a task runs, the Mac and its display stay awake, except while Glide waits for your answer or is paused, and they can sleep again as soon as it ends.
 
 <p align="center">
-  <img src="docs/images/chat.png" width="280" alt="Quick chat: Glide opens Chrome, searches and replies with the weather, then starts on an email reply">
+  <img src="docs/images/chat.png" width="280" alt="Chat: Glide opens Chrome, searches and replies with the weather, then starts on an email reply">
   &nbsp;&nbsp;
   <img src="docs/images/chat-long.png" width="266" alt="A long job: Glide reports progress while it works">
 </p>
@@ -114,7 +131,7 @@ On a new install:
 
 Glide is instructed to ask before it pays for anything.
 
-**Apps Glide must never touch** (Settings > AI): Glide checks this list before every step and before it reads anything. It will not click, type, scroll or open anything in these apps, it does not read their window titles or element lists, and their windows are left out of the screen pictures it takes, the area you mark and the pointer ring, so the AI never sees them. Screen pictures come from ScreenCaptureKit with these apps excluded; if one comes on screen after capture started, capture restarts without it, and if it cannot be left out no picture is taken. If one is in front, every step that would land in it is refused. Voice typing still types what you say into them. With terminal commands turned on, the AI is told to leave them alone but a command cannot be checked the same way.
+**Apps Glide must never touch** (Settings > General > Safety): Glide checks this list before every step and before it reads anything. It will not click, type, scroll or open anything in these apps, it does not read their window titles or element lists, and their windows are left out of the screen pictures it takes, the area you mark and the pointer ring, so the AI never sees them. Screen pictures come from ScreenCaptureKit with these apps excluded; if one comes on screen after capture started, capture restarts without it, and if it cannot be left out no picture is taken. If one is in front, every step that would land in it is refused. Voice typing still types what you say into them. With terminal commands turned on, the AI is told to leave them alone but a command cannot be checked the same way.
 
 ## What leaves your Mac
 

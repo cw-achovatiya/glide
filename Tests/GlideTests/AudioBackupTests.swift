@@ -110,6 +110,47 @@ struct AudioBackupTests {
         #expect(urls.map(exists) == [false, true, false])
     }
 
+    @Test func audioNotActedOnOutlivesAShortKeepButUnderstoodAudioDoesNot() throws {
+        let dir = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let backup = AudioBackup(folder: dir, keep: { AudioBackupKeep.fiveMinutes.seconds })
+        let ignored = try #require(record(backup))
+        let acted = try #require(record(backup))
+        backup.markSucceeded(acted)
+        try age(ignored, 600)
+        try age(acted, 600)
+
+        backup.begin()
+        _ = backup.end()
+
+        #expect(exists(ignored))
+        #expect(!exists(acted))
+    }
+
+    @Test func twoRecordersOnOneFolderNeverDeleteEachOthersAudio() throws {
+        let dir = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let handsFree = AudioBackup(folder: dir, keep: { 0 })
+        // A tiny cap, so its clean-up would delete anything else it counted.
+        let pushToTalk = AudioBackup(folder: dir, keep: { 0 }, cap: 1_000)
+        let listening = handsFree.begin()
+        handsFree.append(sine())
+        _ = handsFree.latest()
+        // A quick Option tap while hands-free is recording, thrown away.
+        let tap = pushToTalk.begin()
+        pushToTalk.append(sine())
+        pushToTalk.discard(tap)
+        handsFree.append(sine())
+
+        let url = try #require(handsFree.end(listening))
+        #expect(exists(url))
+        let samples = try #require(AudioBackup.samples(of: url))
+        #expect(samples.count > 15_000)
+        // An id that is no longer open touches nothing.
+        handsFree.discard(listening)
+        #expect(exists(url))
+    }
+
     @Test func purgeDeletesEverything() throws {
         let dir = try makeFolder()
         defer { try? FileManager.default.removeItem(at: dir) }

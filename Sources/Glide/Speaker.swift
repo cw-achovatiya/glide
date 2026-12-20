@@ -111,7 +111,17 @@ final class Speaker: NSObject, AVAudioPlayerDelegate, AVSpeechSynthesizerDelegat
         playNext()
     }
 
-    func stop() {
+    /// How long the downloaded voice fades out when the user talks over it: quick enough to feel instant,
+    /// long enough not to click. The macOS voice has no fade and stops at once.
+    nonisolated static let cutInFade: TimeInterval = 0.1
+
+    /// `fading` is for the user cutting in. Nothing left in the reply is said afterwards either way.
+    func stop(fading: Bool = false) {
+        if fading, let player {
+            self.player = nil
+            player.setVolume(0, fadeDuration: Self.cutInFade)
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.cutInFade) { player.stop() }
+        }
         queue = []
         halt()
         speaking = false

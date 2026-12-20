@@ -467,6 +467,7 @@ func runMemoryEval() async -> Bool {
                 switch event {
                 case .working, .said, .tool, .toolEnded, .live, .plan, .retrying: break
                 case .finished(let text): finish(text)
+                case .stopped: finish("Stopped.")
                 case .failed(let why): finish("FAILED: " + why)
                 }
             }
@@ -620,6 +621,7 @@ func runEval(model: String, filter: String?) async -> Bool {
                 case .said, .toolEnded, .live, .plan, .retrying: break
                 case .working(let what), .tool(_, let what, _): steps.append(String(format: "%.1fs %@", Date().timeIntervalSince(begin), what))
                 case .finished(let text): finish(text)
+                case .stopped: finish("Stopped.")
                 case .failed(let why): finish("FAILED: " + why)
                 }
             }

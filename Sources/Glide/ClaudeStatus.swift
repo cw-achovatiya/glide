@@ -22,6 +22,7 @@ enum ClaudeStatus: Equatable {
         switch provider {
         case "antigravity": return .antigravity
         case "custom": return .custom
+        case "codex": return .codex
         case "auto" where status != .ready && status != .checking && lastChoice == .antigravity: return .antigravity
         default: return nil
         }

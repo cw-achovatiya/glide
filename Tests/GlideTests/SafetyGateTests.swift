@@ -16,12 +16,16 @@ struct RiskRulesTests {
         ("Post", .post), ("Publish", .post),
         ("Place your order", .pay), ("Pay ₹8,499", .pay), ("Buy now", .pay),
         ("Delete forever", .delete), ("Empty Trash", .delete), ("Delete workspace", .delete),
+        ("Place\u{00A0}order", .pay), ("Buy\u{00A0}now", .pay), ("Empty\u{00A0}the\u{00A0}trash", .delete), ("Place  order", .pay),
+        ("Place\u{202F}your\u{2009}order", .pay), ("\u{00A0}Post now\n", .post),
+        ("Place order · $12.99", .pay), ("Buy now – $9.99", .pay), ("Complete purchase (2 items)", .pay), ("Place order $12.99", .pay),
     ])
     func riskyButtons(name: String, risk: Risk) {
         #expect(RiskRules.risk(of: click, on: element(name)) == risk)
     }
 
-    @Test(arguments: ["Reply", "Search", "Compose", "Payment history", "Posts", "Sender", "Deleted items", "Cancel", ""])
+    @Test(arguments: ["Reply", "Search", "Compose", "Payment history", "Posts", "Sender", "Deleted items", "Cancel", "",
+                      "Order history", "Purchase history", "Buy now later", "Place orders here"])
     func ordinaryButtons(name: String) {
         #expect(RiskRules.risk(of: click, on: element(name)) == nil)
     }
@@ -84,6 +88,10 @@ struct RiskRulesTests {
         ("delete that file for good", [.delete]),
         ("open my calendar", []),
         ("reply to Rahul but don't send it", []),
+        ("reply to Rahul but don\u{2019}t send it", []), ("reply to Rahul but don\u{02BC}t send it", []),
+        ("reply to Rahul but don\u{2032}t send it", []), ("reply to Rahul but don\u{02B9}t send it", []),
+        ("reply to Rahul, dont send it", []), ("reply to Rahul, do  not send it", []),
+        ("send a donut emoji to Neha", [.send]),
         ("reply to Rahul, I want to read it before it goes", []),
         ("(heard hands-free) tell Neha the build is done and send it", []),
         ("pay the electricity bill", []),
@@ -222,8 +230,35 @@ struct GatedToolsTests {
         _ = await tools.call("confirm", ["summary": "Place the order"])
         screen.target = element("Place order")
         _ = await act([press])
-        #expect(presenter.asked == ["Place the order"])
+        #expect(presenter.asked == ["Place the order", "Pay or place this order (“Place order”)?"])
         #expect(desktop.performed.count == 1)
+    }
+
+    @Test func theModelsApprovalCoversOnlyTheNextBatch() async {
+        gate.begin(request: "look around")
+        presenter.answer = true
+        _ = await tools.call("confirm", ["summary": "Send the reply"])
+        screen.target = element("Reply")
+        _ = await act([press])
+        screen.target = element("Delete forever")
+        presenter.answer = false
+        _ = await act([press])
+        #expect(presenter.asked == ["Send the reply", "Delete this (“Delete forever”)?"])
+        #expect(desktop.performed.count == 1)
+    }
+
+    @Test func theModelsApprovalExpiresAfterAMinute() async {
+        final class Clock { var now = Date(timeIntervalSince1970: 1000) }
+        let clock = Clock()
+        let gate = SafetyGate(probe: { _ in element("Send") }, askBeforeSending: { false }, now: { clock.now })
+        gate.begin(request: "look around")
+        gate.userApproved("Send it")
+        clock.now += 61
+        var asked = 0
+        await #expect(throws: GlideError.self) {
+            try await gate.check(click, ask: { _ in asked += 1; return false })
+        }
+        #expect(asked == 1)
     }
 
     @Test func aNewRequestDropsAnUnusedApproval() async {

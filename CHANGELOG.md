@@ -16,6 +16,9 @@ Next version: 2.0.
 - The chat has a model picker; changing the model starts fresh with a short summary of the chat.
 - Long tasks are no longer cut off: time and step limits count from Glide's last progress update, not from the start, and a task that stops part way keeps its steps for "continue".
 - A follow-up like "go ahead" stays with the model that knows the task, and a dropped connection is retried once.
+- Faster: the answer shows at once instead of after a short finishing animation, the listening waveform stops redrawing while quiet, helper commands return sooner, keys that cannot type or send skip a focus check, and hands-free waits 0.8 s instead of 1.1 s after ordinary speech (requests that send something still wait longer).
+- Hands-free no longer loses speech: a stuck recognition retry can no longer block later requests, audio is kept until the request is handled (ignored, waiting and failed speech too), your words are kept when you talk over Glide, and push-to-talk and hands-free no longer delete each other's recordings.
+- Talking over Glide stops it within a fraction of a second and it listens again, using the Mac's echo cancellation on speakers. "Glide hears itself" mode clears after two minutes. Not yet tested on every Mac.
 
 ### Added
 
@@ -28,6 +31,13 @@ Next version: 2.0.
 - The Mac and its display stay awake while a task runs, except while it waits for your answer or is paused.
 - Don't interrupt: while a task runs, using the Mac no longer pauses it and hands-free hears only stop words. Esc and every safety question work as before. Switch it from the menu, by voice or with ⌃⌥D (changeable in Settings); it turns off when the task ends.
 - Apps Glide must never touch (Settings > AI): no step, no reading and no picture of them. Their windows are left out of screen capture, the marked area and the pointer ring; Glide refuses when it cannot check.
+- Opening a web address you did not say now asks first and shows the full address. Typing into a password field is refused. Dangerous shell text (`rm -rf`, `sudo`, `curl | sh` and the like, also when disguised) is refused everywhere. Typing into a terminal, editor or AI app asks once per request for each app. Every confirmation card shows hidden and direction-changing characters as visible markers.
+- More commands that need no model: scroll by amount with "again" and "more", key presses and phrases such as "copy" and "next tab", Notification Center, and "click" plus a label when exactly one control matches. They pass the same safety checks as the model's steps.
+- Slow reading scroll by voice ("scroll slowly", "faster", "slower", "stop"). It also ends on any click or key, at the end of the page, when the front window changes and after 10 minutes. Windows by place ("go to the window on the left", "the app above Claude") only bring a window to the front.
+- Ultra free mode (Settings > AI, off by default): Glide asks only before paying or ordering and before deleting for good. Passwords and dangerous shell text stay blocked.
+- ChatGPT plan through the Codex CLI (beta, off by default, checked with Codex 0.172 and 0.179). Codex's shell and other tools are switched off and every step goes through Glide's safety checks.
+- Each request writes timings, turns and token counts, with no words from you, to `~/.glide/metrics.jsonl`, and `scripts/benchmark/` with `docs/BENCHMARK.md` measures speed and tokens. Nothing is sent anywhere.
+- A paste-into-Claude-Code setup prompt in the README.
 
 ## [1.56] - 2026-12-18
 

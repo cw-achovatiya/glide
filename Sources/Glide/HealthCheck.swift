@@ -196,12 +196,7 @@ final class HealthCheck: ObservableObject {
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
         p.standardInput = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return nil }
-        let timeout = DispatchWorkItem { p.terminate() }
-        DispatchQueue.global().asyncAfter(deadline: .now() + Self.timeout, execute: timeout)
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        timeout.cancel()
+        guard (try? p.run()) != nil, let data = Providers.output(of: p, out, within: Self.timeout) else { return nil }
         return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -225,7 +220,35 @@ final class HealthCheck: ObservableObject {
         return HealthItem(.ok, detail)
     }
 
+    /// Codex (beta): found, a checked version, and signed in with ChatGPT. Uses none of the plan.
+    nonisolated static func codex() -> HealthItem {
+        guard let path = Providers.find("codex") else {
+            return HealthItem(.fail, "Codex is not installed, so Glide cannot use your ChatGPT plan.",
+                              fix: "Click Install Codex to open its page. Then sign in with ChatGPT, or pick another AI in Settings > AI.",
+                              actionTitle: "Install Codex", action: CodexTerminal.openInstallPage)
+        }
+        let version = Codex.run(path, ["--version"])?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard Codex.checkedVersions.contains(where: version.hasPrefix) else {
+            return HealthItem(.fail, "Codex \(version.isEmpty ? "did not answer" : "is \(version)"), which Glide is not checked with (0.172 and 0.179).",
+                              fix: "Update Glide, or install a checked Codex.")
+        }
+        switch Codex.signIn(path: path) {
+        case .chatgpt: return HealthItem(.ok, "Installed and signed in with ChatGPT, \(version). Beta.")
+        case .apiKey:
+            return HealthItem(.fail, "Codex is signed in with an API key, which is charged per use.",
+                              fix: "Click Sign in. A Terminal window opens; choose ChatGPT there.",
+                              actionTitle: "Sign in", action: CodexTerminal.signIn)
+        case .signedOut:
+            return HealthItem(.fail, "Codex is not signed in.",
+                              fix: "Click Sign in. A Terminal window opens; choose ChatGPT there.",
+                              actionTitle: "Sign in", action: CodexTerminal.signIn)
+        case .unknown: return HealthItem(.warn, "Glide could not tell if Codex is signed in.", fix: "Run `codex login status` in Terminal.")
+        }
+    }
+
     private nonisolated static func claude() async -> HealthItem {
+        // Its commands can take 20 seconds: on a dispatch thread, so they never hold one of the few async threads.
+        if Prefs.provider == Provider.codex.rawValue { return await offMain { codex() } }
         if Prefs.provider == Provider.antigravity.rawValue {
             return HealthItem(.skipped, "Glide is set to use Antigravity in Settings > AI, so Claude Code is not needed.")
         }
@@ -516,6 +539,31 @@ final class HealthCheck: ObservableObject {
 }
 
 /// The Health check section at the top of Settings > Permissions.
+/// Setup for Codex the way `ClaudeTerminal` does it for Claude: a page to install from, and a Terminal window that signs in.
+enum CodexTerminal {
+    static func openInstallPage() {
+        if let page = URL(string: "https://github.com/openai/codex") { NSWorkspace.shared.open(page) }
+    }
+
+    /// A .command file opens in Terminal without Apple Events permission. Written off the main thread.
+    static func signIn() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let codex = Providers.find("codex") ?? "codex"
+            let line = ["'" + codex.replacingOccurrences(of: "'", with: "'\\''") + "'", "login"].joined(separator: " ")
+            let file = Journal.home.appendingPathComponent("sign-in-codex.command")
+            do {
+                try FileManager.default.createDirectory(at: Journal.home, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                try "#!/bin/sh\nclear\n\(line)\n".write(to: file, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+            } catch {
+                VoiceLog.add("Could not write \(file.lastPathComponent): \(error.localizedDescription)")
+                return
+            }
+            DispatchQueue.main.async { NSWorkspace.shared.open(file) }
+        }
+    }
+}
+
 struct HealthCheckSection: View {
     @ObservedObject var health: HealthCheck
 
@@ -569,13 +617,18 @@ struct HealthCheckSection: View {
         }
     }
 
-    @ViewBuilder private func symbol(_ status: HealthStatus) -> some View {
-        switch status {
-        case .running: ProgressView().controlSize(.small)
-        case .ok: Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.on)
-        case .warn: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-        case .fail: Image(systemName: "xmark.circle.fill").foregroundStyle(.red)
-        case .skipped: Image(systemName: "minus.circle.fill").foregroundStyle(.secondary)
+    /// The symbol stays in place while a check runs (hidden under the spinner), so the result swaps in and bounces once.
+    private func symbol(_ status: HealthStatus) -> some View {
+        let glyph: (name: String, tint: Color) = switch status {
+        case .running: ("circle", .clear)
+        case .ok: ("checkmark.circle.fill", Theme.on)
+        case .warn: ("exclamationmark.triangle.fill", .orange)
+        case .fail: ("xmark.circle.fill", .red)
+        case .skipped: ("minus.circle.fill", .secondary)
+        }
+        return ZStack {
+            StateSymbol(name: glyph.name, key: status).foregroundStyle(glyph.tint)
+            if status == .running { ProgressView().controlSize(.small) }
         }
     }
 }

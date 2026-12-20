@@ -1,6 +1,7 @@
 import AVFoundation
 import AudioToolbox
 import CoreAudio
+import os
 import Speech
 
 enum Verdict: String {
@@ -59,8 +60,9 @@ final class Gate {
     /// Called on the main thread when the AI can't be reached, which would otherwise look like being ignored.
     var onTrouble: ((String) -> Void)?
 
-    private func trouble(_ why: String) -> Verdict {
+    private func trouble(_ why: String, source: String = "trouble") -> Verdict {
         troubled = true
+        VoiceLog.add("hands-free: the gate could not decide (\(source)), treated as IGNORE")
         let handler = onTrouble
         let message = "I heard you, but couldn't reach the AI. \(why)"
         DispatchQueue.main.async { handler?(message) }
@@ -157,7 +159,11 @@ final class Gate {
         }
         served += 1
         // A hung request must not wedge listening; terminating ends the blocking read below.
-        let timeout = DispatchWorkItem { p.terminate() }
+        let timedOut = OSAllocatedUnfairLock(initialState: false)
+        let timeout = DispatchWorkItem {
+            timedOut.withLock { $0 = true }
+            p.terminate()
+        }
         DispatchQueue.global().asyncAfter(deadline: .now() + (session == nil ? 12 : 20), execute: timeout)
         defer { timeout.cancel() }
         var said = ""
@@ -192,7 +198,8 @@ final class Gate {
         }
         let why = log?.lastLine ?? ""
         kill()
-        return trouble(why.isEmpty ? "Check your internet, and that the AI is signed in (Settings > AI)." : String(FriendlyError.message(for: why).prefix(160)))
+        return trouble(why.isEmpty ? "Check your internet, and that the AI is signed in (Settings > AI)." : String(FriendlyError.message(for: why).prefix(160)),
+                       source: timedOut.withLock { $0 } ? "timeout" : "no answer")
     }
 
     private func send(_ message: [String: Any]) -> Bool {
@@ -298,12 +305,20 @@ final class Listener {
     /// What has been said so far, as soon as the speaker pauses. They may still go on.
     var onPause: ((String) -> Void)?
     var onFailure: ((String) -> Void)?
-    /// Called once when Glide keeps hearing its own voice; from then on the microphone closes while it speaks.
+    /// Called when Glide keeps hearing its own voice; until that clears, the microphone closes while it speaks.
     var onEchoTrouble: (() -> Void)?
     /// Someone talked, but no engine could make out words. Gets the saved audio.
     var onMissed: ((URL) -> Void)?
-    /// Set after echo trouble, until the next launch: the microphone closes while Glide speaks, as it used to.
-    private(set) var hearsItself = false
+    /// Set after echo trouble: the microphone closes while Glide speaks, as it used to.
+    var hearsItself: Bool { echoTrouble.on }
+    private var echoTrouble = EchoTrouble()
+    /// Apple's echo cancellation on the hands-free microphone when Glide talks through speakers. Set to false to
+    /// turn it off.
+    nonisolated static let echoCancellation = true
+    /// Echo cancellation is on for the running microphone.
+    private(set) var voiceProcessing = false
+    /// Echo cancellation would not start, or left the microphone silent; not tried again until the next launch.
+    private var voiceProcessingFailed = false
 
     private final class Feed {
         private let lock = NSLock()
@@ -317,19 +332,42 @@ final class Listener {
     private final class Recorder {
         private static let preRollSeconds = 1.5
         private let lock = NSLock()
+        private let backup: AudioBackup
         private var preRoll: [(buffer: AVAudioPCMBuffer, seconds: Double)] = []
         private var open = false
+        private var recording: Int?
+
+        init(backup: AudioBackup) {
+            self.backup = backup
+        }
         private var voiced = 0.0, quiet = 0.0, length = 0.0
         private var loudest: Float = 0
         private var peak: Float = 0
         private var floor = NoiseFloor()
+        private var onset: VoiceOnset?
+        private var onOnset: (() -> Void)?
+
+        /// While Glide talks with echo cancellation on, `onOnset` is called once, on the audio thread, when someone
+        /// starts talking over it.
+        func watchOnset(_ on: Bool, then call: (() -> Void)? = nil) {
+            lock.withLock {
+                onset = on ? VoiceOnset() : nil
+                if let call { onOnset = call }
+            }
+        }
 
         func append(_ buffer: AVAudioPCMBuffer, level: Float) {
             let seconds = Double(buffer.frameLength) / buffer.format.sampleRate
+            var cutIn: (() -> Void)?
+            defer { cutIn?() }
             lock.withLock {
                 loudest = max(loudest, level)
                 floor.add(level, seconds: seconds)
                 let speechLevel = floor.speechLevel
+                if onset?.add(level, seconds: seconds, speechLevel: speechLevel) == true {
+                    onset = nil
+                    cutIn = onOnset
+                }
                 if !open, level > speechLevel { begin() }
                 guard open else {
                     if let copy = Self.copy(buffer) { preRoll.append((copy, seconds)) }
@@ -337,7 +375,7 @@ final class Listener {
                     while total > Self.preRollSeconds, !preRoll.isEmpty { total -= preRoll.removeFirst().seconds }
                     return
                 }
-                AudioBackup.shared.append(buffer)
+                backup.append(buffer)
                 length += seconds
                 peak = max(peak, level)
                 if level > speechLevel { voiced += seconds; quiet = 0 } else { quiet += seconds }
@@ -353,8 +391,8 @@ final class Listener {
         private func begin() {
             open = true
             voiced = 0; quiet = 0; length = 0; peak = 0
-            AudioBackup.shared.begin()
-            for item in preRoll { AudioBackup.shared.append(item.buffer) }
+            recording = backup.begin()
+            for item in preRoll { backup.append(item.buffer) }
             preRoll = []
         }
 
@@ -364,18 +402,23 @@ final class Listener {
             lock.withLock { open ? (voiced, quiet, length, peak >= floor.speechLevel * 2) : nil }
         }
 
+        /// Closes the utterance and keeps it in the backup, unmarked. The backup is waited on outside the lock,
+        /// so the audio thread never stalls behind file writes.
         func end() -> URL? {
-            lock.withLock {
-                guard open else { return nil }
-                open = false
-                return AudioBackup.shared.end()
-            }
+            close().flatMap { backup.end($0) }
         }
 
         func discard() {
+            if let id = close() { backup.discard(id) }
+        }
+
+        private func close() -> Int? {
             lock.withLock {
-                if open { AudioBackup.shared.discard() }
-                open = false
+                defer {
+                    open = false
+                    recording = nil
+                }
+                return open ? recording : nil
             }
         }
 
@@ -405,7 +448,21 @@ final class Listener {
     /// What is being said, as audio, for the speech model picked in Settings.
     private let audio = SpeechAudio()
     /// Utterances are handed over in the order they were said, even if one takes longer to transcribe.
-    private var handover: Task<Void, Never>?
+    private let handover = Handover()
+    /// Saved audio tried again runs apart, so a slow retry never holds up what is said next.
+    private let retries = Handover()
+    /// Counts utterances handed over by `handover`, so a retry that finishes after newer speech is not acted on.
+    private var handedOver = 0
+    /// Speech model passes run one at a time; the early pass may still be running when the next one starts.
+    private var modelPass: Task<String, Never>?
+    /// A model pass started at the early pause, used if no more words arrive before the end of the wait.
+    private var earlyPass: (text: String, task: Task<String, Never>)?
+    /// Hands-free's own recordings, apart from push-to-talk's, so neither closes or deletes the other's.
+    let backup: AudioBackup
+    /// The saved audio of the utterance handed over last; the app marks it once it has acted on it.
+    private var deliveredAudio: URL?
+    /// Glide is talking while it hears itself: the microphone only records into the backup.
+    private var held = false
     /// Changes when what is still being transcribed should no longer be delivered.
     private var session = 0
     private var recognizer: SFSpeechRecognizer?
@@ -416,13 +473,16 @@ final class Listener {
     private var lastSegment = ""
     private var silence: Timer?
     private var early: Timer?
+    private var lastWait: TimeInterval = 0
+    /// Timings of the utterance handed over last; the app takes them once.
+    private var delivered: SpeechTiming.Delivered?
     private var observer: NSObjectProtocol?
     private var failures = RecogniserFailures()
     private(set) var running = false
-    private let recorder = Recorder()
+    private let recorder: Recorder
     private var watch: Timer?
-    /// Echo is handled by the text filter and the hearing-itself fallback. Apple's echo cancellation is not
-    /// used: with it on, the microphone came back silent on some Macs.
+    /// Echo is handled by Apple's echo cancellation on speakers, then the text filter and the hearing-itself
+    /// fallback. Echo cancellation left the microphone silent on some Macs, so the silence check turns it off.
     private var engineStarted = Date.distantPast
     /// Restarts for a changed audio device; one that keeps changing is given up on.
     private var restarts: [Date] = []
@@ -438,16 +498,32 @@ final class Listener {
     /// This utterance cut Glide off; if the gate then ignores it, it was probably Glide's own voice.
     private var bargedIn = false
     private var bargeInPending = false
-    private var echoDrops: [Date] = []
     private var missedShown = false
     /// Single words that mean the user is cutting Glide off.
     nonisolated private static let interruptions: Set<String> = [
         "stop", "wait", "enough", "ok", "okay", "quiet", "chup", "bas", "glide", "no", "hey", "pause", "ruk", "ruko", "cancel",
     ]
 
+    init(backup: AudioBackup = AudioBackup()) {
+        self.backup = backup
+        recorder = Recorder(backup: backup)
+        recorder.watchOnset(false) { [weak self] in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.voiceOnset() } }
+        }
+    }
+
     /// Told by the app when Glide starts and stops talking.
     func glideSpeaking(_ speaking: Bool) {
         if !speaking { spokeUntil = Date() }
+        recorder.watchOnset(speaking && running && voiceProcessing)
+    }
+
+    /// Someone started talking over Glide while echo cancellation is on. Glide stops at once, before any word is
+    /// made out; recognition never stopped, so what they say is heard from the first syllable and checked as usual.
+    private func voiceOnset() {
+        guard running, !held, voiceProcessing, Speaker.shared.speaking else { return }
+        VoiceLog.add("hands-free: user started talking over Glide, stopping its voice")
+        Speaker.shared.stop(fading: true)
     }
 
     func glideSpokeRecently(within seconds: TimeInterval) -> Bool {
@@ -455,6 +531,7 @@ final class Listener {
     }
 
     func start() throws {
+        if running, held { return resumeHearing() }
         guard !running else { return }
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
               SFSpeechRecognizer.authorizationStatus() == .authorized
@@ -477,21 +554,29 @@ final class Listener {
             MainActor.assumeIsolated {
                 guard let self, self.running, note.object as? AVAudioEngine === self.engine else { return }
                 // Pointing the engine at the built-in microphone can report a change of its own as it starts.
-                if self.onBuiltIn, Date().timeIntervalSince(self.engineStarted) < 1 { return }
+                // Echo cancellation can rebuild the device as it starts, too.
+                if self.onBuiltIn || self.voiceProcessing, Date().timeIntervalSince(self.engineStarted) < 1 { return }
                 self.restartEngine("audio device changed")
             }
         }
         watch = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.checkWordless() }
+            MainActor.assumeIsolated {
+                self?.checkWordless()
+                self?.checkEchoTrouble()
+            }
         }
         renew()
     }
 
-    /// `keepingPending` still delivers what was fully said before the microphone closed.
+    /// `keepingPending` still delivers what was said before the microphone closed, words heard so far included.
+    /// Either way the recording stays in the backup for a while.
     func stop(keepingPending: Bool = false) {
+        if keepingPending, running, !held, !partial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { deliver(renewing: false) }
         if !keepingPending { session += 1 }
         if running { VoiceLog.add("hands-free: microphone closed") }
         running = false
+        held = false
+        recorder.watchOnset(false)
         if let observer { NotificationCenter.default.removeObserver(observer) }
         observer = nil
         silence?.invalidate()
@@ -501,9 +586,37 @@ final class Listener {
         task = nil
         request = nil
         feed.set(nil)
+        dropEarlyPass()
         stopEngine()
         _ = audio.take()
-        recorder.discard()
+        _ = recorder.end()
+    }
+
+    /// Glide starts talking while it hears itself. What was said so far is handed over (still checked by the
+    /// gate); from then on nothing is recognised, so Glide's voice can't be taken for a request, but the
+    /// microphone keeps recording into the backup. `start()` hears again.
+    func hold() {
+        // With echo cancellation on, Glide's voice is taken out, so the user can still cut in.
+        guard running, !held, !voiceProcessing else { return }
+        if !partial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { deliver(renewing: false) }
+        held = true
+        silence?.invalidate()
+        early?.invalidate()
+        task?.cancel()
+        task = nil
+        request = nil
+        feed.set(nil)
+        dropEarlyPass()
+        clearHeard()
+        VoiceLog.add("hands-free: Glide is talking, only recording until it stops")
+    }
+
+    private func resumeHearing() {
+        held = false
+        _ = audio.take()
+        _ = recorder.end()
+        VoiceLog.add("hands-free: listening again")
+        renew()
     }
 
     /// Feeds an audio file through the hands-free path at real-time speed (`Glide --hear-stream <file>`).
@@ -532,7 +645,7 @@ final class Listener {
             audio.append(buffer)
             try await Task.sleep(nanoseconds: 100_000_000)
         }
-        await handover?.value
+        await handover.idle()
     }
 
     private func startEngine(builtIn: Bool = true) throws {
@@ -545,13 +658,27 @@ final class Listener {
                                              &mic, UInt32(MemoryLayout<AudioDeviceID>.size)) == noErr
             if onBuiltIn { VoiceLog.add("hands-free: Bluetooth microphone, listening on the built-in one") }
         }
+        voiceProcessing = false
+        // Turned on before the format is read: it changes the format, often to a lower sample rate.
+        if Self.usesVoiceProcessing(allowed: Self.echoCancellation, outputPrivate: AudioRoute.outputIsPrivate,
+                                    failedBefore: voiceProcessingFailed, otherMicrophone: onBuiltIn) {
+            do {
+                try input.setVoiceProcessingEnabled(true)
+                input.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: false, duckingLevel: .min)
+                voiceProcessing = true
+            } catch {
+                return try voiceProcessingDidFail("could not be turned on", builtIn: builtIn)
+            }
+        }
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
+            if voiceProcessing { return try voiceProcessingDidFail("gave no microphone format", builtIn: builtIn) }
             if onBuiltIn { return try startEngine(builtIn: false) }
             throw GlideError("No microphone found. Plug one in, or pick one in System Settings > Sound > Input.")
         }
         let feed = self.feed, audio = self.audio, recorder = self.recorder
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            guard buffer.frameLength > 0 else { return }
             feed.append(buffer)
             audio.append(buffer)
             recorder.append(buffer, level: AudioLevel.report(buffer))
@@ -559,11 +686,14 @@ final class Listener {
         engine.prepare()
         do { try engine.start() } catch {
             input.removeTap(onBus: 0)
+            if voiceProcessing { return try voiceProcessingDidFail("did not start", builtIn: builtIn) }
             if onBuiltIn { return try startEngine(builtIn: false) }
             throw error
         }
+        if voiceProcessing { VoiceLog.add("hands-free: echo cancellation on") }
         engineStarted = Date()
         recorder.resetFloor()
+        recorder.watchOnset(Speaker.shared.speaking && voiceProcessing)
         _ = recorder.takeLoudest()
         // A muted or wrong microphone delivers nothing but silence; a real one is never exactly silent.
         let started = engine
@@ -575,7 +705,29 @@ final class Listener {
         }
     }
 
+    /// Echo cancellation only on speakers: through headphones Glide's voice never reaches the microphone. Not with
+    /// a microphone picked by hand, whose setting the echo-cancelling unit may not keep.
+    nonisolated static func usesVoiceProcessing(allowed: Bool, outputPrivate: Bool, failedBefore: Bool, otherMicrophone: Bool) -> Bool {
+        allowed && !outputPrivate && !failedBefore && !otherMicrophone
+    }
+
+    /// Falls back to the microphone without echo cancellation, as it ran before, for the rest of this launch.
+    private func voiceProcessingDidFail(_ why: String, builtIn: Bool) throws {
+        voiceProcessingFailed = true
+        voiceProcessing = false
+        VoiceLog.add("hands-free: echo cancellation \(why), listening without it")
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        try startEngine(builtIn: builtIn)
+    }
+
     private func microphoneSilent() {
+        // Echo cancellation left some Macs' microphones silent.
+        if voiceProcessing {
+            voiceProcessingFailed = true
+            VoiceLog.add("hands-free: echo cancellation left the microphone silent, listening without it")
+            return restartEngine("microphone silent")
+        }
         if onBuiltIn { builtInSilent = true }
         if silentRestarts < 2 || onBuiltIn {
             silentRestarts += 1
@@ -596,10 +748,11 @@ final class Listener {
         VoiceLog.add("hands-free: \(why), restarting")
         let now = Date()
         restarts = restarts.filter { now.timeIntervalSince($0) < 30 } + [now]
-        // What was said before the switch goes out now; half-heard audio must not leak into the next utterance.
+        // What was said before the switch goes out now; half-heard audio must not leak into the next utterance,
+        // but stays in the backup.
         if partial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             _ = audio.take()
-            recorder.discard()
+            _ = recorder.end()
         } else {
             deliver()
         }
@@ -635,14 +788,18 @@ final class Listener {
         }
     }
 
-    private func renew() {
-        guard running, let recognizer else { return }
-        task?.cancel()
+    private func clearHeard() {
         committed = ""
         partial = ""
         lastSegment = ""
         nearGlideVoice = false
         bargedIn = false
+    }
+
+    private func renew() {
+        guard running, !held, let recognizer else { return }
+        task?.cancel()
+        clearHeard()
         let r = SFSpeechAudioBufferRecognitionRequest()
         r.shouldReportPartialResults = true
         r.addsPunctuation = true
@@ -716,50 +873,127 @@ final class Listener {
             "the", "a", "an", "my", "some", "something", "um", "uh", "aur", "ki", "phir", "toh", "lekin",
         ]
         if let last = words.last, trailing.contains(last) { return 2.6 }
-        return 1.1
+        return normalPause
+    }
+
+    /// The wait after ordinary speech (was 1.1 s). The gate check and the model pass start at the early pause,
+    /// 0.45 s in, so a shorter wait costs no accuracy.
+    nonisolated static let normalPause: TimeInterval = 0.8
+    nonisolated private static let earlyPause: TimeInterval = 0.45
+
+    func takeDelivered() -> SpeechTiming.Delivered? {
+        defer { delivered = nil }
+        return delivered
     }
 
     private func armSilence() {
         silence?.invalidate()
         early?.invalidate()
+        // More words arrived, so a model pass on the earlier audio is out of date.
+        dropEarlyPass()
         let wait = Self.pause(after: partial)
+        lastWait = wait
         silence = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.deliver() }
         }
-        guard wait > 1 else { return }
-        early = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: false) { [weak self] _ in
+        // An instant command acts at once; there is no early work worth starting for it.
+        guard wait > Self.earlyPause + 0.15 else { return }
+        early = Timer.scheduledTimer(withTimeInterval: Self.earlyPause, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 let text = self.partial.trimmingCharacters(in: .whitespacesAndNewlines)
                 // Glide's own voice would cost a check with the AI for nothing.
-                if !text.isEmpty, !self.isEcho(text) { self.onPause?(text) }
+                guard !text.isEmpty, !self.isEcho(text) else { return }
+                self.onPause?(text)
+                // With only Apple's recogniser there is no second pass to start.
+                if SpeechModelStore.shared.selected != .apple {
+                    self.earlyPass = (text, self.modelText(self.audio.peek(), builtIn: text))
+                }
             }
         }
     }
 
-    private func deliver() {
+    /// A speech model pass, started after the one before it has finished. Each pass is bounded by the
+    /// service's own timeout, so the chain never waits for long.
+    private func modelText(_ samples: [Float], builtIn: String) -> Task<String, Never> {
+        let before = modelPass
+        let pass = Task { @MainActor in
+            _ = await before?.value
+            // An early pass that more words made out of date must not hold up the passes behind it.
+            guard !Task.isCancelled else { return builtIn }
+            return await SpeechModelStore.shared.service.text(for: samples, builtIn: builtIn)
+        }
+        modelPass = pass
+        return pass
+    }
+
+    private func dropEarlyPass() {
+        earlyPass?.task.cancel()
+        earlyPass = nil
+    }
+
+    private func deliver(renewing: Bool = true) {
         silence?.invalidate()
         early?.invalidate()
-        let text = partial.trimmingCharacters(in: .whitespacesAndNewlines)
+        var text = partial.trimmingCharacters(in: .whitespacesAndNewlines)
         let samples = text.isEmpty ? [] : audio.take()
-        let echo = !text.isEmpty && isEcho(text)
+        let ready = earlyPass.flatMap { $0.text == text ? $0.task : nil }
+        if ready == nil { dropEarlyPass() }
+        earlyPass = nil
         let cutGlideOff = bargedIn
-        renew()
+        var echo = false, overGlide = false
+        if !text.isEmpty, isEcho(text) {
+            let rest = Self.withoutEcho(text, spoken: Speaker.shared.recentlySpoken, bargedIn: cutGlideOff)
+            if rest.isEmpty {
+                echo = true
+            } else {
+                VoiceLog.add("hands-free: kept \(rest.count) of \(text.count) characters said over Glide's voice")
+                text = rest
+                overGlide = true
+            }
+        }
+        if renewing { renew() } else { clearHeard() }
         guard !text.isEmpty, !echo else {
-            recorder.discard()
+            // Not handed over, so not acted on: the recording stays in the backup for a while.
+            _ = recorder.end()
             if echo { droppedEcho(text) }
             return
         }
         bargeInPending = cutGlideOff
-        // Understood: the backup keeps it only as long as Settings says.
-        if let url = recorder.end() { AudioBackup.shared.markSucceeded(url) }
-        let before = handover, session = self.session
-        handover = Task { @MainActor [weak self] in
-            await before?.value
-            let final = await SpeechModelStore.shared.service.text(for: samples, builtIn: text)
+        let url = recorder.end()
+        let session = self.session, began = ContinuousClock.now, waited = lastWait
+        let clip = Double(samples.count) / SpeechAudio.rate
+        // The model's longest pass is 8 s plus 0.6 s per second of audio; past this the step is passed by.
+        handover.add(within: 12 + clip) { [weak self] late in
+            if late { VoiceLog.add("hands-free: an earlier utterance took too long, handing over the next one") }
+            let final: String
+            if overGlide {
+                // The whole recording still holds Glide's voice; only the recogniser's words can be split.
+                final = text
+            } else {
+                final = await (ready ?? self?.modelText(samples, builtIn: text))?.value ?? text
+            }
             guard let self, self.session == session else { return }
+            self.handedOver += 1
+            self.delivered = SpeechTiming.Delivered(waited: waited, transcribed: began.duration(to: .now))
+            self.deliveredAudio = url
             self.onUtterance?(final)
         }
+    }
+
+    /// The saved audio of the utterance just handed over, taken once.
+    func takeDeliveredAudio() -> URL? {
+        defer { deliveredAudio = nil }
+        return deliveredAudio
+    }
+
+    /// What the user said over Glide's voice, when most of what was heard was Glide: the words after the stretch
+    /// that follows what Glide said. Empty when it is all Glide's voice, unless the user cut in or the newest
+    /// words are not Glide's.
+    nonisolated static func withoutEcho(_ text: String, spoken: String, bargedIn: Bool) -> String {
+        let heard = EchoFilter.words(text), said = EchoFilter.words(spoken)
+        guard bargedIn || !EchoFilter.isEcho(Array(heard.suffix(4)), spoken: said) else { return "" }
+        return EchoFilter.afterEcho(heard, spoken: said).joined(separator: " ")
     }
 
     /// Glide's own voice coming back through the microphone. Only what started while Glide was talking (or
@@ -793,12 +1027,12 @@ final class Listener {
         return tail.count >= 4 && !EchoFilter.isEcho(tail, spoken: said)
     }
 
-    /// The gate ignored the last utterance. If it had cut Glide off, that was most likely Glide's own voice.
+    /// The gate ignored the last utterance. If it had cut Glide off, it was not addressed to Glide, but it may
+    /// well have been the user talking to someone else, so it does not count as Glide hearing itself.
     func gateIgnored() {
         guard bargeInPending else { return }
         bargeInPending = false
         VoiceLog.add("hands-free: stopped Glide's voice for speech the gate ignored")
-        heardItself()
     }
 
     private func droppedEcho(_ text: String) {
@@ -807,40 +1041,72 @@ final class Listener {
     }
 
     private func heardItself() {
-        let now = Date()
-        echoDrops = echoDrops.filter { now.timeIntervalSince($0) < 20 } + [now]
-        guard echoDrops.count >= 3, !hearsItself else { return }
-        hearsItself = true
+        let started = echoTrouble.dropped(at: Date(), voiceProcessing: voiceProcessing)
+        // Echo cancellation may not take out Glide's voice at all (it plays outside this microphone's engine).
+        if voiceProcessing, echoTrouble.cancellationFailing {
+            voiceProcessingFailed = true
+            VoiceLog.add("hands-free: echo cancellation is not taking out Glide's voice, listening without it")
+            return restartEngine("echo cancellation off")
+        }
+        guard started else { return }
         VoiceLog.add("hands-free: Glide keeps hearing itself, closing the microphone while it talks")
         onEchoTrouble?()
+    }
+
+    private func checkEchoTrouble() {
+        guard echoTrouble.on,
+              echoTrouble.clears(at: Date(), outputPrivate: AudioRoute.outputIsPrivate, voiceProcessing: voiceProcessing)
+        else { return }
+        VoiceLog.add("hands-free: Glide stopped hearing itself, listening while it talks again")
+        if held { resumeHearing() }
     }
 
     /// Sound loud enough to be talking, but the recogniser found no words. Once it goes quiet, the saved
     /// audio gets another try.
     private func checkWordless() {
-        guard partial.isEmpty, let open = recorder.state() else { return }
+        guard let open = recorder.state() else { return }
+        // Glide's own voice keeps a held recording open, so it is closed into the backup each minute.
+        if held {
+            if open.length > 60 { _ = recorder.end() }
+            return
+        }
+        guard partial.isEmpty else { return }
         guard open.quiet > 2.5 || open.length > 60 else { return }
         // The live recogniser found no words, so only sound well above the room is worth another try.
         let talking = open.loud && open.voiced >= 1.2 && open.length <= 60 && !nearGlideVoice && !glideSpokeRecently(within: 1.5)
-        guard talking, let url = recorder.end() else { return recorder.discard() }
+        guard talking else {
+            // Not worth a retry, but it may still be speech, so it stays in the backup a while. A click or a
+            // knock is not kept.
+            if open.voiced >= 0.2 { _ = recorder.end() } else { recorder.discard() }
+            return
+        }
+        guard let url = recorder.end() else { return }
         VoiceLog.add("hands-free: heard talking but no words, trying the saved audio again")
-        let before = handover, session = self.session
-        handover = Task { @MainActor [weak self] in
-            await before?.value
-            var text = await SpeechModelStore.shared.service.text(for: AudioBackup.samples(of: url) ?? [], builtIn: "")
+        let session = self.session, seen = handedOver, backup = self.backup
+        // Two passes: the model's (8 s plus 0.6 s a second) and Apple's (10 s plus 1 s a second).
+        retries.add(within: 30 + 2 * open.length) { [weak self] late in
+            if late { VoiceLog.add("hands-free: an earlier retry took too long, starting the next one") }
+            var text = await self?.modelText(AudioBackup.samples(of: url) ?? [], builtIn: "").value ?? ""
             if SpeechAudio.isNoiseHallucination(text) { text = await Self.appleText(url) }
             if SpeechAudio.isNoiseHallucination(text) { text = "" }
-            guard let self, self.session == session else { return AudioBackup.shared.dismiss(url) }
-            if !text.isEmpty {
-                AudioBackup.shared.markSucceeded(url)
-                self.onUtterance?(text)
+            // Cancelled: the recording stays in the backup, unmarked.
+            guard let self, self.session == session else { return }
+            guard !text.isEmpty else {
+                backup.markFailed(url)
+                // A noisy room must not keep saying so: once per stretch of listening.
+                guard !self.missedShown else { return }
+                self.missedShown = true
+                self.onMissed?(url)
                 return
             }
-            // A noisy room must not keep saying so, nor keep its sounds: once per stretch of listening.
-            guard !self.missedShown else { return AudioBackup.shared.dismiss(url) }
-            self.missedShown = true
-            AudioBackup.shared.markFailed(url)
-            self.onMissed?(url)
+            // Acting on it now would put it after what the user said since.
+            guard self.handedOver == seen else {
+                VoiceLog.add("hands-free: found words in the saved audio after newer speech, keeping it unacted")
+                return backup.markFailed(url)
+            }
+            self.delivered = nil
+            self.deliveredAudio = url
+            self.onUtterance?(text)
         }
     }
 
@@ -848,21 +1114,51 @@ final class Listener {
     private static func appleText(_ url: URL) async -> String {
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: Prefs.language)), recognizer.supportsOnDeviceRecognition
         else { return "" }
-        let request = SFSpeechURLRecognitionRequest(url: url)
-        request.requiresOnDeviceRecognition = true
-        request.contextualStrings = Prefs.wordList
-        request.shouldReportPartialResults = false
-        // The recogniser calls back on one queue; this only stops a late error resuming a second time.
-        final class Done: @unchecked Sendable { var value = false }
-        let done = Done()
-        return await withCheckedContinuation { c in
-            recognizer.recognitionTask(with: request) { result, error in
-                _ = recognizer
-                guard error != nil || result?.isFinal == true, !done.value else { return }
-                done.value = true
-                c.resume(returning: result?.bestTranscription.formattedString ?? "")
-            }
+        guard let text = await SavedSpeech.appleText(url, recognizer: recognizer) else {
+            VoiceLog.add("hands-free: Apple speech did not answer on the saved audio in time")
+            return ""
         }
+        return text
+    }
+}
+
+/// Runs utterance steps one after another, in the order they were said. A step still running past its
+/// deadline is passed by, so one that hangs never holds up the speech behind it; it may still finish later.
+@MainActor
+final class Handover {
+    /// A step's deadline counts from when it starts, not from when it was queued behind others.
+    private final class Step {
+        var deadline = Date.distantFuture
+        var done = false
+    }
+
+    private var last: (task: Task<Void, Never>, step: Step)?
+
+    /// `step` is told whether the step before it was passed by.
+    func add(within seconds: TimeInterval, _ work: @escaping @MainActor (_ late: Bool) async -> Void) {
+        let before = last?.step, step = Step()
+        let task = Task { @MainActor in
+            var late = false
+            if let before { late = await !Self.finished(before) }
+            step.deadline = Date().addingTimeInterval(seconds)
+            await work(late)
+            step.done = true
+        }
+        last = (task, step)
+    }
+
+    /// Waits for the newest step.
+    func idle() async {
+        await last?.task.value
+    }
+
+    /// The step before is itself bounded (it waits at most for the one before it, then runs to its own
+    /// deadline), so this never waits without end.
+    private static func finished(_ step: Step) async -> Bool {
+        while !step.done, Date() < step.deadline {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return step.done
     }
 }
 
@@ -883,6 +1179,9 @@ struct RecogniserFailures {
 enum AudioLevel {
     private static let lock = NSLock()
     private static var value: Float = 0
+    private static var loud = false
+    /// Posted on the main thread when sound starts after silence, so a waveform that stopped drawing can wake.
+    static let woke = Notification.Name("GlideAudioLevelWoke")
 
     static var current: CGFloat { CGFloat(lock.withLock { value }) }
 
@@ -901,7 +1200,13 @@ enum AudioLevel {
             loudest = max(loudest, sum / Float(frames))
         }
         let level = min(1, loudest.squareRoot() * 9)
-        lock.withLock { value = level }
+        let startedSound = lock.withLock {
+            let was = loud
+            value = level
+            loud = CGFloat(level) >= WaveformPace.quietLevel
+            return loud && !was
+        }
+        if startedSound { DispatchQueue.main.async { NotificationCenter.default.post(name: woke, object: nil) } }
         return level
     }
 }
@@ -925,6 +1230,64 @@ struct NoiseFloor {
         seconds = Array((seconds + [sum / Float(filled)]).suffix(30))
         sum = 0
         filled = 0
+    }
+}
+
+/// Glide hearing its own voice again and again: three drops of its echo within 20 s. It clears after two minutes
+/// with no new drop, or once the echo can no longer reach the microphone.
+struct EchoTrouble {
+    static let window: TimeInterval = 20
+    static let clearsAfter: TimeInterval = 120
+    private var drops: [Date] = []
+    private(set) var on = false
+
+    /// True when this drop starts the trouble. With echo cancellation on, the microphone stays open while Glide
+    /// talks, so a drop never starts it.
+    mutating func dropped(at now: Date, voiceProcessing: Bool) -> Bool {
+        drops = drops.filter { now.timeIntervalSince($0) < Self.window } + [now]
+        guard !voiceProcessing, drops.count >= 3, !on else { return false }
+        on = true
+        return true
+    }
+
+    /// As many drops as start the trouble: with echo cancellation on, it is not taking Glide's voice out.
+    var cancellationFailing: Bool { drops.count >= 3 }
+
+    /// True when the trouble ends now.
+    mutating func clears(at now: Date, outputPrivate: Bool, voiceProcessing: Bool) -> Bool {
+        guard on else { return false }
+        let quiet = drops.last.map { now.timeIntervalSince($0) >= Self.clearsAfter } ?? true
+        guard quiet || outputPrivate || voiceProcessing else { return false }
+        on = false
+        drops = []
+        return true
+    }
+}
+
+/// The user starting to talk over Glide, told from the microphone level alone, so Glide stops before a word is
+/// made out. Only used with echo cancellation on, which leaves little of Glide's voice; what is left is learned
+/// while Glide talks, and only sound well above it, held for a moment, counts.
+struct VoiceOnset {
+    /// At the start Glide's leftover echo is only learned.
+    static let learning = 0.3
+    static let held = 0.2
+    static let margin: Float = 2
+    /// The learned echo halves over this many seconds, so one loud word of Glide's is not kept for long.
+    private static let halfLife = 2.0
+    private var heard = 0.0
+    private var echo: Float = 0
+    private var above = 0.0
+
+    mutating func add(_ level: Float, seconds: Double, speechLevel: Float) -> Bool {
+        heard += seconds
+        guard heard > Self.learning, level > max(speechLevel, echo * Self.margin) else {
+            echo = max(level, echo * Float(pow(0.5, seconds / Self.halfLife)))
+            // A short dip between syllables does not start the count over.
+            above = max(0, above - seconds)
+            return false
+        }
+        above += seconds
+        return above >= Self.held
     }
 }
 

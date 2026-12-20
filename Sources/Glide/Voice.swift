@@ -305,11 +305,20 @@ final class Voice {
         return await appleText(url)
     }
 
-    /// Loads a downloaded model just for this one utterance.
-    // shortcut: no timeout and a second copy of the model in memory, fine for a rare rescue; use SpeechService if it gets frequent.
+    /// Loads a downloaded model just for this one utterance. A first load can compile the model for a minute,
+    /// so the whole rescue is bounded by that plus the usual transcription time.
+    // shortcut: a second copy of the model in memory, fine for a rare rescue; use SpeechService if it gets frequent.
     private func modelText(_ samples: [Float], _ model: SpeechModel, folder: URL) async -> String {
-        guard let run = try? await SpeechBackend.load(model, from: folder), let text = try? await run(samples) else { return "" }
-        return SpeechAudio.clean(text)
+        let limit = 60 + 8 + Double(samples.count) / SpeechAudio.rate * 0.6
+        let text = await SavedSpeech.firstAnswer(within: limit) { finish in
+            let work = Task {
+                guard let run = try? await SpeechBackend.load(model, from: folder), let text = try? await run(samples) else { return finish("") }
+                finish(SpeechAudio.clean(text))
+            }
+            return { work.cancel() }
+        }
+        if text == nil { VoiceLog.add("key: the speech model did not answer on the saved audio in time") }
+        return text ?? ""
     }
 
     /// Apple's recogniser on a saved file, on device when the Mac supports it, as live dictation does.
@@ -318,29 +327,11 @@ final class Voice {
               let recognizer = SFSpeechRecognizer(locale: Locale(identifier: Prefs.language)) ?? SFSpeechRecognizer(),
               recognizer.isAvailable
         else { return "" }
-        let r = SFSpeechURLRecognitionRequest(url: url)
-        r.shouldReportPartialResults = false
-        r.addsPunctuation = true
-        r.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
-        r.contextualStrings = Prefs.wordList
-        let seconds = Double((try? AVAudioFile(forReading: url).length) ?? 0) / SpeechAudio.rate
-        let done = OSAllocatedUnfairLock(initialState: false)
-        return await withCheckedContinuation { c in
-            let finish: @Sendable (String) -> Void = { text in
-                let first = done.withLock { (was: inout Bool) -> Bool in
-                    defer { was = true }
-                    return !was
-                }
-                if first { c.resume(returning: text) }
-            }
-            let task = recognizer.recognitionTask(with: r) { result, error in
-                if error != nil { finish("") } else if let result, result.isFinal { finish(result.bestTranscription.formattedString) }
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 10 + seconds) {
-                task.cancel()
-                finish("")
-            }
+        guard let text = await SavedSpeech.appleText(url, recognizer: recognizer) else {
+            VoiceLog.add("key: Apple speech did not answer on the saved audio in time")
+            return ""
         }
+        return text
     }
 
     static func explain(samples: [Float], failure: String?, dictationOn: Bool = Permission.dictationOn,
@@ -389,5 +380,47 @@ final class Voice {
         guard engine.isRunning else { return }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
+    }
+}
+
+/// Recognising a saved utterance again, for push-to-talk and hands-free alike.
+enum SavedSpeech {
+    /// Apple's recogniser on a saved file, on device when the Mac supports it. Nil when it did not answer within
+    /// 10 s plus the clip's length: a recogniser that never answers must not hold up anything behind it.
+    static func appleText(_ url: URL, recognizer: SFSpeechRecognizer) async -> String? {
+        let r = SFSpeechURLRecognitionRequest(url: url)
+        r.shouldReportPartialResults = false
+        r.addsPunctuation = true
+        r.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
+        r.contextualStrings = Prefs.wordList
+        let seconds = Double((try? AVAudioFile(forReading: url).length) ?? 0) / SpeechAudio.rate
+        return await firstAnswer(within: 10 + seconds) { finish in
+            let task = recognizer.recognitionTask(with: r) { result, error in
+                _ = recognizer
+                if error != nil { finish("") } else if let result, result.isFinal { finish(result.bestTranscription.formattedString) }
+            }
+            return { task.cancel() }
+        }
+    }
+
+    /// The first answer `start` reports, or nil (after calling the cancel `start` returned) once `seconds` pass.
+    /// A late or second answer is ignored, so the continuation resumes exactly once.
+    static func firstAnswer<T>(within seconds: TimeInterval,
+                               _ start: (@escaping @Sendable (T) -> Void) -> (@Sendable () -> Void)) async -> T? {
+        let done = OSAllocatedUnfairLock(initialState: false)
+        return await withCheckedContinuation { c in
+            let claim: @Sendable () -> Bool = {
+                done.withLock { (was: inout Bool) -> Bool in
+                    defer { was = true }
+                    return !was
+                }
+            }
+            let cancel = start { text in if claim() { c.resume(returning: text) } }
+            DispatchQueue.global().asyncAfter(deadline: .now() + seconds) {
+                guard claim() else { return }
+                cancel()
+                c.resume(returning: nil)
+            }
+        }
     }
 }

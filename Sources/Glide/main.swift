@@ -8,6 +8,10 @@ let app = NSApplication.shared
 let arguments = CommandLine.arguments
 
 if let i = arguments.firstIndex(of: "--shot") {
+    guard i + 1 < arguments.count else {
+        FileHandle.standardError.write(Data("usage: Glide --shot <folder>\n".utf8))
+        exit(2)
+    }
     app.setActivationPolicy(.prohibited)
     Task { @MainActor in
         for tab in SettingsTab.allCases {
@@ -73,13 +77,20 @@ if let i = arguments.firstIndex(of: "--shot") {
         thoughtsOpen.toolStarted(id: "t1", what: "Looking", command: nil)
         thoughtsOpen.streamed(thinking: "The page is a pricing table with three plans. The user probably wants the differences, not a copy of the page.", text: "")
         thoughtsOpen.retrying(Activity.retryLine(["attempt": 2, "max_retries": 10, "retry_delay_ms": 4200, "error": "overloaded"]))
+        let waiting = ChatLog()
+        waiting.asked("Summarise the page I'm on")
+        let streaming = ChatLog()
+        streaming.asked("Summarise the page I'm on")
+        streaming.toolStarted(id: "t1", what: "Looking", command: nil)
+        streaming.toolEnded(id: "t1", failed: false, output: nil)
+        streaming.streamed(thinking: "", text: "The page is a pricing table with **three plans**. Starter is free, `Pro` costs 12 a month and")
         let stopping = ChatLog()
         stopping.asked("Find 25 leads on LinkedIn")
         stopping.toolStarted(id: "t1", what: "Opening linkedin.com", command: nil)
         stopping.toolEnded(id: "t1", failed: false, output: nil)
         stopping.toolStarted(id: "t2", what: "Scrolling", command: nil)
         stopping.stopRequested()
-        for working in [log, active, thoughtsOpen, stopping] { working.stoppable = true }
+        for working in [log, active, thoughtsOpen, stopping, waiting, streaming] { working.stoppable = true }
         let stopped = ChatLog()
         stopped.asked("Find 25 leads on LinkedIn")
         stopped.toolStarted(id: "t1", what: "Opening linkedin.com", command: nil)
@@ -158,12 +169,33 @@ if let i = arguments.firstIndex(of: "--shot") {
         let untouchable = ["com.apple.Notes": "Notes", "com.apple.MobileSMS": "Messages", "com.example.longname": "A banking app with a very long name that must be cut short"]
         func form<V: View>(_ v: V) -> AnyView { AnyView(Form { v }.formStyle(.grouped).toggleStyle(ThemedSwitch())) }
         let long = String(repeating: "**What I need from you**\n1. **Who should I look for?** Give me the job titles, industry and country.\n\n", count: 10)
+        struct Hosted: NSViewRepresentable {
+            let view: NSView
+            func makeNSView(context: Context) -> NSView { view }
+            func updateNSView(_ view: NSView, context: Context) {}
+        }
+        final class Presser: NSObject { @objc func yes() {}; @objc func no() {} }
+        let presser = Presser()
+        @MainActor func confirmShot(_ summary: String, fraction: Double = 1) -> (NSSize, AnyView) {
+            let (view, size) = ScreenUI.confirmContent(summary, target: presser, allow: #selector(Presser.yes), deny: #selector(Presser.no))
+            return (size, AnyView(Hosted(view: view).frame(width: size.width, height: size.height)))
+        }
+        let confirmShort = confirmShot("Send this? (“Send”)")
+        let confirmLong = confirmShot("Type this into an app that can run it? “" + String(repeating: "git status && ls -la ~/Downloads | head -20; ", count: 12) + "”")
         let views: [(String, NSSize, AnyView)] = [
+            ("confirm-short", confirmShort.0, confirmShort.1),
+            ("confirm-long", confirmLong.0, confirmLong.1),
+            ("pill-waiting-answer", NSSize(width: 500, height: 52), AnyView({ () -> PillView in let m = PillModel(); m.mode = .working; m.text = "Waiting for your answer"; m.running = true; return PillView(model: m) }())),
+            ("pill-working-longest", NSSize(width: 500, height: 52), AnyView({ () -> PillView in let m = PillModel(); m.mode = .working; m.text = "Step 3 of 8: Searching HR heads in Surat for the new list"; m.running = true; return PillView(model: m) }())),
+            ("menu-ultra", NSSize(width: 320, height: 428), AnyView(MenuPanel(model: MenuModel(), missing: { [] }, setupLeft: { nil }, ultraFree: { true }))),
+            ("menu-update-ready", NSSize(width: 320, height: 478), AnyView(MenuPanel(model: MenuModel(), missing: { [] }, setupLeft: { nil }, updateState: { .ready("0.9.1") }, ultraFree: { true }))),
+            ("menu-update-access", NSSize(width: 320, height: 478), AnyView(MenuPanel(model: MenuModel(), missing: { [] }, setupLeft: { nil }, updateState: { .needsAccess }))),
             ("pill-dictating", NSSize(width: 92, height: 34), AnyView({ () -> PillView in let m = PillModel(); m.mode = .dictating; m.text = ""; m.busy = false; m.running = true; return PillView(model: m) }())),
             ("pill-dictating-busy", NSSize(width: 92, height: 34), AnyView({ () -> PillView in let m = PillModel(); m.mode = .dictating; m.text = ""; m.busy = true; m.running = true; return PillView(model: m) }())),
             ("pill-dictating-locked", NSSize(width: 270, height: 34), AnyView({ () -> PillView in let m = PillModel(); m.mode = .dictating; m.text = "Press right ⌥ to finish"; m.busy = false; m.running = true; return PillView(model: m) }())),
             ("pill-working", NSSize(width: 500, height: 52), AnyView({ () -> PillView in let m = PillModel(); m.mode = .working; m.text = "Opening the message"; m.running = true; return PillView(model: m) }())),
-            ("pill-paused", NSSize(width: 500, height: 52), AnyView({ () -> PillView in let m = PillModel(); m.mode = .paused; m.text = "Paused. Esc again to stop"; m.running = true; return PillView(model: m) }())),
+            ("pill-working-done", NSSize(width: 500, height: 52), AnyView({ () -> PillView in let m = PillModel(); m.mode = .working; m.text = "Opening the message"; m.running = true; m.finishing = true; return PillView(model: m) }())),
+            ("pill-paused",NSSize(width: 500, height: 52), AnyView({ () -> PillView in let m = PillModel(); m.mode = .paused; m.text = "Paused. Esc again to stop"; m.running = true; return PillView(model: m) }())),
             ("pill-speaking", NSSize(width: 500, height: 52), AnyView({ () -> PillView in let m = PillModel(); m.mode = .speaking; m.text = "You have two meetings this afternoon, the first one starts at three."; m.running = true; return PillView(model: m) }())),
 
             ("chat-long", NSSize(width: 380, height: 560), AnyView(ChatView(log: job, send: { _, _ in true }, newConversation: {}, voice: ChatVoice()))),
@@ -188,6 +220,8 @@ if let i = arguments.firstIndex(of: "--shot") {
             ("chat-activity", NSSize(width: 400, height: 560), AnyView(ChatView(log: active, send: { _, _ in true }, newConversation: {}, voice: ChatVoice()))),
             ("chat-activity-narrow", NSSize(width: 340, height: 560), AnyView(ChatView(log: active, send: { _, _ in true }, newConversation: {}, voice: ChatVoice()))),
             ("chat-retrying", NSSize(width: 400, height: 420), AnyView(ChatView(log: thoughtsOpen, send: { _, _ in true }, newConversation: {}, voice: ChatVoice()))),
+            ("chat-thinking", NSSize(width: 400, height: 420), AnyView(ChatView(log: waiting, send: { _, _ in true }, newConversation: {}, voice: ChatVoice()))),
+            ("chat-streaming", NSSize(width: 400, height: 420), AnyView(ChatView(log: streaming, send: { _, _ in true }, newConversation: {}, voice: ChatVoice()))),
             ("chat-stopping", NSSize(width: 400, height: 420), AnyView(ChatView(log: stopping, send: { _, _ in true }, newConversation: {}, voice: ChatVoice()))),
             ("chat-stopping-voice", NSSize(width: 400, height: 420), AnyView(ChatView(log: stopping, send: { _, _ in true }, newConversation: {}, voice: { let v = ChatVoice(); v.on = true; return v }()))),
             ("chat-stopped", NSSize(width: 400, height: 420), AnyView(ChatView(log: stopped, send: { _, _ in true }, newConversation: {}, voice: ChatVoice()))),

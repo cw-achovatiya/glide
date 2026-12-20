@@ -18,9 +18,11 @@ enum AudioBackupKeep: String, CaseIterable {
 /// A short-lived copy of each utterance's audio, so a failed transcription never costs the user what they said.
 /// Audio that was understood is deleted at once (or after the time picked in Prefs); audio that wasn't is kept
 /// a day, until it is retried or dismissed. It stays on this Mac, as 16 kHz mono (about 2 MB a minute).
+/// Each recorder (push-to-talk, hands-free) has its own instance on the same folder, so one never closes or
+/// deletes what the other is recording.
 final class AudioBackup: @unchecked Sendable {
     static let shared = AudioBackup()
-    /// How long an utterance nobody has marked yet is kept, when understood audio is not kept at all.
+    /// How long an utterance nobody has marked yet is kept, at least: it may hold speech that was not acted on.
     static let keepSeconds: TimeInterval = 900
     static let failedKeepSeconds: TimeInterval = 86_400
     static let capBytes = 200_000_000
@@ -46,6 +48,8 @@ final class AudioBackup: @unchecked Sendable {
 
     /// Read on the audio thread, so buffers outside an utterance are dropped before any copying.
     private let gate = OSAllocatedUnfairLock(initialState: Gate())
+    /// Files any instance is still writing, which no instance's clean-up may delete.
+    private static let writing = OSAllocatedUnfairLock(initialState: Set<String>())
     /// The utterance the queue is writing; buffers tagged with another one are dropped.
     private var accepting: Int?
     private var file: AVAudioFile?
@@ -65,7 +69,9 @@ final class AudioBackup: @unchecked Sendable {
         now.timeIntervalSince(created) >= keep
     }
 
-    func begin() {
+    /// Starts a new utterance and returns its id, which `end(_:)` and `discard(_:)` can be limited to.
+    @discardableResult
+    func begin() -> Int {
         let id = gate.withLock { g -> Int in
             g.next += 1
             g.open = g.next
@@ -76,6 +82,7 @@ final class AudioBackup: @unchecked Sendable {
             self.purgeExpired()
             self.accepting = id
         }
+        return id
     }
 
     func append(_ buffer: AVAudioPCMBuffer) {
@@ -83,26 +90,28 @@ final class AudioBackup: @unchecked Sendable {
         queue.async { if self.accepting == id { self.write(copy) } }
     }
 
-    /// Closes the utterance. Nil when no audio came in.
-    func end() -> URL? {
-        gate.withLock { $0.open = nil }
-        return queue.sync { close() }
+    /// Closes the utterance, or with an id only that one if it is still open. Nil when no audio came in.
+    func end(_ id: Int? = nil) -> URL? {
+        gate.withLock { if id == nil || $0.open == id { $0.open = nil } }
+        return queue.sync { id == nil || accepting == id ? close() : nil }
     }
 
-    /// Deletes the open utterance, or the last one if none is open.
-    func discard() {
-        gate.withLock { $0.open = nil }
+    /// Deletes the open utterance, or the last one if none is open. With an id, only that utterance while it is open.
+    func discard(_ id: Int? = nil) {
+        gate.withLock { if id == nil || $0.open == id { $0.open = nil } }
         queue.sync {
+            if let id, accepting != id { return }
             accepting = nil
             if let url {
                 file = nil
                 converter = nil
                 self.url = nil
+                Self.writing.withLock { _ = $0.remove(url.lastPathComponent) }
                 remove(url)
-            } else if let last {
+            } else if id == nil, let last {
                 remove(last)
             }
-            last = nil
+            if id == nil { last = nil }
         }
     }
 
@@ -110,15 +119,18 @@ final class AudioBackup: @unchecked Sendable {
     func markFailed(_ url: URL) {
         queue.sync {
             guard FileManager.default.fileExists(atPath: url.path) else { return }
+            try? FileManager.default.removeItem(at: Self.understoodMarker(url))
             FileManager.default.createFile(atPath: Self.marker(url).path, contents: nil, attributes: [.posixPermissions: 0o600])
         }
     }
 
-    /// Transcription worked: gone now, or after the time picked in Prefs.
+    /// Transcription worked and was acted on: gone now, or after the time picked in Prefs.
     func markSucceeded(_ url: URL) {
         queue.sync {
             try? FileManager.default.removeItem(at: Self.marker(url))
-            if keep() <= 0 { remove(url) }
+            guard keep() > 0 else { return remove(url) }
+            guard FileManager.default.fileExists(atPath: url.path) else { return }
+            FileManager.default.createFile(atPath: Self.understoodMarker(url).path, contents: nil, attributes: [.posixPermissions: 0o600])
         }
     }
 
@@ -141,6 +153,7 @@ final class AudioBackup: @unchecked Sendable {
             accepting = nil
             file = nil
             converter = nil
+            if let url { Self.writing.withLock { _ = $0.remove(url.lastPathComponent) } }
             url = nil
             last = nil
             try? FileManager.default.removeItem(at: folder)
@@ -174,8 +187,13 @@ final class AudioBackup: @unchecked Sendable {
         try? fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
         let target = folder.appendingPathComponent("\(Int(Date().timeIntervalSince1970 * 1000))-\(UUID().uuidString.prefix(8)).caf")
+        // Marked before the file exists, so another recorder's clean-up never sees it as closed.
+        Self.writing.withLock { _ = $0.insert(target.lastPathComponent) }
         guard let made = try? AVAudioFile(forWriting: target, settings: Self.settings, commonFormat: .pcmFormatFloat32, interleaved: false)
-        else { return }
+        else {
+            Self.writing.withLock { _ = $0.remove(target.lastPathComponent) }
+            return
+        }
         try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
         file = made
         url = target
@@ -193,6 +211,7 @@ final class AudioBackup: @unchecked Sendable {
         file = nil
         guard let closed = url else { return nil }
         url = nil
+        Self.writing.withLock { _ = $0.remove(closed.lastPathComponent) }
         guard frames > 0 else {
             remove(closed)
             return nil
@@ -203,40 +222,43 @@ final class AudioBackup: @unchecked Sendable {
         return closed
     }
 
-    private var unmarkedKeep: TimeInterval {
-        let k = keep()
-        return k > 0 ? k : Self.keepSeconds
-    }
+    private var unmarkedKeep: TimeInterval { max(keep(), Self.keepSeconds) }
 
     private func remove(_ target: URL) {
         try? FileManager.default.removeItem(at: target)
         try? FileManager.default.removeItem(at: Self.marker(target))
+        try? FileManager.default.removeItem(at: Self.understoodMarker(target))
         if last?.lastPathComponent == target.lastPathComponent { last = nil }
     }
 
     private static func marker(_ url: URL) -> URL { url.appendingPathExtension("failed") }
+    private static func understoodMarker(_ url: URL) -> URL { url.appendingPathExtension("understood") }
 
     private struct Saved {
         let url: URL
         let date: Date
         let size: Int
         let failed: Bool
+        let understood: Bool
     }
 
-    /// Closed utterances on disk, the open one left out.
+    /// Closed utterances on disk; files any instance is still writing are left out.
     private func saved() -> [Saved] {
         let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey]
         let all = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys)) ?? []
         let names = Set(all.map(\.lastPathComponent))
+        let open = Self.writing.withLock { $0 }
         return all.compactMap { item in
-            guard item.pathExtension == "caf", item.lastPathComponent != url?.lastPathComponent, let values = try? item.resourceValues(forKeys: Set(keys)) else { return nil }
+            guard item.pathExtension == "caf", !open.contains(item.lastPathComponent), let values = try? item.resourceValues(forKeys: Set(keys)) else { return nil }
             return Saved(url: item, date: values.contentModificationDate ?? .distantPast, size: values.fileSize ?? 0,
-                         failed: names.contains(Self.marker(item).lastPathComponent))
+                         failed: names.contains(Self.marker(item).lastPathComponent),
+                         understood: names.contains(Self.understoodMarker(item).lastPathComponent))
         }
     }
 
     private func isExpired(_ item: Saved, now: Date) -> Bool {
-        Self.expired(item.date, now: now, keep: item.failed ? Self.failedKeepSeconds : unmarkedKeep)
+        let limit = item.failed ? Self.failedKeepSeconds : item.understood ? keep() : unmarkedKeep
+        return Self.expired(item.date, now: now, keep: limit)
     }
 
     private func purgeExpired() {
@@ -245,12 +267,13 @@ final class AudioBackup: @unchecked Sendable {
         enforceCap()
     }
 
-    /// Over the cap, the oldest understood audio goes first and failures last.
+    /// Over the cap, the oldest understood audio goes first, then audio nobody marked, and failures last.
     private func enforceCap() {
         var items = saved()
         var total = items.reduce(0) { $0 + $1.size }
         guard total > cap else { return }
-        items.sort { ($0.failed ? 1 : 0, $0.date) < ($1.failed ? 1 : 0, $1.date) }
+        let rank = { (item: Saved) in item.failed ? 2 : item.understood ? 0 : 1 }
+        items.sort { (rank($0), $0.date) < (rank($1), $1.date) }
         for item in items where total > cap {
             remove(item.url)
             total -= item.size

@@ -13,6 +13,30 @@ protocol NativeSystem: AnyObject {
     /// Paths of files in the user's home whose names contain every word, most recently used first.
     func spotlight(_ words: [String], limit: Int, within seconds: Double) async -> [String]
     func fileExists(_ path: String) -> Bool
+    /// Scrolls the pointer's display; positive is down.
+    func scroll(dy: Double) async throws
+    /// A key press that goes through the safety gate first. Throws where there is no gate and the key needs one.
+    func pressChecked(_ combo: String) async throws
+    /// The numbered elements of the app in front, read now. Nil where nothing can be read.
+    func elements() async -> ElementTable?
+    /// Clicks an element of the table `elements()` just returned, through the safety gate.
+    func clickChecked(_ element: UIElement) async throws
+    /// Starts, adjusts or stops the slow scroll of the front window. Returns what to tell the user.
+    func autoScroll(_ command: AutoScrollCommand) async throws -> String
+    /// Ordinary windows on displays Glide may use, front to back. Geometry only.
+    func placedWindows() async -> [PlacedWindow]
+    /// Brings one of the windows `placedWindows()` just returned to the front. Closes and moves nothing.
+    func raise(_ window: PlacedWindow) async throws
+}
+
+extension NativeSystem {
+    func autoScroll(_ command: AutoScrollCommand) async throws -> String { throw GlideError("scrolling is not available here") }
+    func placedWindows() async -> [PlacedWindow] { [] }
+    func raise(_ window: PlacedWindow) async throws { throw GlideError("switching windows is not available here") }
+    func scroll(dy: Double) async throws { throw GlideError("scrolling is not available here") }
+    func pressChecked(_ combo: String) async throws { throw GlideError("keys are not available here") }
+    func elements() async -> ElementTable? { nil }
+    func clickChecked(_ element: UIElement) async throws { throw GlideError("clicking is not available here") }
 }
 
 /// System Settings pages: the new extension id first, the legacy pane id second, since macOS versions differ.
@@ -61,11 +85,68 @@ struct NativeExecutor {
     let system: NativeSystem
     /// How long System Settings gets to come to the front before the next candidate page is tried.
     var settleTimeout: Double = 2
+    var scrolls: ScrollMemoryStore = .shared
 
     private static let cgSession = "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession"
 
     func run(_ action: NativeAction) async -> NativeResult {
+        // "again" means the scroll just before it, not one with other things done in between.
+        if case .scroll = action {} else { scrolls.clear() }
+        // A scroll the person asked for, a key or a click would fight a slow scroll still running.
         switch action {
+        case .scroll, .key, .clickLabel: _ = try? await system.autoScroll(.stop)
+        default: break
+        }
+        switch action {
+        case .autoScroll(let command):
+            do {
+                return NativeResult(ok: true, message: try await system.autoScroll(command))
+            } catch {
+                return Self.failure(error)
+            }
+        case .focusWindow(let place):
+            guard let window = WindowPlacement.resolve(place, in: await system.placedWindows()) else {
+                return .failed("Could not tell which window you mean.")
+            }
+            do {
+                try await system.raise(window)
+                return NativeResult(ok: true, message: "Switched to \(window.app)")
+            } catch {
+                return Self.failure(error)
+            }
+        case .scroll(let dy):
+            do {
+                try await system.scroll(dy: dy)
+            } catch {
+                return Self.failure(error)
+            }
+            scrolls.note(dy)
+            return NativeResult(ok: true, message: dy < 0 ? "Scrolled up" : "Scrolled down")
+        case .key(let combo):
+            do {
+                try await system.pressChecked(combo)
+                return NativeResult(ok: true, message: "Pressed \(combo)")
+            } catch {
+                return Self.failure(error)
+            }
+        case .notificationCenter:
+            let source = """
+                tell application "System Events"
+                    click menu bar item "Clock" of menu bar 1 of application process "ControlCenter"
+                end tell
+                """
+            return await script(source) { _ in "Opened Notification Center" }
+        case .clickLabel(let label):
+            guard let table = await system.elements() else { return .failed("Could not read the screen.") }
+            guard let element = NativeParser.uniqueElement(named: label, in: table) else {
+                return .failed("Not exactly one control is called “\(label)”.")
+            }
+            do {
+                try await system.clickChecked(element)
+                return NativeResult(ok: true, message: "Clicked \(ElementTable.clean(element.name, limit: 40))")
+            } catch {
+                return Self.failure(error)
+            }
         case .open(let target):
             return await open(target)
         case .settingsPane(let pane):
@@ -176,6 +257,13 @@ struct NativeExecutor {
     // MARK: Pure helpers
 
     static func clamp(_ percent: Int) -> Int { max(0, min(100, percent)) }
+
+    /// A "no" to the safety prompt, or a stop, is an answer: handing the request to the model would ask again or restart it.
+    static func failure(_ error: Error) -> NativeResult {
+        if error is CancellationError { return NativeResult(ok: true, message: "Stopped") }
+        if error.localizedDescription.hasPrefix("The user declined") { return NativeResult(ok: true, message: "Okay, not done") }
+        return .failed(error.localizedDescription)
+    }
 
     /// What to hand the system's open: URLs as they are, domains with https, ~ expanded. App names and
     /// paths pass through; the system's open tells them apart.

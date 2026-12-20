@@ -114,9 +114,9 @@ enum Instant {
     static func run(_ command: InstantCommand, on desktop: MacDesktop) async throws {
         if case .open = command { throw GlideError("open runs through NativeExecutor") }
         if case .web = command { throw GlideError("web runs through NativeExecutor") }
-        try await desktop.followPointer()
-        // Taking a frame is also what makes the app in front the target for keys.
-        _ = try await desktop.frame()
+        // A slow scroll in progress must not fight whatever this is.
+        AutoScroller.shared.stop()
+        try await prepare(on: desktop)
         switch command {
         case .open, .web:
             break
@@ -125,13 +125,26 @@ enum Instant {
         case .key(let combo):
             try await desktop.perform(.key(combo, times: 1))
         case .scroll(let dy):
-            guard let unit = desktop.screenRect(x: 0, y: 0, width: 1, height: 1),
-                  let mouse = CGEvent(source: nil)?.location
-            else { throw GlideError("no screen frame yet") }
-            guard let screen = Displays.start(await Displays.current(), pointer: mouse), screen.info.bounds.contains(mouse) else {
-                throw GlideError("your pointer is on a display that is switched off for Glide")
-            }
-            try await desktop.perform(.scroll(x: (mouse.x - unit.minX) / unit.width, y: (mouse.y - unit.minY) / unit.height, dx: 0, dy: dy))
+            try await scroll(dy: dy, on: desktop)
         }
+    }
+
+    /// Puts the desktop on the pointer's display and makes the app in front the target for keys.
+    static func prepare(on desktop: MacDesktop) async throws {
+        try await desktop.followPointer()
+        _ = try await desktop.frame()
+    }
+
+    /// One scroll step at the pointer, through the desktop's own checks. A slow scroll calls this once per tick.
+    static func scroll(dy: Double, on desktop: MacDesktop) async throws {
+        guard let unit = desktop.screenRect(x: 0, y: 0, width: 1, height: 1),
+              let mouse = CGEvent(source: nil)?.location
+        else { throw GlideError("no screen frame yet") }
+        guard let screen = Displays.start(await Displays.current(), pointer: mouse), screen.info.bounds.contains(mouse) else {
+            throw GlideError("your pointer is on a display that is switched off for Glide")
+        }
+        // The desktop keeps a point inside the display it captures, so a pointer that moved away would scroll the wrong place.
+        guard desktop.frameBounds()?.contains(mouse) == true else { throw GlideError("your pointer moved to another display") }
+        try await desktop.perform(.scroll(x: (mouse.x - unit.minX) / unit.width, y: (mouse.y - unit.minY) / unit.height, dx: 0, dy: dy))
     }
 }

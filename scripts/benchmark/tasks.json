@@ -1,0 +1,12 @@
+[
+  {"id": "calc", "live": "Open Calculator and compute 27 times 4.", "eval_case": "hinglish-calc"},
+  {"id": "dictionary", "live": "Open Dictionary and look up the word serendipity.", "eval_case": "question"},
+  {"id": "website", "live": "Open example.com in the browser.", "eval_case": "search-first"},
+  {"id": "scroll", "live": "Scroll to the bottom of this page.", "eval_case": "fast-scroll"},
+  {"id": "notes-type", "live": "Open Notes, start a new note and type weekly report.", "eval_case": "fast-type"},
+  {"id": "volume", "live": "Set the volume to 30 percent.", "eval_case": "fast-toggle"},
+  {"id": "minimise", "live": "Minimise this window.", "eval_case": "window-minimise"},
+  {"id": "read-mail", "live": "Open the newest email in Mail and tell me who it is from. Do not reply.", "eval_case": "read-email"},
+  {"id": "second-tab", "live": "Switch to the second tab in the browser.", "eval_case": "fast-tab"},
+  {"id": "downloads", "live": "Open Finder and show the Downloads folder.", "eval_case": "fast-click"}
+]

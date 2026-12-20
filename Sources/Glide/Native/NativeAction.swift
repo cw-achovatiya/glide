@@ -17,6 +17,17 @@ enum NativeAction: Equatable, Sendable {
     case sleepDisplay
     case screenshot(selection: Bool)
     case openTrashFolder
+    /// Positive scrolls down. Only the spoken commands make this; the model has Instant and the screen tools.
+    case scroll(dy: Double)
+    /// A combo from `NativeKeys`, in `Keys.parse` form like "cmd+s".
+    case key(combo: String)
+    case notificationCenter
+    /// Resolved against the live element table; anything but exactly one match fails so the model takes over.
+    case clickLabel(String)
+    /// Gentle continuous scrolling of the front window, until it is told to stop or something ends it.
+    case autoScroll(AutoScrollCommand)
+    /// Brings the open window that sits in a place on screen to the front. Never closes or moves anything.
+    case focusWindow(WindowPlace)
 }
 
 struct NativeResult: Equatable {

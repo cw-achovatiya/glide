@@ -63,13 +63,61 @@ extension NSWindow {
     }
 }
 
+/// How a pressed control answers the click, in one place so every custom button feels the same.
+enum Press {
+    static let scale: CGFloat = 0.96
+    /// Under Reduce Motion a pressed control dims instead of shrinking.
+    static let reducedOpacity = 0.8
+    static let darkened = 0.9
+
+    static func look(pressed: Bool, reduceMotion: Bool) -> (scale: CGFloat, opacity: Double) {
+        guard pressed else { return (1, 1) }
+        return reduceMotion ? (1, reducedOpacity) : (scale, darkened)
+    }
+
+    /// In fast and out with a small bounce; a plain short ease under Reduce Motion.
+    static func animation(pressed: Bool, reduceMotion: Bool) -> Animation {
+        if reduceMotion || pressed { return .easeOut(duration: 0.09) }
+        return .spring(response: 0.30, dampingFraction: 0.65)
+    }
+}
+
+struct PressFeedback: ViewModifier {
+    let pressed: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        let look = Press.look(pressed: pressed, reduceMotion: reduceMotion)
+        content
+            .scaleEffect(look.scale)
+            .opacity(look.opacity)
+            .animation(Press.animation(pressed: pressed, reduceMotion: reduceMotion), value: pressed)
+    }
+}
+
+extension View {
+    /// For a custom button style that draws its own fill: adds the shared press response on top.
+    func pressFeedback(_ pressed: Bool) -> some View { modifier(PressFeedback(pressed: pressed)) }
+}
+
+/// The shared press style for custom buttons that draw their own look (circle buttons, close buttons, chips).
+struct PressScaleStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.pressFeedback(configuration.isPressed)
+    }
+}
+
+extension ButtonStyle where Self == PressScaleStyle {
+    static var press: PressScaleStyle { PressScaleStyle() }
+}
+
 /// A switch in the current theme's colour.
 struct ThemedSwitch: ToggleStyle {
     func makeBody(configuration: Configuration) -> some View {
         LabeledContent {
             Track(isOn: configuration.$isOn)
                 .accessibilityRepresentation {
-                    Toggle(isOn: configuration.$isOn) { configuration.label }
+                    Toggle(isOn: configuration.$isOn) { configuration.label }.toggleStyle(.switch)
                 }
         } label: {
             configuration.label
@@ -89,16 +137,18 @@ struct ThemedSwitch: ToggleStyle {
             let knob = isOn && theme.accent == nil && dark ? Color(white: 0.11) : !isOn && dark ? Color(white: 0.72) : .white
             // A button, so Tab and Space reach it like any other control.
             Button {
-                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { isOn.toggle() }
+                withAnimation(Motion.knob(reduceMotion: reduceMotion)) { isOn.toggle() }
             } label: {
                 Capsule()
                     .fill(isOn ? theme.ink.opacity(theme.accent == nil && !dark ? 0.88 : 1) : Color.primary.opacity(0.15))
                     .frame(width: 34, height: 20)
-                    .overlay(alignment: isOn ? .trailing : .leading) {
+                    .overlay {
+                        // The knob is 16 pt in a 34 pt track with 2 pt of room: it moves 14 pt, so 7 pt either side of centre.
                         Circle()
                             .fill(knob)
                             .shadow(color: .black.opacity(dark ? 0 : 0.18), radius: 1, y: 0.5)
-                            .padding(2)
+                            .frame(width: 16, height: 16)
+                            .offset(x: isOn ? 7 : -7)
                     }
                     .opacity(enabled ? 1 : 0.4)
                     .contentShape(Capsule())

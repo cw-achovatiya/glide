@@ -27,3 +27,13 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## OsmoDive
+
+Several rules were written for Glide after reading OsmoDive (https://github.com/shreyvaughn/osmodive): the web address and typed-text checks in `SafetyGate.swift`, the no-AI command grammar in `Native/`, the slow reading scroll and windows by place, and the Codex provider design in `Codex.swift` (feature-off list, thread settings, text-only item allow-list). No file was copied.
+
+MIT License
+
+Copyright (c) 2026 Shrey Vaughn
+
+The MIT licence text printed above applies to this notice in the same way.

@@ -3,17 +3,27 @@ import Security
 
 /// Which agent CLI does the work. Custom is the claude CLI pointed at another Anthropic-compatible server.
 enum Provider: String {
-    case claude, antigravity, custom
+    case claude, antigravity, custom, codex
 
     var name: String {
         switch self {
         case .claude: return "Claude"
         case .antigravity: return "Antigravity"
         case .custom: return "The custom model"
+        case .codex: return Codex.name
         }
     }
 
-    var command: String { self == .antigravity ? "agy" : "claude" }
+    var command: String {
+        switch self {
+        case .antigravity: return "agy"
+        case .codex: return "codex"
+        default: return "claude"
+        }
+    }
+
+    /// Answers one prompt per turn over JSON-RPC, with no Claude tools of its own, instead of claude's stream-json.
+    var usesTurns: Bool { self == .antigravity || self == .codex }
 }
 
 enum Providers {
@@ -28,9 +38,11 @@ enum Providers {
                 throw GlideError("Enter your custom server's address and model name in Settings > AI.")
             }
             guard let path = find(fixed.command) else {
-                throw GlideError(fixed == .antigravity
-                    ? "The agy command was not found. Install Antigravity and sign in, or pick another AI in Settings > AI."
-                    : "The claude command was not found. Install Claude Code and sign in.")
+                switch fixed {
+                case .antigravity: throw GlideError("The agy command was not found. Install Antigravity and sign in, or pick another AI in Settings > AI.")
+                case .codex: throw GlideError("The codex command was not found. Install Codex and run `codex login`, or pick another AI in Settings > AI.")
+                default: throw GlideError("The claude command was not found. Install Claude Code and sign in.")
+                }
             }
             return (fixed, path)
         }
@@ -84,12 +96,7 @@ enum Providers {
         p.standardError = FileHandle.nullDevice
         p.standardInput = FileHandle.nullDevice
         guard (try? p.run()) != nil else { return nil }
-        let timeout = DispatchWorkItem { p.terminate() }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 20, execute: timeout)
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        timeout.cancel()
-        return data
+        return output(of: p, out, within: 20)
     }
 
     // MARK: Finding the commands
@@ -108,6 +115,7 @@ enum Providers {
     private static func usualFolders(for command: String) -> [String] {
         let home = NSHomeDirectory()
         return ["\(home)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"] + (command == "claude" ? ["\(home)/.claude/local"] : [])
+            + (command == "codex" ? ["\(home)/.codex/packages/standalone/current/bin", "\(home)/.npm-global/bin", "\(home)/.bun/bin", "\(home)/.volta/bin"] : [])
     }
 
     /// The PATH an interactive login shell sets up, so installs through nvm, volta or asdf are found.
@@ -142,20 +150,51 @@ enum Providers {
         return env
     }
 
-    /// Everything the process prints, or nil when that takes longer than `seconds`; the process is then killed.
+    /// Everything the process prints, or nil when it runs longer than `seconds`; it and its process group are then killed.
+    /// Returns within about `seconds` + 1 whatever the process does: a child it left holding the pipe is not waited for.
     static func output(of p: Process, _ out: Pipe, within seconds: Double) -> Data? {
-        final class Box: @unchecked Sendable { var data = Data() }
-        let box = Box(), done = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async {
-            box.data = out.fileHandleForReading.readDataToEndOfFile()
-            done.signal()
+        final class Box: @unchecked Sendable {
+            let lock = NSLock()
+            var data = Data()
+            var ended = false
+            var closed = false
         }
-        guard done.wait(timeout: .now() + seconds) == .success else {
+        let box = Box(), reader = out.fileHandleForReading, fd = reader.fileDescriptor
+        // Never blocks a read: a handler can still run after the source is woken with nothing left to read.
+        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+        // A handler already on its way can run after the close below. `availableData` on a closed handle raises an
+        // exception that ends the app, and a raw read could hit a reused descriptor, so it reads only under the lock
+        // and only while the descriptor is still open.
+        reader.readabilityHandler = { handle in
+            box.lock.withLock {
+                guard !box.closed, !box.ended else { return }
+                var chunk = [UInt8](repeating: 0, count: 65_536)
+                let n = read(fd, &chunk, chunk.count)
+                if n > 0 {
+                    box.data.append(contentsOf: chunk[0..<n])
+                } else if n == 0 || (errno != EAGAIN && errno != EINTR) {
+                    box.ended = true
+                    handle.readabilityHandler = nil
+                }
+            }
+        }
+        defer {
+            box.lock.withLock { box.closed = true }
+            reader.readabilityHandler = nil
+            try? reader.close()
+        }
+        let deadline = Date().addingTimeInterval(seconds)
+        while p.isRunning, Date() < deadline { usleep(2_000) }
+        guard !p.isRunning else {
+            // Process runs each child in a group of its own, so this reaches what it started too.
+            killpg(p.processIdentifier, SIGKILL)
             kill(p.processIdentifier, SIGKILL)
             return nil
         }
-        p.waitUntilExit()
-        return box.data
+        // What is still in the pipe arrives at once; a child left holding it open gets a moment, not a wait.
+        let drained = Date().addingTimeInterval(0.3)
+        while !box.lock.withLock({ box.ended }), Date() < drained { usleep(5_000) }
+        return box.lock.withLock { box.data }
     }
 
     /// Sign-in, cloud and proxy settings the CLI needs. Not for the custom server: the user's own Anthropic

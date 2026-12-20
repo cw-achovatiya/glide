@@ -3,13 +3,20 @@ import Foundation
 /// Turns a short, whole request into a `NativeAction`. Anything longer, compound, unclear or destructive
 /// returns nil, and the model handles it.
 enum NativeParser {
-    static func parse(_ text: String, apps: @autoclosure () -> [String] = InstalledApps.names) -> NativeAction? {
+    static func parse(
+        _ text: String, apps: @autoclosure () -> [String] = InstalledApps.names,
+        scroll memory: @autoclosure () -> ScrollMemory = ScrollMemoryStore.shared.value,
+        autoScrolling: @autoclosure () -> Bool = AutoScroller.shared.running
+    ) -> NativeAction? {
         let raw = normalized(text)
         let words = raw.map { $0.lowercased() }
         guard !words.isEmpty, words.count <= 8 else { return nil }
         if words.contains(where: joiners.contains) || words.contains(where: pronouns.contains) || destructive(words) { return nil }
-        return volume(words) ?? mute(words) ?? darkMode(words) ?? lock(words) ?? sleepDisplay(words)
-            ?? screenshot(words) ?? findFiles(words) ?? settings(words) ?? open(words, raw: raw, apps: apps)
+        let system = volume(words) ?? mute(words) ?? darkMode(words) ?? lock(words) ?? sleepDisplay(words)
+            ?? screenshot(words) ?? findFiles(words) ?? settings(words)
+        if let system { return system }
+        let input = autoScroll(words, running: autoScrolling()) ?? windowByPlace(words) ?? scroll(words, memory: memory()) ?? keys(words) ?? notifications(words) ?? clickLabel(words)
+        return input ?? open(words, raw: raw, apps: apps)
     }
 
     /// The words without the spoken prefix, a greeting or politeness, in their original case (URLs and paths need it).

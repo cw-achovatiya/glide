@@ -2,6 +2,31 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Parsed chat text, kept so a redraw with the same text does not parse it again.
+final class MarkdownCache: @unchecked Sendable {
+    static let shared = MarkdownCache(limit: 64)
+    private let limit: Int
+    private let lock = NSLock()
+    private var parsed: [String: AttributedString] = [:]
+    private var order: [String] = []
+
+    init(limit: Int) { self.limit = limit }
+
+    var count: Int { lock.withLock { parsed.count } }
+
+    func text(_ source: String) -> AttributedString {
+        if let hit = lock.withLock({ parsed[source] }) { return hit }
+        let result = markdown(source)
+        lock.withLock {
+            guard parsed[source] == nil else { return }
+            parsed[source] = result
+            order.append(source)
+            if order.count > limit { parsed[order.removeFirst()] = nil }
+        }
+        return result
+    }
+}
+
 /// What has happened in the current session: each request, the steps Glide took for it, and how it ended.
 /// The shared log is saved to disk so a restart keeps the chat; "New conversation" clears it.
 @MainActor
@@ -11,6 +36,7 @@ final class ChatLog: ObservableObject {
             case working, replied(String), failed(String)
         }
         let id = UUID()
+        let startedAt = Date()
         let request: String
         let spoken: Bool
         var steps: [Step] = []
@@ -225,25 +251,28 @@ enum ChatModel {
                          Option(id: ModelTier.opusPlan, title: "Opus plan")]
     static let antigravity = Option(id: "antigravity", title: "Antigravity")
     static let custom = Option(id: "custom", title: "Custom model")
+    static let codex = Option(id: "codex", title: "ChatGPT (beta)")
 
     static func current(provider: String, model: String, lastChoice: Provider?) -> String {
         if provider == "custom" { return custom.id }
+        if provider == "codex" { return codex.id }
         if provider == "antigravity" || (provider == "auto" && lastChoice == .antigravity) { return antigravity.id }
         return model
     }
 
-    static func options(current: String, antigravityInstalled: Bool, customReady: Bool) -> [Option] {
+    static func options(current: String, antigravityInstalled: Bool, customReady: Bool, codexReady: Bool = false) -> [Option] {
         claude + (antigravityInstalled || current == antigravity.id ? [antigravity] : [])
             + (customReady || current == custom.id ? [custom] : [])
+            + (codexReady || current == codex.id ? [codex] : [])
     }
 
     static func title(of id: String) -> String {
-        (claude + [antigravity, custom]).first { $0.id == id }?.title ?? id.capitalized
+        (claude + [antigravity, custom, codex]).first { $0.id == id }?.title ?? id.capitalized
     }
 
     /// What to save for a choice. A Claude model keeps Automatic only while Automatic is using Claude.
     static func choose(_ id: String, provider: String, lastChoice: Provider?) -> (provider: String, model: String?) {
-        if id == antigravity.id || id == custom.id { return (id, nil) }
+        if id == antigravity.id || id == custom.id || id == codex.id { return (id, nil) }
         let staysAutomatic = provider == "auto" && lastChoice != .antigravity
         return (staysAutomatic ? "auto" : "claude", id)
     }
@@ -364,6 +393,8 @@ struct ChatView: View {
     @State private var dropping = false
     @ObservedObject private var examples = ChatExamples.shared
     @State private var confirmingClear = false
+    @State private var pin = ScrollPin()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(Theme.key) private var theme = Theme.standard
     @AppStorage("chatOnSide") private var onSide = false
     @AppStorage("model") private var model = "sonnet"
@@ -376,7 +407,8 @@ struct ChatView: View {
     private var modelChoices: some View {
         let current = currentModel
         let options = ChatModel.options(current: current, antigravityInstalled: Providers.installedInUsualPlace("agy"),
-                                        customReady: !customURL.isEmpty && !customModel.isEmpty)
+                                        customReady: !customURL.isEmpty && !customModel.isEmpty,
+                                        codexReady: Providers.installedInUsualPlace("codex"))
         return Picker("Model", selection: Binding(get: { current }, set: choose)) {
             ForEach(options, id: \.id) { Text($0.title).tag($0.id) }
         }
@@ -452,15 +484,25 @@ struct ChatView: View {
                                 TurnView(turn: turn, newest: newest, retry: { _ = send(turn.request, turn.attachments ?? []) },
                                          modelChoices: choices, working: log.isWorking,
                                          live: newest && turn.outcome == .working ? log.live : nil, shell: log.shell).id(turn.id)
+                                    .transition(Motion.bubbleTransition(reduceMotion: reduceMotion))
                             }
                             Color.clear.frame(height: 1).id("end")
                         }
+                        .animation(Motion.bubble(reduceMotion: reduceMotion), value: log.turns.count)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
+                        .background(ScrollWatcher(pin: pin))
                     }
                     .onAppear { proxy.scrollTo("end") }
-                    // Only a new request pulls the view down, so scrolling up to read is not undone by every step.
-                    .onChange(of: log.turns.count) { proxy.scrollTo("end") }
+                    // A new request always pulls the view down. Steps and streamed text follow only while the user is
+                    // already at the bottom, so scrolling up to read is never undone.
+                    .onChange(of: log.turns.count) {
+                        pin.pin()
+                        scrollToEnd(proxy)
+                    }
+                    .onChange(of: log.live.text) { follow(proxy) }
+                    .onChange(of: log.turns.last?.steps.count) { follow(proxy) }
+                    .onChange(of: log.turns.last?.outcome) { follow(proxy) }
                 }
             }
             if examples.shown, !log.turns.isEmpty { examplesStrip }
@@ -493,6 +535,28 @@ struct ChatView: View {
         }
     }
 
+    private func scrollToEnd(_ proxy: ScrollViewProxy) {
+        guard let animation = Motion.scroll(reduceMotion: reduceMotion) else { return proxy.scrollTo("end") }
+        withAnimation(animation) { proxy.scrollTo("end") }
+    }
+
+    /// At most five times a second; a change skipped by that limit is followed once the gap has passed.
+    private func follow(_ proxy: ScrollViewProxy) {
+        guard pin.shouldFollow else { return }
+        let now = Date()
+        if ChatFollow.mayFollow(now: now, last: pin.lastFollow) {
+            pin.lastFollow = now
+            return scrollToEnd(proxy)
+        }
+        guard !pin.trailing else { return }
+        pin.trailing = true
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(ChatFollow.interval * 1_000_000_000))
+            pin.trailing = false
+            follow(proxy)
+        }
+    }
+
     static let examples = ["Open Calculator", "Find a flight to Goa next Friday in Chrome", "Summarise the page I'm on"]
 
     private var exampleChips: some View {
@@ -511,7 +575,7 @@ struct ChatView: View {
                         .background(Color.primary.opacity(0.07), in: Capsule())
                         .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.press)
                 .disabled(log.isWorking)
                 .help("Send “\(example)”")
             }
@@ -524,7 +588,7 @@ struct ChatView: View {
                 Text("Things to try").font(.system(size: 12, weight: .semibold))
                 Spacer()
                 Button { examples.shown = false } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)) }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.press)
                     .foregroundStyle(.secondary)
                     .help("Hide")
                     .accessibilityLabel("Hide things to try")
@@ -544,7 +608,7 @@ struct ChatView: View {
                 .background(Color.primary.opacity(0.07), in: Circle())
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.press)
         .help(label)
         .accessibilityLabel(label)
     }
@@ -568,7 +632,7 @@ struct ChatView: View {
                         .overlay(Circle().strokeBorder(theme.ink.opacity(voice.listening ? 0.35 : 0), lineWidth: 6).padding(-6))
                         .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.press)
                 .accessibilityLabel(voice.listening ? "Send what you said" : "Start talking")
                 HStack {
                     if voice.listening { modeButton("xmark", "Cancel, send nothing") { voice.cancel() } } else { stopButton }
@@ -593,7 +657,7 @@ struct ChatView: View {
                 .background(Color.primary.opacity(0.08), in: Circle())
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.press)
         .help(label)
         .accessibilityLabel(label)
     }
@@ -642,7 +706,7 @@ struct ChatView: View {
                         .background(empty ? Color.primary.opacity(0.08) : theme.ink, in: Circle())
                         .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.press)
                 .disabled(empty)
                 .accessibilityLabel("Send")
             }
@@ -670,7 +734,7 @@ struct ChatView: View {
             .background(Color.primary.opacity(active ? 0.14 : 0.08), in: Circle())
             .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.press)
         .disabled(!active)
         .help(stopping ? "Stopping" : active ? "Stop" : "Nothing to stop")
         .accessibilityLabel(stopping ? "Stopping" : "Stop")
@@ -731,7 +795,7 @@ struct ChatView: View {
                                     .background(theme.ink, in: Circle())
                                     .contentShape(Circle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.press)
                             .offset(x: 5, y: -5)
                             .help("Remove this picture")
                             .accessibilityLabel("Remove picture")
@@ -766,12 +830,13 @@ struct PlanChecklist: View {
     let working: Bool
     @AppStorage(Theme.key) private var theme = Theme.standard
     @State private var open = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private static let rowHeight: CGFloat = 20
     private static let listHeight: CGFloat = 160
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Button { open.toggle() } label: {
+            Button { withAnimation(Motion.disclosure(reduceMotion: reduceMotion)) { open.toggle() } } label: {
                 HStack(spacing: 8) {
                     Text("Step \(current + 1) of \(plan.steps.count)").font(.system(size: 12, weight: .semibold)).fixedSize()
                     Text(plan.goal).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
@@ -820,25 +885,18 @@ struct PlanChecklist: View {
         .help(step.note.map { "\(step.text)\n\($0)" } ?? step.text)
     }
 
-    @ViewBuilder private func icon(_ step: TaskPlan.Step, index: Int) -> some View {
-        switch step.state {
-        case .done:
-            Image(systemName: "checkmark").font(.system(size: 8.5, weight: .bold))
-                .foregroundStyle(theme.accent ?? Color.secondary)
-                .accessibilityLabel("Done")
-        case .blocked:
-            Image(systemName: "exclamationmark").font(.system(size: 9, weight: .heavy))
-                .foregroundStyle(.orange)
-                .accessibilityLabel("Needs you")
-        case .todo where index == current:
-            Image(systemName: working ? "circle.dotted" : "circle").font(.system(size: 10, weight: .bold))
-                .foregroundStyle(theme.accent ?? Color.secondary)
-                .accessibilityLabel(working ? "Now" : "Next")
-        case .todo:
-            Image(systemName: "circle").font(.system(size: 5, weight: .bold))
-                .foregroundStyle(.secondary)
-                .accessibilityLabel("To do")
+    /// One symbol view for every state, so a step that finishes swaps its glyph in place.
+    private func icon(_ step: TaskPlan.Step, index: Int) -> some View {
+        let glyph: (name: String, size: CGFloat, weight: Font.Weight, tint: Color, label: String) = switch step.state {
+        case .done: ("checkmark", 8.5, .bold, theme.accent ?? Color.secondary, "Done")
+        case .blocked: ("exclamationmark", 9, .heavy, .orange, "Needs you")
+        case .todo where index == current: (working ? "circle.dotted" : "circle", 10, .bold, theme.accent ?? Color.secondary, working ? "Now" : "Next")
+        case .todo: ("circle", 5, .bold, .secondary, "To do")
         }
+        return StateSymbol(name: glyph.name, key: step.state)
+            .font(.system(size: glyph.size, weight: glyph.weight))
+            .foregroundStyle(glyph.tint)
+            .accessibilityLabel(glyph.label)
     }
 }
 
@@ -879,6 +937,7 @@ private struct TurnView: View {
     @AppStorage(Theme.key) private var theme = Theme.standard
     @State private var showsThinking = false
     @State private var openCommands: Set<String> = []
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @ViewBuilder private func fixes(_ why: String) -> some View {
         HStack(spacing: 8) {
@@ -913,13 +972,27 @@ private struct TurnView: View {
         }
     }
 
+    /// Whole seconds since the request, ticking once a second only while this turn is working and on screen.
+    private var elapsed: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let seconds = Int(max(0, context.date.timeIntervalSince(turn.startedAt)))
+            Text(Elapsed.label(TimeInterval(seconds)))
+                .font(.system(size: 12)).foregroundStyle(.tertiary)
+                .monospacedDigit()
+                .contentTransition(.numericText())
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: seconds)
+                .lineLimit(1)
+                .fixedSize()
+        }
+    }
+
     private var hasThoughts: Bool { !(live?.thinking.isEmpty ?? true) || !(live?.plan.isEmpty ?? true) }
 
     /// Folded by default: most people only want to know it is thinking, not read along.
     private var thinking: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button {
-                showsThinking.toggle()
+                withAnimation(Motion.disclosure(reduceMotion: reduceMotion)) { showsThinking.toggle() }
             } label: {
                 HStack(spacing: 9) {
                     Image(systemName: "chevron.right")
@@ -947,6 +1020,7 @@ private struct TurnView: View {
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.leading, 21)
+                .transition(.opacity)
             }
         }
     }
@@ -959,33 +1033,22 @@ private struct TurnView: View {
     }
 
     /// The icon keeps one width in every state, so a step that finishes does not move its text.
-    @ViewBuilder private func stateIcon(_ step: ChatLog.Step, current: Bool) -> some View {
-        Group {
-            switch step.state {
-            case .running:
-                Image(systemName: "circle.dotted").font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(theme.accent ?? Color.secondary)
-                    .accessibilityLabel("Running")
-            case .done:
-                Image(systemName: "checkmark").font(.system(size: 8.5, weight: .bold))
-                    .foregroundStyle(theme.accent ?? Color.secondary)
-                    .accessibilityLabel("Done")
-            case .failed:
-                Image(systemName: "exclamationmark").font(.system(size: 9, weight: .heavy))
-                    .foregroundStyle(.orange)
-                    .accessibilityLabel("Did not work")
-                    .help("This step did not work. Glide tries another way.")
-            case .stopped:
-                Image(systemName: "minus").font(.system(size: 8.5, weight: .bold))
-                    .foregroundStyle(.secondary)
-                    .accessibilityLabel("Stopped")
-            case nil:
-                Image(systemName: current ? "circle.dotted" : "circle.fill")
-                    .font(.system(size: current ? 10 : 5, weight: .bold))
-                    .foregroundStyle(theme.accent ?? Color.secondary)
-            }
+    /// One symbol view for every state, so a step that finishes swaps its glyph in place and bounces once.
+    private func stateIcon(_ step: ChatLog.Step, current: Bool) -> some View {
+        let accent = theme.accent ?? Color.secondary
+        let glyph: (name: String, size: CGFloat, weight: Font.Weight, tint: Color, label: String?) = switch step.state {
+        case .running: ("circle.dotted", 10, .bold, accent, "Running")
+        case .done: ("checkmark", 8.5, .bold, accent, "Done")
+        case .failed: ("exclamationmark", 9, .heavy, .orange, "Did not work")
+        case .stopped: ("minus", 8.5, .bold, .secondary, "Stopped")
+        case nil: (current ? "circle.dotted" : "circle.fill", current ? 10 : 5, .bold, accent, nil)
         }
-        .frame(width: 12)
+        return StateSymbol(name: glyph.name, key: step.state)
+            .font(.system(size: glyph.size, weight: glyph.weight))
+            .foregroundStyle(glyph.tint)
+            .accessibilityLabel(glyph.label ?? "")
+            .help(step.state == .failed ? "This step did not work. Glide tries another way." : "")
+            .frame(width: 12)
     }
 
     /// A shell command, folded to its step line; open, it shows the command and the end of what it printed.
@@ -993,7 +1056,9 @@ private struct TurnView: View {
         let open = openCommands.contains(id)
         return VStack(alignment: .leading, spacing: 6) {
             Button {
-                if open { openCommands.remove(id) } else { openCommands.insert(id) }
+                withAnimation(Motion.disclosure(reduceMotion: reduceMotion)) {
+                    if open { openCommands.remove(id) } else { openCommands.insert(id) }
+                }
             } label: {
                 HStack(alignment: .firstTextBaseline, spacing: 9) {
                     stateIcon(step, current: false)
@@ -1026,6 +1091,7 @@ private struct TurnView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .padding(.leading, 21)
+                .transition(.opacity)
             }
         }
     }
@@ -1056,27 +1122,34 @@ private struct TurnView: View {
                 .padding(.vertical, 9)
                 .background(theme.accent ?? Color.primary.opacity(0.12), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
-            if !turn.steps.isEmpty || hasThoughts || !(live?.text.isEmpty ?? true) {
+            if waitingForReply {
+                ThinkingPlaceholder(animating: live?.stopping != true)
+            } else if !turn.steps.isEmpty || hasThoughts || !(live?.text.isEmpty ?? true) {
                 VStack(alignment: .leading, spacing: 8) {
                     if hasThoughts { thinking }
                     ForEach(Array(turn.steps.enumerated()), id: \.offset) { index, step in
                         let current = newest && turn.outcome == .working && index == turn.steps.count - 1
-                        if step.said {
-                            Text(markdown(step.text))
-                                .font(.system(size: 12.5)).lineSpacing(3).textSelection(.enabled)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .padding(.vertical, 3)
-                        } else if let id = step.id, let command = shell[id], !command.command.isEmpty {
-                            commandCard(step, id: id, command)
-                        } else {
-                            stepRow(step, current: current)
+                        Group {
+                            if step.said {
+                                Text(MarkdownCache.shared.text(step.text))
+                                    .font(.system(size: 12.5)).lineSpacing(3).textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .padding(.vertical, 3)
+                            } else if let id = step.id, let command = shell[id], !command.command.isEmpty {
+                                commandCard(step, id: id, command)
+                            } else {
+                                stepRow(step, current: current)
+                            }
                         }
+                        .transition(Motion.rowTransition(reduceMotion: reduceMotion))
                     }
+                    // The same renderer as the finished reply, so the text does not change shape when the task ends.
                     if let text = live?.text, !text.isEmpty {
-                        Text(text)
+                        Text(markdown(text))
                             .font(.system(size: 12.5)).lineSpacing(3)
                             .fixedSize(horizontal: false, vertical: true)
                             .padding(.vertical, 3)
+                            .transition(.opacity)
                     }
                 }
                 .padding(.horizontal, 12)
@@ -1093,11 +1166,12 @@ private struct TurnView: View {
                         Text(live?.stopping == true ? "Stopping" : live?.status ?? "Working")
                             .font(.system(size: 12)).foregroundStyle(.secondary)
                             .lineLimit(1).truncationMode(.tail)
+                        elapsed
                     }
                     .padding(.leading, 4)
                 }
             case .replied(let text):
-                Text(markdown(text)).font(.system(size: 13)).lineSpacing(3).textSelection(.enabled)
+                Text(MarkdownCache.shared.text(text)).font(.system(size: 13)).lineSpacing(3).textSelection(.enabled)
                     .padding(.horizontal, 4)
                     .frame(maxWidth: .infinity, alignment: .leading)
             case .failed(let why):
@@ -1112,6 +1186,14 @@ private struct TurnView: View {
                 .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
         }
+        // Only the newest running turn animates, so reading or scrolling old turns never moves anything.
+        .animation(newest && turn.outcome == .working ? Motion.row(reduceMotion: reduceMotion) : nil, value: turn.steps.count)
+        .animation(newest && turn.outcome == .working ? Motion.row(reduceMotion: reduceMotion) : nil, value: live?.text.isEmpty ?? true)
+    }
+
+    /// Thinking, with nothing to show yet: the placeholder stands in for the reply's box.
+    private var waitingForReply: Bool {
+        newest && turn.outcome == .working && turn.steps.isEmpty && !hasThoughts && (live?.text.isEmpty ?? true)
     }
 }
 

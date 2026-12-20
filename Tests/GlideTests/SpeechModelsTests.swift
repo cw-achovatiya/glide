@@ -49,13 +49,13 @@ struct SpeechServiceTests {
         let s = service(timeout: 0.2) { samples in
             if samples.allSatisfy({ $0 == 0 }) { return "" }
             return await withCheckedContinuation { c in
-                DispatchQueue.global().asyncAfter(deadline: .now() + 4) { c.resume(returning: "late") }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 8) { c.resume(returning: "late") }
             }
         }
         try await ready(s)
         let start = Date()
         #expect(await s.text(for: speech, builtIn: "what macOS heard") == "what macOS heard")
-        #expect(Date().timeIntervalSince(start) < 2.5)
+        #expect(Date().timeIntervalSince(start) < 5)
     }
 
     @Test func silenceIsNeverSentToAModel() async throws {

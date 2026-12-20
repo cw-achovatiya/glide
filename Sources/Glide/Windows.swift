@@ -111,6 +111,30 @@ struct MacWindow: WindowDriver {
         self.window = window
     }
 
+    /// The window of `pid` that sits at `frame` (as the window list reports it), so one of several windows of an app can be raised.
+    init(pid: pid_t, at frame: CGRect) throws {
+        self.pid = pid
+        ownProcess = pid == getpid()
+        guard let app = AXAccess.application(pid, timeout: 3) else { throw GlideError("that window cannot be changed from here") }
+        let all = Self.value(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        guard let window = all.first(where: { Self.sameSpot(Self.rect(of: $0), frame) }) else {
+            throw GlideError("could not find that window again; it may have moved")
+        }
+        self.app = app
+        self.window = window
+    }
+
+    private static func sameSpot(_ a: CGRect, _ b: CGRect) -> Bool {
+        abs(a.minX - b.minX) < 8 && abs(a.minY - b.minY) < 8 && abs(a.width - b.width) < 8 && abs(a.height - b.height) < 8
+    }
+
+    private static func rect(of window: AXUIElement) -> CGRect {
+        var origin = CGPoint.zero, size = CGSize.zero
+        if let v = value(window, kAXPositionAttribute), CFGetTypeID(v) == AXValueGetTypeID() { AXValueGetValue(v as! AXValue, .cgPoint, &origin) }
+        if let v = value(window, kAXSizeAttribute), CFGetTypeID(v) == AXValueGetTypeID() { AXValueGetValue(v as! AXValue, .cgSize, &size) }
+        return CGRect(origin: origin, size: size)
+    }
+
     /// Accessibility calls on our own windows are answered on the calling thread, so for those it must be the main one.
     private func ax<T>(_ body: @escaping () -> T) async -> T {
         ownProcess ? await MainActor.run(body: body) : body()

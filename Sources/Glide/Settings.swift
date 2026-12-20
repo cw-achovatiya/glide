@@ -92,6 +92,11 @@ enum Prefs {
         get { d.string(forKey: "customModel") ?? "" }
         set { d.set(newValue.trimmingCharacters(in: .whitespaces), forKey: "customModel") }
     }
+    /// The model Codex uses on the ChatGPT plan; empty is Codex's own default.
+    static var codexModel: String {
+        get { d.string(forKey: "codexModel") ?? "" }
+        set { d.set(newValue.trimmingCharacters(in: .whitespaces), forKey: "codexModel") }
+    }
     static var effort: String {
         get { d.string(forKey: "effort") ?? "low" }
         set { d.set(newValue, forKey: "effort") }
@@ -133,9 +138,15 @@ enum Prefs {
         get { bool("helpers", default: true) }
         set { d.set(newValue, forKey: "helpers") }
     }
+    static let askBeforeSendingKey = "askBeforeSending"
+    static let ultraFreeKey = "ultraFree"
     static var askBeforeSending: Bool {
-        get { bool("askBeforeSending", default: false) }
-        set { d.set(newValue, forKey: "askBeforeSending") }
+        get { bool(askBeforeSendingKey, default: false) }
+        set { d.set(newValue, forKey: askBeforeSendingKey) }
+    }
+    static var ultraFree: Bool {
+        get { bool(ultraFreeKey, default: false) }
+        set { d.set(newValue, forKey: ultraFreeKey) }
     }
     static var language: String {
         get { d.string(forKey: "language") ?? systemLanguage }
@@ -235,7 +246,9 @@ enum Prefs {
 
     static var promptAdditions: String {
         var extra = ""
-        if askBeforeSending {
+        if ultraFree {
+            extra += "\n\nUltra free mode is on. Do not call confirm for ordinary work, including sending and posting. Call it only before paying or ordering, deleting data for good, or an irreversible change to an account, security or the system."
+        } else if askBeforeSending {
             extra += "\n\nThe user wants to approve every send and every post: call confirm first, even when they told you to send it."
         }
         let own = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -739,6 +752,18 @@ struct SettingsView: View {
         } header: {
             Text("What's on")
         }
+        Section("Safety") {
+            Toggle(isOn: model.binding({ Prefs.askBeforeSending }, { Prefs.askBeforeSending = $0 })) {
+                Text("Ask me before every send or post")
+                Text("Glide asks first, even when you tell it to send or post. It always asks before paying.")
+            }
+            .disabled(model.binding({ Prefs.ultraFree }, { Prefs.ultraFree = $0 }).wrappedValue)
+            Toggle(isOn: model.binding({ Prefs.ultraFree }, { Prefs.ultraFree = $0 })) {
+                Text("Ultra free mode")
+                Text("Glide asks only before paying or ordering and before deleting for good. Sending, posting, typing in code apps and opening web addresses go ahead without a question, and with hands-free on, speech Glide overhears can do these too. Links into other apps still ask, apart from Settings, Mail, Messages, Maps and the App Store. Passwords and the dangerous shell commands Glide recognises stay blocked.")
+            }
+        }
+        NeverTouchSection()
         Section("Keys") {
             LabeledContent {
                 Button(Prefs.shortcutLabel) { model.changeShortcut() }
@@ -883,12 +908,13 @@ struct SettingsView: View {
         case "claude": return "Uses Claude Code. It must be installed and signed in."
         case "antigravity": return "Uses Google's Antigravity (agy). It must be installed and signed in."
         case "custom": return "Any server that works like Claude's, such as Ollama, LM Studio or OpenRouter, including open models."
+        case "codex": return "Beta. Uses your ChatGPT plan through the Codex app. Run `codex login` and choose ChatGPT first. Codex gets only Glide's tools: its own shell, files and web search are off."
         default: return "Uses Claude if it is signed in, otherwise Antigravity." + (Providers.lastChoice.map { " Now using \($0.name)." } ?? "")
         }
     }
 
     private var onAntigravity: Bool {
-        Prefs.provider == "antigravity" || (Prefs.provider == "auto" && Providers.lastChoice == .antigravity)
+        Prefs.provider == "antigravity" || Prefs.provider == "codex" || (Prefs.provider == "auto" && Providers.lastChoice == .antigravity)
     }
 
     @ViewBuilder private var ai: some View {
@@ -898,9 +924,13 @@ struct SettingsView: View {
                 Text("Claude").tag("claude")
                 Text("Antigravity (Gemini)").tag("antigravity")
                 Text("Custom endpoint").tag("custom")
+                Text("ChatGPT plan (Codex, beta)").tag("codex")
             } label: {
                 Text("AI")
                 Text(providerNote)
+            }
+            if Prefs.provider == "codex" {
+                TextField("Model name", text: model.binding({ Prefs.codexModel }, { Prefs.codexModel = $0 }), prompt: Text("Codex's default"))
             }
             if Prefs.provider == "custom" {
                 TextField("Server address", text: model.binding({ Prefs.customURL }, { Prefs.customURL = $0 }), prompt: Text("http://localhost:11434"))
@@ -948,16 +978,11 @@ struct SettingsView: View {
             Text("Glide can")
         } footer: {
             if onAntigravity {
-                Text("With Antigravity, terminal commands, file edits and helpers are always off. With web search off, it is asked not to search but can't be fully stopped.")
+                Text(Prefs.provider == "codex"
+                    ? "With Codex, terminal commands, file edits, web search and helpers are always off."
+                    : "With Antigravity, terminal commands, file edits and helpers are always off. With web search off, it is asked not to search but can't be fully stopped.")
             }
         }
-        Section {
-            Toggle(isOn: model.binding({ Prefs.askBeforeSending }, { Prefs.askBeforeSending = $0 })) {
-                Text("Ask me before every send or post")
-                Text("Glide always asks before paying for anything.")
-            }
-        }
-        NeverTouchSection()
         Section("Always keep in mind") {
             TextEditor(text: model.binding({ Prefs.instructions }, { Prefs.instructions = $0 }))
                 .font(.system(size: 13))

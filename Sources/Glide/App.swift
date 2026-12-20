@@ -234,7 +234,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let plan = planner.snapshot, let label = plan.label, Power.saved.assistantActive(), !working else { return }
         let goal = TaskPlan.clip(plan.goal, 80)
         // A card closed by another request also answers no, so no keeps the plan; "continue" or New chat decide later.
-        guard await ui.confirm("Resume “\(goal)” (\(label.lowercased()))? Glide checks the screen first."), !working else { return }
+        guard await ui.confirm(ConfirmText.clean("Resume “\(goal)” (\(label.lowercased()))? Glide checks the screen first.")), !working else { return }
         run("Resume the unfinished plan. Check the screen first and skip any step that already took effect. Carry on.", allowInstant: false)
     }
 
@@ -397,6 +397,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// If the rest of a WAIT never comes, the agent gets what there is and can ask about it. While the user is
+    /// still talking the rest may be on its way, so the timer starts again instead of giving up.
+    @MainActor private func waitForRest(of text: String, after seconds: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.unfinished == text else { return }
+                switch WaitingRest.next(talking: SpeechActivity.shared.isTalking(), usual: self.calm.heard(text, working: self.working) == .usual) {
+                case .giveUp: return
+                case .waitAgain: self.waitForRest(of: text, after: 2)
+                case .act:
+                    self.unfinished = nil
+                    self.run("(heard hands-free) " + text)
+                }
+            }
+        }
+    }
+
     /// A bare "stop", "enough" or the like while Glide is talking, or just after the user cut it off.
     @MainActor private func stopsTalking(_ text: String) -> Bool {
         let words = EchoFilter.words(text).joined(separator: " ")
@@ -405,15 +422,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor private func heard(_ utterance: String) {
-        if dictating { return dictate(utterance) }
+        let delivered = listener.takeDelivered()
+        // The saved audio goes once what was said has been acted on; anything else keeps it in the backup a while.
+        let audio = listener.takeDeliveredAudio()
+        let acted = { [listener] in if let audio { listener?.backup.markSucceeded(audio) } }
+        if dictating {
+            acted()
+            return dictate(utterance)
+        }
         // Cutting Glide off only ends its voice: no AI check, and a running task carries on.
-        if stopsTalking(utterance) { return Speaker.shared.stop() }
+        if stopsTalking(utterance) {
+            acted()
+            return Speaker.shared.stop()
+        }
         let said = utterance.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
-        if working, hold.on, ["continue", "resume", "go on", "carry on", "keep going", "go ahead"].contains(said) { return resumeAfterYield() }
-        if let on = DoNotInterrupt.command(utterance) { return setDoNotInterrupt(on) }
+        if working, hold.on, ["continue", "resume", "go on", "carry on", "keep going", "go ahead"].contains(said) {
+            acted()
+            return resumeAfterYield()
+        }
+        if let on = DoNotInterrupt.command(utterance) {
+            acted()
+            return setDoNotInterrupt(on)
+        }
         switch calm.heard(utterance, working: working) {
-        case .stop: return stopTask(by: "voice")
-        case .turnOff: return setDoNotInterrupt(false)
+        case .stop:
+            acted()
+            return stopTask(by: "voice")
+        case .turnOff:
+            acted()
+            return setDoNotInterrupt(false)
         // An answer to Glide's own question still reaches it.
         case .ignore where !(ui.confirming && ConfirmReply(utterance) != nil):
             unfinished = nil
@@ -421,17 +458,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         default: break
         }
-        if working, !hold.on, ["pause", "pause it", "hold on", "wait a second", "wait a sec"].contains(said) { return yieldToUser(auto: false) }
+        if working, !hold.on, ["pause", "pause it", "hold on", "wait a second", "wait a sec"].contains(said) {
+            acted()
+            return yieldToUser(auto: false)
+        }
         // A bare yes or no means nothing to the gate, which would drop it.
-        if ui.confirming, ConfirmReply(utterance) != nil { return run("(heard hands-free) " + utterance) }
-        if !working, Dictation.command(utterance, dictating: false) == .start { return startDictation() }
+        if ui.confirming, ConfirmReply(utterance) != nil {
+            acted()
+            return run("(heard hands-free) " + utterance)
+        }
+        if !working, Dictation.command(utterance, dictating: false) == .start {
+            acted()
+            return startDictation()
+        }
         let text = unfinished.map { $0 + " " + utterance } ?? utterance
         unfinished = nil
         if !working, Instant.match(text)?.needsNoCheck == true {
+            acted()
+            Speaker.shared.stop()
             run("(heard hands-free) " + text)
             return
         }
         let early = earlyVerdict.take(Heard(text: text, working: working))
+        let decideBegan = ContinuousClock.now
         Task { @MainActor in
             let verdict: Verdict
             if let early {
@@ -441,26 +490,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 verdict = await gate.judge(text, working: working)
             }
             VoiceLog.add("hands-free: heard \(text.count) characters, decided \(verdict.rawValue)")
+            let decidedAt = ContinuousClock.now
+            let logTiming = { (started: Duration?) in
+                guard let delivered else { return }
+                VoiceLog.add(SpeechTiming.handsFree(delivered, decided: decideBegan.duration(to: decidedAt), verdict: verdict.rawValue,
+                                                    early: early != nil, started: started))
+            }
+            if verdict != .act { logTiming(nil) }
             // Not `listener.running`: the microphone also closes for a moment while Glide speaks.
             guard Prefs.handsFree, Power.saved.assistantActive(), !typing.busy else { return }
             // Don't interrupt may have come on while this was being judged.
             guard calm.heard(text, working: working) == .usual else { return }
+            if [.act, .next, .status, .stop, .exit].contains(verdict) { acted() }
             switch verdict {
             case .ignore: listener.gateIgnored()
-            case .act: run("(heard hands-free) " + text)
+            case .act:
+                // A new request ends what Glide was still saying about the last one.
+                Speaker.shared.stop()
+                run("(heard hands-free) " + text)
+                logTiming(decidedAt.duration(to: .now))
             case .wait:
                 unfinished = text
                 ui.flash("Go on…", seconds: 6)
-                // If the rest never comes, the agent gets what there is and can ask about it.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 9) { [weak self] in
-                    MainActor.assumeIsolated {
-                        guard let self, self.unfinished == text, !SpeechActivity.shared.isTalking(),
-                              self.calm.heard(text, working: self.working) == .usual
-                        else { return }
-                        self.unfinished = nil
-                        self.run("(heard hands-free) " + text)
-                    }
-                }
+                waitForRest(of: text, after: 9)
             case .next:
                 // The task may have ended while this was being judged.
                 guard working else { return run("(heard hands-free) " + text) }
@@ -547,7 +599,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         listener.onEchoTrouble = { [weak self] in
             guard let self else { return }
-            if Speaker.shared.speaking { self.listener.stop(keepingPending: true) }
+            if Speaker.shared.speaking { self.listener.hold() }
             self.ui.flash("Glide is hearing itself. Try headphones, or turn hands-free off.", seconds: 8)
         }
         listener.onMissed = { [weak self] _ in self?.ui.flash("I didn't catch that. Please say it again.", seconds: 4) }
@@ -564,7 +616,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Speaker.shared.onChange = { [weak self] speaking in
             guard let self else { return }
             self.listener.glideSpeaking(speaking)
-            if !speaking { self.resumeHandsFree() } else if self.listener.hearsItself { self.listener.stop(keepingPending: true) }
+            if !speaking { self.resumeHandsFree() } else if self.listener.hearsItself { self.listener.hold() }
         }
         typing.onEnd = { [weak self] in self?.resumeHandsFree() }
         // After sleep the old audio session is often dead even though nothing reported it.
@@ -627,6 +679,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             agent = Agent(desktop: desktop, server: server)
             agent.onEvent = { [weak self] event in
                 MainActor.assumeIsolated { self?.handle(event) }
+            }
+            agent.onNotice = { [weak self] text in
+                MainActor.assumeIsolated { self?.ui.notice(text, seconds: 4) }
             }
             agent.warm()
             if Prefs.handsFree, Power.saved.assistantActive() { setHandsFree(true) }
@@ -741,21 +796,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if dictating { endDictation("Dictation is off.") }
         // A request that fell through from a shortcut is already in the chat.
         if !alreadyInChat, allowInstant || !attachments.isEmpty || savedTask { ChatLog.shared.asked(text, attachments: attachments) }
-        if allowInstant, !working, let command = Instant.match(text) {
-            switch command {
-            case .open(let target), .web(let target): runNative(.open(target: target), otherwise: text)
-            default: runInstant(command, otherwise: text)
+        if allowInstant, !working {
+            let command = Instant.match(text)
+            let action = command == nil ? NativeParser.parse(text) : nil
+            RequestStart.begin(text, working: working, action: action, gate: safety)
+            if let command {
+                switch command {
+                case .open(let target), .web(let target): runNative(.open(target: target), otherwise: text)
+                default: runInstant(command, otherwise: text)
+                }
+                return
             }
-            return
+            if let action {
+                runNative(action, otherwise: text)
+                return
+            }
+            if let steps = Routines.shared.steps(for: text) {
+                replay(steps, otherwise: text)
+                return
+            }
         }
-        if allowInstant, !working, let action = NativeParser.parse(text) {
-            runNative(action, otherwise: text)
-            return
-        }
-        if allowInstant, !working, let steps = Routines.shared.steps(for: text) {
-            replay(steps, otherwise: text)
-            return
-        }
+        AutoScroller.shared.stop()
         safety.begin(request: text)
         patience.start()
         if !working {
@@ -781,9 +842,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         idleTimer?.invalidate()
         if NSApp.isActive { NSApp.deactivate() }
         ui.restore(working: false)
+        let began = Date()
         Task { @MainActor in
             do {
                 try await Instant.run(command, on: desktop)
+                logLocal(lane: "instant", began: began)
+                if case .scroll(let dy) = command { ScrollMemoryStore.shared.note(dy) } else { ScrollMemoryStore.shared.clear() }
                 ChatLog.shared.ended(.replied("Done"))
                 stopStreamWhenIdle()
             } catch {
@@ -792,14 +856,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Only finished no-model requests are logged here; one that falls through to the agent is logged by the agent.
+    private func logLocal(lane: String, began: Date) {
+        let row = MetricsBuilder.local(lane: lane, began: began, now: Date(), ok: true)
+        Task.detached(priority: .utility) { MetricsLog.append(row) }
+    }
+
+    /// Keys and clicks from a spoken command pass the same gate and confirmation card as the agent's.
+    @MainActor private func nativeSystem() -> LiveSystem {
+        LiveSystem(desktop: desktop, gate: safety, ask: { [ui] in await ui.confirm(ConfirmText.clean($0)) })
+    }
+
     /// Opens, finds or switches something through the OS in one step. If that fails, the agent takes the request.
     @MainActor private func runNative(_ action: NativeAction, otherwise text: String) {
         idleTimer?.invalidate()
         if NSApp.isActive { NSApp.deactivate() }
         ui.restore(working: false)
+        let began = Date()
         Task { @MainActor in
-            let result = await NativeExecutor(system: LiveSystem(desktop: desktop)).run(action)
+            let result = await NativeExecutor(system: nativeSystem()).run(action)
             guard result.ok else { return run(text, allowInstant: false) }
+            logLocal(lane: "native", began: began)
             if result.detail.isEmpty { ui.flash(result.message, seconds: 2.5) } else { ui.showCard(result.text) }
             ChatLog.shared.ended(.replied(result.text))
             stopStreamWhenIdle()
@@ -843,7 +920,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor private func perform(_ command: InstantCommand) async -> Bool {
         switch command {
         case .open(let target), .web(let target):
-            return await NativeExecutor(system: LiveSystem(desktop: desktop)).run(.open(target: target)).ok
+            return await NativeExecutor(system: nativeSystem()).run(.open(target: target)).ok
         default:
             do {
                 try await Instant.run(command, on: desktop)
@@ -952,7 +1029,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             MainActor.assumeIsolated {
                 guard let self, self.working, self.stopping else { return }
                 self.agent?.reset(forgetting: false)
-                self.handle(.finished("Stopped."))
+                self.handle(.stopped(byAgent: false))
             }
         }
     }
@@ -986,9 +1063,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor private func handle(_ event: AgentEvent) {
+        if FinishGuard.isStale(event, working: working, stopping: stopping) { return }
+        let agentStopped = if case .stopped(byAgent: true) = event { true } else { false }
+        let event = FinishGuard.ending(event)
         var ending = ""
         if case .finished(let text) = event {
-            Routines.shared.end(succeeded: !cancelledByUser && stuckMessage == nil && !text.hasSuffix("?"))
+            Routines.shared.end(succeeded: !cancelledByUser && !agentStopped && stuckMessage == nil && !text.hasSuffix("?"))
         } else if case .failed = event {
             Routines.shared.end(succeeded: false)
         }
@@ -1025,6 +1105,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .plan(let entries):
             if working { ChatLog.shared.planned(entries) }
             return
+        case .stopped:
+            return  // turned into a finish by `FinishGuard.ending` above
         case .retrying(let line):
             if working, !stopping {
                 ChatLog.shared.retrying(line)
@@ -1032,13 +1114,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         case .finished(let text):
+            let wasStuck = stuckMessage != nil
             let text = stuckMessage ?? text
             stuckMessage = nil
             ending = text
             ChatLog.shared.ended(.replied(text))
             pointer.hide()
             // The docked chat already shows the reply; a card on top of it would say it twice.
-            ui.finishTask(chat?.isVisible == true ? "" : text)
+            ui.finishTask(chat?.isVisible == true ? "" : text, cancelled: cancelledByUser || wasStuck || agentStopped)
             notifyIfMissed(text)
             // So the hands-free filter lets the answer to a question through.
             gate.glideSaid(text)
@@ -1333,8 +1416,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let fromChat = chatVoice?.listening == true
             listening = false
             ui.showListening("…")
+            let released = ContinuousClock.now
             Task { @MainActor in
                 let heard = await voice.finish()
+                let transcribedAt = ContinuousClock.now
                 resumeHandsFree()
                 let handled = heard.isEmpty ? false : await finishEarly(heard)
                 if heard.isEmpty {
@@ -1342,6 +1427,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     ui.flash(voice.whyNothing, seconds: voice.whyNothing.count > 40 ? 8 : 2)
                 } else if !handled {
                     run("(spoken) " + heard, attachments: fromChat ? chat?.draft.takePictures() ?? [] : [])
+                    VoiceLog.add(SpeechTiming.key(transcribed: released.duration(to: transcribedAt), submitted: transcribedAt.duration(to: .now)))
                 }
             }
         } else {
@@ -1680,5 +1766,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             settings = w
         }
         settings?.show(tab, scrollTo: section)
+    }
+}
+
+/// What a new request does before a shortcut, a spoken command or a routine runs.
+/// What happens when the wait for the rest of a WAIT request runs out.
+enum WaitingRest: Equatable {
+    case act, waitAgain, giveUp
+
+    static func next(talking: Bool, usual: Bool) -> WaitingRest {
+        guard usual else { return .giveUp }
+        return talking ? .waitAgain : .act
+    }
+}
+
+enum RequestStart {
+    /// A slow scroll would fight anything but its own commands. The gate starts fresh, as it does for the model, so a
+    /// Stop, an unused approval or grants from the request before do not carry over. A running task keeps its gate.
+    static func begin(_ text: String, working: Bool, action: NativeAction?, gate: SafetyGate, scroller: AutoScroller = .shared) {
+        if case .some(.autoScroll) = action {} else { scroller.stop() }
+        if !working { gate.begin(request: text) }
+    }
+}
+
+/// A finish that belongs to no running task: a second one after Stop's own fallback ended the task, or a late
+/// stop that would otherwise end the next task. A stop the app asked for sets `stopping`; the agent's own stops
+/// (its step limit) come tagged, since the app never asked for them.
+enum FinishGuard {
+    static func isStale(_ event: AgentEvent, working: Bool, stopping: Bool) -> Bool {
+        switch event {
+        case .finished: return !working
+        case .stopped(let byAgent): return !working || (!byAgent && !stopping)
+        default: return false
+        }
+    }
+
+    /// A stop ends the task like any other finish, with "Stopped." as its text.
+    static func ending(_ event: AgentEvent) -> AgentEvent {
+        if case .stopped = event { return .finished("Stopped.") }
+        return event
     }
 }
