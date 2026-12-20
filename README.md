@@ -76,7 +76,7 @@ Set up Glide on this Mac for me. It is an open source app that lets me control m
 4. Check that Claude Code is installed and signed in (claude auth status). Never ask me for a key or password in this chat.
 5. Walk me through the macOS permissions Glide asks for, one at a time. I will allow each one myself.
 6. macOS may say it could not verify Glide. Tell me to click Done, then open System Settings > Privacy & Security and click Open Anyway.
-7. Leave "ask before send, post, pay and delete" on.
+7. Leave Settings > General > Safety > Ultra free mode off.
 8. Finish with a test: I hold the talk key and say "Open Notes".
 ```
 
@@ -95,6 +95,9 @@ Set up Glide on this Mac for me. It is an open source app that lets me control m
 | Hold **right ⌥** and speak | Voice typing: Glide types what you say and nothing else. Double-tap to keep it on. The key can be changed |
 | Press **Esc** | Pauses Glide. Press Esc again to stop |
 | Turn on **Hands-free** (Settings > Voice) | Just talk. Glide acts when you speak to it and ignores the rest. Say "that's all Glide", or press the stop button on the "Listening" pill, to turn it off |
+| Talk while Glide is speaking | It stops and listens to you (hands-free) |
+| Say "scroll slowly", then "faster", "slower" or "stop" | Glide scrolls at reading pace |
+| Say "go to the window on the left" or "the app above Claude" | Glide brings that window to the front |
 | Open **Chat** from the menu bar | The whole conversation, spoken or typed, at the side of your screen. Pick the model at the top, add to a task while it works |
 | Turn on **Don't interrupt** (menu bar, **⌃⌥D**, or say "don't interrupt") | While a task runs, your clicks, keys and scrolls no longer pause it, and hands-free hears only "stop" and "you can be interrupted". Esc still pauses and stops, Glide still asks before sending, paying or deleting. It turns off when the task ends; the menu bar icon shows a moon while it is on |
 | Save a task (Settings > General > Saved tasks) | Give a request a name, then run it from the menu bar or say "run" and its name. Glide does it fresh each time, with the same checks as when you type it |
@@ -103,7 +106,7 @@ Things you could ask:
 
 - "Open Chrome and search for the weather in Surat"
 - "Reply to the last email saying I'll join at four"
-- "Find 25 leads for our product on LinkedIn and skip anyone already in leads.csv in my Downloads" (turn on Settings > Brain > Read and save files)
+- "Find 25 leads for our product on LinkedIn and skip anyone already in leads.csv in my Downloads" (turn on Settings > AI > Read and save files)
 
 Glide can also answer out loud when you ask by voice (Settings > Voice > Answer out loud). Add standing instructions in Settings > General > Always keep in mind, for example "my browser is Chrome". Names and Hinglish words Glide mishears go in Settings > Voice > Words to know; every speech model listens for them. While a task runs, the Mac and its display stay awake, except while Glide waits for your answer or is paused, and they can sleep again as soon as it ends.
 
@@ -125,7 +128,7 @@ flowchart LR
     D -->|"done"| E["Glide replies"]
 ```
 
-Glide sends your request, a picture of the screen and a list of what is on it to Claude through Claude Code. Claude picks the next step. Glide does it, looks again, and repeats until the task is done. Settings > Brain can also switch to Antigravity or a custom Anthropic-compatible server.
+Glide sends your request, a picture of the screen and a list of what is on it to Claude through Claude Code. Claude picks the next step. Glide does it, looks again, and repeats until the task is done. Settings can also switch to Antigravity, your ChatGPT plan through the Codex CLI (beta) or a custom Anthropic-compatible server.
 
 ## Permissions
 
@@ -142,22 +145,23 @@ On first launch Glide opens Settings > Permissions, which also shows whether Cla
 
 On a new install:
 
-- **Off:** running terminal commands and editing files (Settings > Brain).
+- **Off:** running terminal commands and editing files (Settings > AI).
 - **Off:** learning from your tasks and letting Glide change its own code (Settings > Learning).
 - **On:** web search and helper agents.
 
-Glide is instructed to ask before it pays for anything.
+**Questions before risky steps.** Glide asks before it pays or orders. It sends, posts or deletes without asking only when your typed or push-to-talk request says so; speech heard hands-free never permits it. Turn on **Ask me before every send or post** (Settings > General > Safety) to be asked every time. **Ultra free mode**, off by default, asks only before paying or ordering and deleting for good, so overheard hands-free speech can then send and post. Typing into password fields and the dangerous shell commands Glide recognises are always refused.
 
 **Apps Glide must never touch** (Settings > General > Safety): Glide checks this list before every step and before it reads anything. It will not click, type, scroll or open anything in these apps, it does not read their window titles or element lists, and their windows are left out of the screen pictures it takes, the area you mark and the pointer ring, so the AI never sees them. Screen pictures come from ScreenCaptureKit with these apps excluded; if one comes on screen after capture started, capture restarts without it, and if it cannot be left out no picture is taken. If one is in front, every step that would land in it is refused. Voice typing still types what you say into them. With terminal commands turned on, the AI is told to leave them alone but a command cannot be checked the same way.
 
 ## What leaves your Mac
 
-- **Your requests and pictures of your screen** go to Anthropic through Claude Code while Glide works on a task. So does anything its tools read for that task, including files if you turned that on.
+- **Your requests and pictures of your screen** go to the AI you picked (by default Anthropic, through Claude Code; otherwise Google, OpenAI or your server) while Glide works on a task. So does anything its tools read for that task, including files if you turned that on.
 - **Pictures you add to a message** (attached, pasted, dropped, or an area you mark on screen) are sent with it, shrunk to at most 1568 pixels on the long side, to whichever AI you picked: Anthropic, Antigravity (Google) or your custom server. A marked area is a picture of that part of your screen, with Glide's own windows left out. When you begin speaking a request with words like "this" or "here", the frame also gets a ring where your pointer was, and the AI is told its position.
 - **A list of what is on screen in the app in front**: the names, roles and positions of its buttons, fields, links and text, and the values in its fields, read through Accessibility, plus text read from the screen picture when an app lists little. It goes with the pictures above and can include text that never shows in a picture, such as a field's full contents. Password fields are listed without their contents. `defaults write dev.glide.app elementControl -bool false` turns this off.
 - **Web searches and page fetches** happen if "Search the web" is on.
 - **Push-to-talk audio** is turned into text on your Mac when macOS supports that for your language. When it does not, the audio is sent to Apple. Settings > Voice says which applies.
-- **Hands-free** only starts if your language can be recognised on your Mac. Every phrase it hears, including ones not meant for Glide, is sent to Claude as text so it can decide whether you were talking to it.
+- **Hands-free** only starts if your language can be recognised on your Mac. Every phrase it hears, including ones not meant for Glide, is sent to the AI you picked as text so it can decide whether you were talking to it.
+- **Updates and downloads:** update checks and the installer contact GitHub. Speech and voice models you choose to download come from their publishers.
 - **Learning from your tasks**, if you turn it on, sends the activity log and current lessons to Claude once a day. If "Let it fix its own code" is also on, Claude is given a copy of this project to work on a fix.
 
 ## Where data is stored
@@ -176,6 +180,8 @@ Everything Glide keeps itself is in `~/.glide`:
 | `mcp-*.json`, `busy` | Temporary files used while Glide runs |
 | `reports/` | Problem reports, written when Glide freezes or crashes, or from the menu's Report a problem. App stacks, the voice log, macOS crash reports and audio and display device names. Nothing is sent by itself |
 
+Recordings of what you say are in `~/Library/Application Support/Glide/audio-backup`, so nothing is lost if it is not understood. Audio that was understood is deleted right away (or after the time set in Settings); audio that was not is kept for 24 hours. The folder is capped at 200 MB. The same Application Support folder holds downloaded models and the previous version, and logs are in `~/Library/Logs/Glide`.
+
 Your settings are in the macOS defaults domain `dev.glide.app`.
 
 ## Deleting it
@@ -184,7 +190,7 @@ Your settings are in the macOS defaults domain `dev.glide.app`.
 - Everything: quit Glide, then
 
 ```sh
-rm -rf ~/.glide /Applications/Glide.app
+rm -rf ~/.glide ~/Library/Application\ Support/Glide ~/Library/Logs/Glide /Applications/Glide.app
 defaults delete dev.glide.app
 ```
 
