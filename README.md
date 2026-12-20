@@ -122,13 +122,23 @@ These are in **Settings > General > Safety** and **Settings > AI**.
 ## How it works
 
 ```mermaid
-flowchart LR
-    A["You ask"] --> B["Glide looks at<br/>your screen"]
-    B --> C["The AI picks<br/>the next step"]
-    C --> D["Glide clicks<br/>and types"]
-    D -->|not done| B
-    D -->|done| E["Glide replies"]
+flowchart TD
+    A(["You ask by voice or text"]) --> S{"Simple command?<br/>open, scroll, press a key"}
+    S -->|yes| F["Glide does it at once<br/>no AI, no screenshot"]
+    S -->|no| B["Glide sends your request<br/>and the current screen to the AI"]
+    B --> C["The AI picks the next step"]
+    C --> R{"Needs your yes?<br/>send, post, pay, delete"}
+    R -->|no| D["Glide clicks and types"]
+    R -->|yes| Q["Glide asks you"]
+    Q -->|you agree| D
+    Q -->|you say no| C
+    D --> G["The AI checks what changed"]
+    G -->|more to do| C
+    G -->|finished| E(["Glide replies"])
+    F --> E
 ```
+
+With hands-free on, the AI first decides whether your words were meant for Glide. A few harmless commands, such as scrolling, skip that check. Tasks Glide has done the same way before can also run without the AI.
 
 Glide uses Claude through Claude Code by default. **Settings > AI** can switch to Antigravity, your ChatGPT plan through Codex (beta) or a custom Anthropic-compatible server.
 
