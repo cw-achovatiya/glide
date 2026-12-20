@@ -319,6 +319,7 @@ final class Listener {
     private(set) var voiceProcessing = false
     /// Echo cancellation would not start, or left the microphone silent; not tried again until the next launch.
     private var voiceProcessingFailed = false
+    private var wordless = WordlessStreak()
 
     private final class Feed {
         private let lock = NSLock()
@@ -677,8 +678,10 @@ final class Listener {
             throw GlideError("No microphone found. Plug one in, or pick one in System Settings > Sound > Input.")
         }
         let feed = self.feed, audio = self.audio, recorder = self.recorder
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            guard buffer.frameLength > 0 else { return }
+        let echoCancelled = voiceProcessing
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { tapped, _ in
+            guard tapped.frameLength > 0,
+                  let buffer = echoCancelled ? SpeechAudio.firstChannel(of: tapped) : tapped else { return }
             feed.append(buffer)
             audio.append(buffer)
             recorder.append(buffer, level: AudioLevel.report(buffer))
@@ -975,6 +978,7 @@ final class Listener {
             }
             guard let self, self.session == session else { return }
             self.handedOver += 1
+            self.wordless.heard()
             self.delivered = SpeechTiming.Delivered(waited: waited, transcribed: began.duration(to: .now))
             self.deliveredAudio = url
             self.onUtterance?(final)
@@ -1093,6 +1097,12 @@ final class Listener {
             guard let self, self.session == session else { return }
             guard !text.isEmpty else {
                 backup.markFailed(url)
+                // Audible to the level meter but not to any recogniser: on some Mac, echo cancellation may be why.
+                if self.running, self.voiceProcessing, self.wordless.missed() {
+                    self.voiceProcessingFailed = true
+                    VoiceLog.add("hands-free: speech keeps coming back with no words, turning echo cancellation off")
+                    self.restartEngine("no words with echo cancellation")
+                }
                 // A noisy room must not keep saying so: once per stretch of listening.
                 guard !self.missedShown else { return }
                 self.missedShown = true
@@ -1106,6 +1116,7 @@ final class Listener {
             }
             self.delivered = nil
             self.deliveredAudio = url
+            self.wordless.heard()
             self.onUtterance?(text)
         }
     }
@@ -1160,6 +1171,18 @@ final class Handover {
         }
         return step.done
     }
+}
+
+/// Utterances in a row that had sound but no words, which is what a broken audio path looks like.
+struct WordlessStreak {
+    private var count = 0
+
+    mutating func missed() -> Bool {
+        count += 1
+        return count >= 3
+    }
+
+    mutating func heard() { count = 0 }
 }
 
 /// The recogniser also gives up with an error after a stretch of silence, so only errors that keep

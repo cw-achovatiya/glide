@@ -86,6 +86,9 @@ paint() {
 out() { if [ "$json" = 1 ]; then printf '%s\n' "$*" >&2; else printf '%s\n' "$*"; fi; }
 say() { [ "$quiet" = 1 ] || out "$*"; }
 
+# Progress lines for a person watching; scripts and logs get only results.
+step() { if [ -t 2 ] && { [ "$json" = 1 ] || [ -t 1 ]; }; then say "$*"; fi; }
+
 log() {
   [ -n "$logfile" ] || return 0
   printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >>"$logfile" 2>/dev/null || true
@@ -94,7 +97,7 @@ log() {
 start_log() {
   logfile=$HOME/Library/Logs/Glide/install.log
   if ! mkdir -p "$HOME/Library/Logs/Glide" 2>/dev/null; then logfile=; return 0; fi
-  size=$(wc -c <"$logfile" 2>/dev/null || echo 0)
+  size=$(wc -c 2>/dev/null <"$logfile" || echo 0)
   if [ "${size:-0}" -gt 1048576 ]; then
     tail -c 524288 "$logfile" >"$logfile.tmp" 2>/dev/null && mv "$logfile.tmp" "$logfile" 2>/dev/null || true
   fi
@@ -271,7 +274,7 @@ duplicate() {
 
 get() {
   # shellcheck disable=SC2086
-  curl --fail --silent --show-error --location $proto --retry 3 --retry-all-errors \
+  curl --fail "${3:---silent}" --show-error --location $proto --retry 3 --retry-all-errors \
     --connect-timeout 15 --max-time 600 "$1" --output "$2"
 }
 
@@ -356,7 +359,23 @@ quit_app() {
 }
 
 relaunch() {
-  if [ "$launch" = 1 ] && [ "$test_mode" = 0 ]; then open "$1" || true; fi
+  if [ "$launch" = 1 ] && [ "$test_mode" = 0 ]; then step "Opening Glide..."; open "$1" || true; fi
+}
+
+# Glide needs Claude Code to answer, so a missing or signed-out one is said now, not at the first request.
+next_steps() {
+  [ "$test_mode" = 0 ] || return 0
+  claude=
+  # The same places the app looks in.
+  for c in "$HOME/.local/bin/claude" /opt/homebrew/bin/claude /usr/local/bin/claude "$HOME/.claude/local/claude"; do
+    if [ -x "$c" ]; then claude=$c; break; fi
+  done
+  if [ -z "$claude" ]; then
+    say "One more step: install Claude Code (https://claude.com/claude-code) and sign in. Glide cannot answer without it."
+  elif ! "$claude" auth status </dev/null >/dev/null 2>&1; then
+    say "One more step: sign in to Claude Code with: claude auth login"
+  fi
+  say "In Glide, allow each item under Settings > Permissions."
 }
 
 # Release title and the first 10 lines of its notes, as plain text.
@@ -579,6 +598,7 @@ main() {
   elif [ -n "$policy_pin" ]; then
     tag=v$policy_pin policy_used=1
   else
+    step "Checking for the newest version..."
     resolve_latest || die 3 "GitHub did not answer." "Check your connection and try again in a minute."
   fi
   latest=${tag#v}
@@ -638,6 +658,7 @@ EOF
         ;;
     esac
   fi
+  step "Getting release details..."
   show_notes
 
   get "$base/SHA256SUMS.txt" "$work/SHA256SUMS.txt" || die 3 "the release $tag could not be downloaded." "Check your connection, and the version with --list."
@@ -655,6 +676,7 @@ EOF
     *-"$processor".zip) ;;
     *) die 5 "this release does not run on this Mac's processor." "Ask the project for a build for your Mac." ;;
   esac
+  step "Checking the release's signature..."
   verify_signature
 
   # shellcheck disable=SC2086
@@ -667,10 +689,13 @@ EOF
   fi
 
   say "Downloading $zip"
-  get "$base/$zip" "$work/$zip" || die 3 "the release could not be downloaded." "Check your connection and try again."
+  meter=--silent
+  if [ "$quiet" = 0 ] && [ -t 2 ]; then meter=--progress-bar; fi
+  get "$base/$zip" "$work/$zip" "$meter" || die 3 "the release could not be downloaded." "Check your connection and try again."
   (cd "$work" && head -n 1 SHA256SUMS.txt | shasum -a 256 -c - >/dev/null 2>&1) || die 4 "the download does not match its checksum. Nothing was installed." "Try again; if it keeps happening, report it."
   sha=$(awk 'NR == 1 { print $1 }' "$work/SHA256SUMS.txt")
   say "Installed: ${current:-none}. Target: $latest. SHA-256 verified: $sha"
+  say "Unpacking and installing..."
   ditto -x -k "$work/$zip" "$work/unzipped"
   [ -d "$work/unzipped/Glide.app" ] || die 4 "the download does not contain Glide.app." "Report it to the project."
   if [ "$test_mode" = 0 ]; then
@@ -692,6 +717,7 @@ EOF
   elif [ "$was_running" = 1 ]; then relaunch "$app"
   fi
   if [ "$quiet" = 1 ] || [ ! -t 2 ]; then out "Glide $latest is installed in $apps"; else paint 32 "Glide $latest is installed in $apps"; fi
+  next_steps
 }
 
 main "$@"

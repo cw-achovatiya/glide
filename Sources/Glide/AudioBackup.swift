@@ -174,8 +174,7 @@ final class AudioBackup: @unchecked Sendable {
 
     private func write(_ buffer: AVAudioPCMBuffer) {
         if converter?.inputFormat != buffer.format {
-            converter = AVAudioConverter(from: buffer.format, to: SpeechAudio.format)
-            converter?.downmix = true
+            converter = SpeechAudio.converter(from: buffer.format)
         }
         guard let converter, let out = SpeechAudio.convert(buffer, with: converter), out.frameLength > 0 else { return }
         if file == nil { create() }

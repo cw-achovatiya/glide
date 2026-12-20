@@ -20,9 +20,7 @@ final class SpeechAudio {
     func append(_ buffer: AVAudioPCMBuffer) {
         lock.withLock {
             if converter?.inputFormat != buffer.format {
-                converter = AVAudioConverter(from: buffer.format, to: Self.format)
-                // Without this a multi-channel microphone is cut to its first channel, which may be the silent one.
-                converter?.downmix = true
+                converter = Self.converter(from: buffer.format)
             }
             guard let converter, let out = Self.convert(buffer, with: converter), let data = out.floatChannelData?[0] else { return }
             samples.append(contentsOf: UnsafeBufferPointer(start: data, count: Int(out.frameLength)))
@@ -63,6 +61,28 @@ final class SpeechAudio {
         if let out = Self.drain(converter), let data = out.floatChannelData?[0] {
             samples.append(contentsOf: UnsafeBufferPointer(start: data, count: Int(out.frameLength)))
         }
+    }
+
+    static func converter(from: AVAudioFormat) -> AVAudioConverter? {
+        let converter = AVAudioConverter(from: from, to: format)
+        // Stereo is mixed, or a silent left channel loses the voice. With more channels, mixing gives pure
+        // silence, so the first one is taken.
+        if from.channelCount == 2 { converter?.downmix = true }
+        if from.channelCount > 2 { converter?.channelMap = [0] }
+        return converter
+    }
+
+    /// The first channel alone. Echo cancellation gives several, which the recognisers hear as silence.
+    static func firstChannel(of buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard let from = buffer.floatChannelData,
+              let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: buffer.format.sampleRate,
+                                       channels: 1, interleaved: false),
+              let out = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: buffer.frameLength),
+              let to = out.floatChannelData else { return nil }
+        out.frameLength = buffer.frameLength
+        let step = buffer.stride
+        for i in 0..<Int(buffer.frameLength) { to[0][i] = from[0][i * step] }
+        return out
     }
 
     /// One microphone buffer as 16 kHz mono, through a converter made for its format.
