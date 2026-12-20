@@ -22,11 +22,16 @@ policy_system='/Library/Application Support/Glide'
 # Base64 Ed25519 public key (the contents of updates.pub). Empty until the first signed release exists.
 update_key=O53JWh9LOGWcUAPBlDiHQMAI63BPlTFepi1oWS4cS2w=
 
+# A second copy of the newest zip, tried first because GitHub's download server is very slow on some networks.
+# What it serves must match the signed checksum, like GitHub's.
+mirror=https://pub-6e258892b0a846c29ebe7f519738e16c.r2.dev
+
 test_mode=0
 case ${GLIDE_API_BASE:-} in
   http://127.0.0.1:*)
     api=$GLIDE_API_BASE
     downloads=$GLIDE_API_BASE/download
+    mirror=${GLIDE_MIRROR:-}
     proto='--proto =http,https --proto-redir =http,https'
     if [ "${GLIDE_INSTALL_TEST:-}" = 1 ]; then
       test_mode=1
@@ -275,7 +280,17 @@ duplicate() {
 get() {
   # shellcheck disable=SC2086
   curl --fail "${3:---silent}" --show-error --location $proto --retry 3 --retry-all-errors \
-    --connect-timeout 15 --max-time 600 "$1" --output "$2"
+    --connect-timeout 15 --speed-limit 1000 --speed-time 60 --max-time 3600 "$1" --output "$2"
+}
+
+matches_checksum() { (cd "$work" && head -n 1 SHA256SUMS.txt | shasum -a 256 -c - >/dev/null 2>&1); }
+
+# The mirror's copy of $zip, if it has a good one. No retries: GitHub is the fallback.
+from_mirror() {
+  [ -n "$mirror" ] || return 1
+  # shellcheck disable=SC2086
+  curl --fail "$1" --location $proto --connect-timeout 10 --speed-limit 1000 --speed-time 20 --max-time 3600 \
+    "$mirror/$zip" --output "$work/$zip" && matches_checksum
 }
 
 # Sets $tag to the newest release's tag. The API first; when GitHub's rate limit is hit, the redirect of /releases/latest.
@@ -691,8 +706,11 @@ EOF
   say "Downloading $zip"
   meter=--silent
   if [ "$quiet" = 0 ] && [ -t 2 ]; then meter=--progress-bar; fi
-  get "$base/$zip" "$work/$zip" "$meter" || die 3 "the release could not be downloaded." "Check your connection and try again."
-  (cd "$work" && head -n 1 SHA256SUMS.txt | shasum -a 256 -c - >/dev/null 2>&1) || die 4 "the download does not match its checksum. Nothing was installed." "Try again; if it keeps happening, report it."
+  if ! from_mirror "$meter"; then
+    [ -z "$mirror" ] || step "Downloading from GitHub instead..."
+    get "$base/$zip" "$work/$zip" "$meter" || die 3 "the release could not be downloaded." "Check your connection and try again."
+    matches_checksum || die 4 "the download does not match its checksum. Nothing was installed." "Try again; if it keeps happening, report it."
+  fi
   sha=$(awk 'NR == 1 { print $1 }' "$work/SHA256SUMS.txt")
   say "Installed: ${current:-none}. Target: $latest. SHA-256 verified: $sha"
   say "Unpacking and installing..."

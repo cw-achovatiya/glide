@@ -16,6 +16,15 @@ gh release create "v$(cat VERSION).$(git rev-list --count HEAD)" dist/* --target
 
 Upload `SHA256SUMS.txt.sig` with the rest: the updater refuses a release without it. The Release workflow in GitHub Actions does the same when started by hand.
 
+Then copy the zip to the mirror the installer tries first, since GitHub's download server is very slow on some networks. This needs `npx wrangler login` with access to the company Cloudflare account:
+
+```sh
+zip=$(awk 'NR == 1 { print $2 }' dist/SHA256SUMS.txt)
+npx wrangler r2 object put "glide-downloads/$zip" --file "dist/$zip" --content-type application/zip --remote
+```
+
+Until then, installs of the new version download from GitHub. In-app updates always do.
+
 To keep the newest zip in `~/Glide-latest` on your Mac (needs `gh` signed in), run `./scripts/fetch-latest.sh --schedule` once.
 
 ## The update key

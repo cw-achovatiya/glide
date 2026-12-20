@@ -159,6 +159,26 @@ ok "old app intact" "$(version_in "$D")" 2.0.9
 ok "no leftovers" "$(ls -A "$D")" Glide.app
 printf '%s\n' "$good" >"$sums"
 
+echo "mirror"
+zipname=$(awk '{print $2}' "$sums")
+fake=$T/srv/repos/cw-achovatiya/glide/mirror
+mkdir -p "$fake" && cp "$(dirname "$sums")/$zipname" "$fake/"
+mv "$(dirname "$sums")/$zipname" "$T/held.zip"
+rm -rf "$D"; place "$D" 2.0.9
+GLIDE_MIRROR=$api/mirror; export GLIDE_MIRROR
+run --dir "$D" --no-launch
+ok "installs from the mirror alone" "$(version_in "$D")" 2.0.10
+mv "$T/held.zip" "$(dirname "$sums")/$zipname"
+echo wrong >"$fake/$zipname"
+rm -rf "$D"; place "$D" 2.0.9
+run --dir "$D" --no-launch
+ok "a bad mirror copy falls back" "$(version_in "$D")" 2.0.10
+rm -rf "$fake"
+rm -rf "$D"; place "$D" 2.0.9
+run --dir "$D" --no-launch
+ok "a missing mirror copy falls back" "$(version_in "$D")" 2.0.10
+unset GLIDE_MIRROR
+
 echo "interrupted copy"
 printf '#!/bin/sh\ncase "${*}" in *.new) echo partial >&2; exit 1 ;; esac\nexec /usr/bin/ditto "$@"\n' >"$T/shim/ditto"
 chmod +x "$T/shim/ditto"
