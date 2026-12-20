@@ -4,7 +4,7 @@ on:
   # Releases are paused while more changes land; run it by hand when one is wanted.
   workflow_dispatch:
 
-# Releases go to this private repository; only the publishing job may write.
+# Releases go to this repository; only the publishing job may write.
 permissions:
   contents: read
 
@@ -54,6 +54,7 @@ jobs:
           test -f updates.pub || { echo "updates.pub is missing, so the app could not check updates." >&2; exit 1; }
           GLIDE_PACKAGE="$PWD/dist" ./build.sh
       # The updater installs only what this signature vouches for, so a release is never published unsigned.
+      # UPDATE_SIGNING_KEY holds the text of ~/.glide-release/updates.key; locally, scripts/sign-release.sh does the same.
       - name: Sign
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
@@ -67,5 +68,5 @@ jobs:
         run: |
           cp scripts/install.sh dist/install.sh
           gh release create "v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Glide $VERSION" \
-            --notes "macOS 14 or later, with Claude Code installed and signed in. The repository is private: downloading needs a GitHub account with access. Install from Terminal with gh signed in: gh release download --repo $GITHUB_REPOSITORY --pattern install.sh --output - | sh
-          Or unzip it yourself: Glide is not notarised by Apple, so open it, click Done, then use System Settings > Privacy & Security > Open Anyway. SHA256SUMS.txt holds the checksums, SHA256SUMS.txt.sig their signature. Once installed, Glide updates itself when gh is signed in or a GitHub token is saved in Settings > General."
+            --notes "macOS 14 or later on Apple Silicon, with Claude Code installed and signed in. Install or update from Terminal: curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/work/scripts/install.sh | sh
+          Or unzip it yourself: Glide is not notarised by Apple, so open it, click Done, then use System Settings > Privacy & Security > Open Anyway. SHA256SUMS.txt holds the checksums, SHA256SUMS.txt.sig their signature. Once installed, Glide updates itself when Settings > General > Update automatically is on."

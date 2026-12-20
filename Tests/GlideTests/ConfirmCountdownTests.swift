@@ -101,9 +101,8 @@ struct PillAndMenuTextTests {
         #expect(MenuPanel.onNote(ultraFree: false) == nil)
     }
 
-    @Test func theUpdateRowShowsOnlyWhenAVersionWaitsOrAccessIsNeeded() {
+    @Test func theUpdateRowShowsOnlyWhenAVersionWaits() {
         #expect(MenuPanel.updateRow(.ready("1.2.3"))?.title.contains("1.2.3") == true)
-        #expect(MenuPanel.updateRow(.needsAccess) != nil && MenuPanel.updateRow(.denied) != nil)
         for quiet in [Updater.State.waiting, .checking, .upToDate, .failed] { #expect(MenuPanel.updateRow(quiet) == nil) }
     }
 

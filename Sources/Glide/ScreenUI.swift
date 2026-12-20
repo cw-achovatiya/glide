@@ -17,8 +17,9 @@ enum Look {
 /// Dark tint over the window's blur plus a 1px inner hairline, shared by every panel.
 private struct Chrome: ViewModifier {
     let radius: CGFloat
+    let style: RoundedCornerStyle
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: radius, style: style)
         let solid = Look.reduceTransparency
         content
             .background(shape.fill(Color(red: 0.07, green: 0.08, blue: 0.09).opacity(solid ? 0.96 : 0.28)))
@@ -29,7 +30,8 @@ private struct Chrome: ViewModifier {
 }
 
 extension View {
-    func glideChrome(radius: CGFloat) -> some View { modifier(Chrome(radius: radius)) }
+    /// The bar passes `.circular`: the window's own clip, blur and shadow are true circular arcs, and a squircle would not meet them at the ends.
+    func glideChrome(radius: CGFloat, style: RoundedCornerStyle = .continuous) -> some View { modifier(Chrome(radius: radius, style: style)) }
 }
 
 /// Glide's mark: a small glowing teal orb.
@@ -183,10 +185,32 @@ final class PillModel: ObservableObject {
     var onSkipSpeech: (() -> Void)?
     var onStopSpeech: (() -> Void)?
     var onResetPosition: (() -> Void)?
+    var onTurnOffHandsFree: (() -> Void)?
+    /// Hands-free is on; the resting capsule shows its stop button only then.
+    @Published var handsFree = false
+
+    /// The round stop button sits on the idle hands-free capsule only: not while talking, working, asking or flashing.
+    static func showsHandsFreeStop(mode: PillMode, handsFree: Bool) -> Bool { mode == .resting && handsFree }
+
+    /// A click on the stop button, and the moment it was made: the double-click that may follow must not reset the bar's place.
+    private(set) var stopTappedAt = Date.distantPast
+    static let stopDoubleClickGap: TimeInterval = 0.5
+
+    func turnOffHandsFree(now: Date = Date()) {
+        guard handsFree else { return }
+        handsFree = false
+        stopTappedAt = now
+        onTurnOffHandsFree?()
+    }
+
+    func mayResetPosition(now: Date = Date()) -> Bool {
+        now.timeIntervalSince(stopTappedAt) > Self.stopDoubleClickGap
+    }
 
     static let height: CGFloat = 52
     static let width: CGFloat = 500
-    static let restingSize = NSSize(width: 112, height: 28)
+    /// Room for the waveform, the word and the 24 pt stop slot, kept even after the button goes so nothing moves while the capsule hides.
+    static let restingSize = NSSize(width: 140, height: 28)
     static let dictatingHeight: CGFloat = 34
     /// Where the text (and the input field) starts inside the pill.
     static let textX: CGFloat = 64
@@ -239,8 +263,15 @@ struct PillView: View {
             } else if resting {
                 HStack(spacing: 8) {
                     Waveform(bars: 5, running: model.running).frame(width: 22, height: 14)
-                    Text("Listening").font(.system(size: 11.5, weight: .medium)).foregroundStyle(Look.muted)
+                    Text("Listening").font(.system(size: 11.5, weight: .medium)).foregroundStyle(Look.muted).lineLimit(1)
+                    let stop = PillModel.showsHandsFreeStop(mode: model.mode, handsFree: model.handsFree)
+                    HandsFreeStopButton { model.turnOffHandsFree() }
+                        .opacity(stop ? 1 : 0)
+                        .allowsHitTesting(stop)
+                        .accessibilityHidden(!stop)
                 }
+                .padding(.leading, 14)
+                .padding(.trailing, 2)
                 .transition(.opacity)
             } else {
                 HStack(spacing: 0) {
@@ -288,7 +319,7 @@ struct PillView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .glideChrome(radius: (resting ? PillModel.restingSize.height : model.mode == .dictating ? PillModel.dictatingHeight : PillModel.height) / 2)
+        .glideChrome(radius: (resting ? PillModel.restingSize.height : model.mode == .dictating ? PillModel.dictatingHeight : PillModel.height) / 2, style: .circular)
         .animation(Look.reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.34, dampingFraction: 0.86), value: model.mode)
         .animation(Look.reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.85), value: model.busy)
         .animation(Look.reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.7), value: model.done)
@@ -343,6 +374,33 @@ private struct PillButton: View {
         .help(help)
         .accessibilityLabel(title)
         .accessibilityHint(key.isEmpty ? help : "Or press \(key)")
+    }
+}
+
+/// The round stop button on the hands-free capsule: one click turns hands-free off.
+private struct HandsFreeStopButton: View {
+    let action: () -> Void
+    @StateObject private var hover = HoverState()
+    static let label = "Turn off hands-free"
+
+    var body: some View {
+        Button(action: action) {
+            RoundedRectangle(cornerRadius: 2, style: .continuous).fill(Look.ink)
+                .frame(width: 7, height: 7)
+                .frame(width: 18, height: 18)
+                .background(Circle().fill(Color.white.opacity(hover.on ? 0.22 : 0.13)))
+                .overlay(Circle().strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.press)
+        .onHover { inside in
+            guard inside != hover.on else { return }
+            hover.on = inside
+            (inside ? NSCursor.pointingHand : NSCursor.arrow).set()
+        }
+        .help(Self.label)
+        .accessibilityLabel(Self.label)
     }
 }
 
@@ -705,9 +763,13 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     /// While paused, steps from the agent must not replace the Resume bar.
     private(set) var isPaused = false
     /// Hands-free listening: when nothing else shows, a small "Listening" capsule rests at the bottom.
+    var onTurnOffHandsFree: (() -> Void)? {
+        didSet { model.onTurnOffHandsFree = { [weak self] in self?.onTurnOffHandsFree?() } }
+    }
     var handsFree = false {
         didSet {
             guard handsFree != oldValue else { return }
+            model.handsFree = handsFree
             if handsFree, !pill.isVisible || pillHiding { showResting() }
             if !handsFree, model.mode == .resting { hide() }
         }
@@ -783,7 +845,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     /// Pill content: SwiftUI visuals with the AppKit input field laid over the text slot.
     static func buildPill(into glass: NSView, model: PillModel, field: NSTextField) {
         let host = DragHost(rootView: PillView(model: model))
-        host.onDoubleClick = { model.onResetPosition?() }
+        host.onDoubleClick = { if model.mayResetPosition() { model.onResetPosition?() } }
         fill(glass, with: host)
         field.font = .systemFont(ofSize: 15)
         field.textColor = NSColor.white.withAlphaComponent(0.92)
@@ -925,6 +987,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         guard pill.isVisible, !pillHiding else { return }
         generation += 1
         pillHiding = true
+        pill.ignoresMouseEvents = true
         let mine = generation
         fadeOut(pill, shrink: true) { [weak self] in
             guard let self, self.generation == mine else { return }

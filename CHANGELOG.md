@@ -8,7 +8,7 @@ Next version: 2.0.
 
 ### Changed
 
-- Releases are built, signed and published to this private repository by a workflow run by hand, with a SHA-256 checksum. Downloading and updating need a GitHub account with access: Glide reads releases as your gh sign-in, or with a token pasted once in Settings, kept in the Keychain.
+- Releases are built and published to this public repository with a SHA-256 checksum and a signature. Downloading and updating need no GitHub account.
 - The app carries the licences of the open source code it uses.
 - The README is rewritten, with screenshots and a diagram.
 - Complex mode is gone: every task gets its progress updates and can be guided as it works. File access is its own setting, kept on for anyone who used Complex mode.
@@ -22,6 +22,9 @@ Next version: 2.0.
 
 ### Added
 
+- A stop button on the "Listening" pill turns hands-free off in one click.
+- The repository is public, so installing needs no GitHub account: `curl -fsSL https://raw.githubusercontent.com/cw-achovatiya/glide/work/scripts/install.sh | sh` installs, updates when a newer release exists, and leaves a current install alone. It also has `--check`, `--list`, `--rollback`, `--json`, `--uninstall`, a version pin or auto-update-off policy file, an install log, and cleanup of leftovers from an interrupted run.
+- Glide updates itself without a GitHub login: signed checksums, one previous copy kept with automatic rollback if the new version does not start, a policy file that can pin a version or turn updates off, a log, and a confirmation before a new major version.
 - MIT licence.
 - `scripts/install.sh`, a one-line installer, and correct steps for opening a downloaded copy.
 - Contributing, security, support and conduct guides, issue and pull request templates, and tests on pull requests.

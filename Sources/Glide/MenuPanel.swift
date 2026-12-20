@@ -272,12 +272,11 @@ struct MenuPanel: View {
     /// Said when Glide is on: only Ultra free mode, which takes most questions away, is worth a reminder.
     static func onNote(ultraFree: Bool) -> String? { ultraFree ? ultraNote : nil }
 
-    /// The menu's update row: only when a new version waits or updates cannot be fetched; nothing otherwise.
+    /// The menu's update row: only when a new version waits; nothing otherwise.
     static func updateRow(_ state: Updater.State) -> (title: String, detail: String)? {
         switch state {
         case let .ready(version): return ("Update \(version) is ready", "Installs when you are idle")
-        case .needsAccess: return ("Updates need a sign-in", "Sign in to GitHub in Settings")
-        case .denied: return ("GitHub refused the update", "Check your access in Settings")
+        case let .confirm(version): return ("Update \(version) is ready", "Install it in Settings")
         default: return nil
         }
     }

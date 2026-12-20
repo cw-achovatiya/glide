@@ -24,23 +24,40 @@ Glide is a menu bar app for macOS that does things on your Mac when you ask. Hol
 
 ## Download
 
-New releases are paused for now while more changes land. They are published on this repository's [Releases page](https://github.com/cw-achovatiya/glide/releases).
+Releases are published on this repository's [Releases page](https://github.com/cw-achovatiya/glide/releases).
 
-The repository is private. Downloading and updating need a GitHub account that has access to it.
-
-With GitHub's [gh](https://cli.github.com) tool installed and signed in (`gh auth login`), open **Terminal**, paste this line and press Return:
+No GitHub account is needed. Open **Terminal**, paste this line and press Return:
 
 ```sh
-gh release download --repo cw-achovatiya/glide --pattern install.sh --output - | sh
+curl -fsSL https://raw.githubusercontent.com/cw-achovatiya/glide/work/scripts/install.sh | sh
 ```
 
-It downloads the latest release, checks it against its checksum, puts Glide in Applications and opens it. Without gh, the script also takes a token in `GH_TOKEN`. After that Glide updates itself: it installs a new version only if it carries the project's signature, and reopens while you are not using it. It reads releases as your gh sign-in, or, without gh, with a GitHub token you paste once in Settings > General > About, where the switch is too. Then install [Claude Code](https://claude.com/claude-code) and sign in, if you have not already.
+It installs the latest release, checks it against its checksum, and opens Glide. Run it again any time: it does nothing if you are up to date, updates an older copy (quitting Glide first and reopening it after), and leaves a newer development build alone. Add options after `sh -s --`, for example `... | sh -s -- --check`:
+
+| Option | What it does |
+|---|---|
+| `--check` | Shows installed and latest version, leftovers and a second copy; changes nothing. Exit 0 current, 10 update available, 11 not installed |
+| `--list` | The latest 10 releases, marking the installed and the latest one |
+| `--version X.Y.Z` | Installs that release. A downgrade also needs `--force` |
+| `--force` | Reinstalls even if the version is the same or newer, and ignores a policy file |
+| `--rollback` | Goes back to the copy kept from before the last update (one copy, in `~/Library/Application Support/Glide/previous`) |
+| `--uninstall` | Quits Glide and removes the app. Your data stays; add `--purge` to remove it too, after you confirm with y |
+| `--cleanup` | Also removes a second copy of Glide (in `/Applications` and `~/Applications`) |
+| `--dir FOLDER` | Installs into FOLDER instead of Applications |
+| `--json` | One JSON result on stdout (`action`, `installed_before`, `installed_after`, `latest`, `status`, `exit_code`); text goes to stderr |
+| `--quiet`, `--no-launch`, `--help` | Less output, do not open Glide, list the options |
+
+Running the same line again is the update path. It also tidies up after an interrupted run (restores or removes `Glide.app.old` and `Glide.app.new`), reinstalls a damaged copy, and refuses (exit 8) to overwrite an app that is not Glide. Every run is logged in `~/Library/Logs/Glide/install.log`.
+
+A company can set a policy in `/Library/Application Support/Glide/policy.json` (or the same folder in the home folder): `{"pin":"2.0.63"}` installs only that version, `{"autoUpdate":false}` installs only when nothing is installed. `--force` overrides it. Notarisation, a pkg installer and MDM packaging need an Apple Developer account and are not part of this.
+
+Exit codes: 0 done, 1 failed, 2 wrong usage, 3 network or release not found, 4 checksum or signature wrong, 5 unsupported macOS or processor, 6 no disk space or no access, 7 another install running, 8 the app there is not Glide, 10 update available, 11 not installed. After that Glide updates itself: it installs a new version only if it carries the project's signature, and reopens while you are not using it. Then install [Claude Code](https://claude.com/claude-code) and sign in, if you have not already.
 
 Glide is not notarised by Apple. Installing this way skips Apple's malware check, so install it only if you trust this project. [Read the script](scripts/install.sh) first if you like.
 
 ### Or download it yourself
 
-1. Signed in to GitHub, get the zip from the [latest release](https://github.com/cw-achovatiya/glide/releases/latest), unzip it and move **Glide** to **Applications**.
+1. Get the zip from the [latest release](https://github.com/cw-achovatiya/glide/releases/latest), unzip it and move **Glide** to **Applications**.
 2. Open Glide. macOS says it could not verify it. Click **Done**, not Move to Bin.
 3. Open **System Settings > Privacy & Security**, scroll down and click **Open Anyway** next to Glide.
 
@@ -51,11 +68,11 @@ Each release has `SHA256SUMS.txt`, so you can check the zip, and `SHA256SUMS.txt
 If you already use [Claude Code](https://claude.com/claude-code), paste this into it. It installs Glide with you and waits whenever you need to act.
 
 ```text
-Set up Glide on this Mac for me. It is a private, open source app that lets me control my Mac by voice. Go step by step and wait for me when I need to act.
+Set up Glide on this Mac for me. It is an open source app that lets me control my Mac by voice. Go step by step and wait for me when I need to act.
 
-1. Check that I have macOS 14 or later and that the gh tool is installed and signed in (gh auth status). If not, tell me how to fix it and wait.
-2. Read the install script with: gh api repos/cw-achovatiya/glide/contents/scripts/install.sh?ref=work -H "Accept: application/vnd.github.raw". Tell me in a few lines what the install will do. Do not run anything until I say yes.
-3. Run: gh release download --repo cw-achovatiya/glide --pattern install.sh --output - | sh
+1. Check that I have macOS 14 or later.
+2. Read the install script with: curl -fsSL https://raw.githubusercontent.com/cw-achovatiya/glide/work/scripts/install.sh. Tell me in a few lines what the install will do. Do not run anything until I say yes.
+3. Run: curl -fsSL https://raw.githubusercontent.com/cw-achovatiya/glide/work/scripts/install.sh | sh
 4. Check that Claude Code is installed and signed in (claude auth status). Never ask me for a key or password in this chat.
 5. Walk me through the macOS permissions Glide asks for, one at a time. I will allow each one myself.
 6. macOS may say it could not verify Glide. Tell me to click Done, then open System Settings > Privacy & Security and click Open Anyway.
@@ -191,16 +208,41 @@ To keep the newest zip in `~/Glide-latest` on your Mac (it needs gh signed in), 
 ./scripts/fetch-latest.sh --schedule
 ```
 
+### The update key
+
+Glide's in-app updater installs only releases whose `SHA256SUMS.txt` is signed with the project's Ed25519 key. Make the key pair once:
+
+```sh
+swift scripts/update-key.swift generate
+cp ~/.glide-release/updates.pub updates.pub
+```
+
+`~/.glide-release/updates.key` is the private half. Keep it only on your Mac (it is `chmod 600`), back it up somewhere safe, and never commit it. If it is lost, copies already installed cannot update themselves any more; they need the install line again. `updates.pub` is public and goes in the repository: `build.sh` puts it in the app's Info.plist. A build without it has updates switched off (Settings shows "Updates are off in this copy."). For the Release workflow, store the private key's text as the `UPDATE_SIGNING_KEY` secret.
+
+### Publishing
+
 To publish without waiting for GitHub, from a clean checkout so uncommitted edits are not shipped. Push the commit first:
 
 ```sh
 git push
-GLIDE_PACKAGE="$PWD/dist" ./build.sh
-# Needs the private signing key in UPDATE_SIGNING_KEY; Glide's updater refuses a release without this file.
-swift scripts/update-key.swift sign dist/SHA256SUMS.txt >dist/SHA256SUMS.txt.sig
+GLIDE_PACKAGE="$PWD/dist" ./build.sh        # zip, dmg and SHA256SUMS.txt in dist
+./scripts/sign-release.sh dist              # SHA256SUMS.txt.sig, checked against updates.pub
 cp scripts/install.sh dist/install.sh
 gh release create "v$(cat VERSION).$(git rev-list --count HEAD)" dist/* --target "$(git rev-parse HEAD)" --generate-notes
 ```
+
+Upload `SHA256SUMS.txt.sig` with the rest: the updater refuses a release without it. `sign-release.sh` reads the key from `GLIDE_UPDATE_KEY` (default `~/.glide-release/updates.key`) and refuses a key file other users can read.
+
+### How Glide updates itself
+
+With Settings > General > Update automatically on (the default), Glide:
+
+1. Checks at most once every 6 hours, plus a random delay of up to 30 minutes, and only while no task, dictation or conversation is going on. No GitHub account is needed; a signed-in `gh` or a saved token is used only if GitHub's anonymous rate limit is reached, and then the release page's download links are used.
+2. Downloads `SHA256SUMS.txt` and its signature, checks the signature, and only then downloads the zip, which must match its checksum, be newer than the running version, and carry the same app identifier and code signature.
+3. Installs it while you are not using Glide, keeps the replaced version in `~/Library/Application Support/Glide/previous` (only one), and reopens.
+4. If the new version does not run for 60 seconds or quit normally, the next launch puts the previous version back and skips the bad one.
+
+A new major version (the first number) waits for you to click Install in Settings. Every step is written to `~/Library/Logs/Glide/update.log` (kept under 1 MB). An organisation can set rules in `/Library/Application Support/Glide/policy.json`, or a user in `~/Library/Application Support/Glide/policy.json`: `{"autoUpdate": false}` stops automatic checks, and `{"pin": "2.0.400"}` installs only that version. A policy file that cannot be read, has an unknown key, or is a symlink stops all installs, including by hand.
 
 ## More
 

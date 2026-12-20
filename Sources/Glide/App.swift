@@ -645,6 +645,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ui.onResume = { [weak self] in self?.resumeAfterYield() }
         ui.onSkipSpeech = { Speaker.shared.skip() }
         ui.onStopSpeech = { Speaker.shared.stop() }
+        ui.onTurnOffHandsFree = { [weak self] in
+            MainActor.assumeIsolated {
+                // A pill left showing after the setting went off still hides, and every other switch follows.
+                if Prefs.handsFree { self?.setHandsFree(false) } else { self?.ui.handsFree = false }
+            }
+        }
         Speaker.shared.onSentence = { [weak self] sentence in self?.ui.showSpeaking(sentence) }
         Speaker.shared.onFinished = { [weak self] in self?.ui.endSpeaking() }
         installMenus()

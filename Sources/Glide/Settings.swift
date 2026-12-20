@@ -429,7 +429,6 @@ struct SettingsView: View {
     @AppStorage(Theme.key) private var theme = Theme.standard
     @StateObject private var health = HealthCheck()
     @ObservedObject private var updater = Updater.shared
-    @State private var githubToken = ""
     @ObservedObject private var speech = SpeechModelStore.shared
 
     private var updateStatus: String {
@@ -438,12 +437,23 @@ struct SettingsView: View {
         case .checking: return "Looking for a new version…"
         case .upToDate: return "You have the newest version."
         case let .ready(version): return "Version \(version) is ready. Glide reopens with it while you're not using it."
+        case let .confirm(version): return "Version \(version) is a major update. Click Install to get it."
         case .failed: return "Couldn't get the new version. Glide tries again later."
-        case .needsAccess:
-            return "Updates come from a private GitHub project. Sign in with GitHub's gh tool, or paste a token from a GitHub account with access below, then check again."
-        case .denied:
-            return "GitHub turned the request down. The token may have expired, or the account has no access to Glide. Sign in to gh again or paste a new token below, then check again."
         }
+    }
+
+    private var updateButton: String {
+        switch updater.state {
+        case .checking: return "Checking…"
+        case .confirm: return "Install"
+        default: return "Check for updates"
+        }
+    }
+
+    private var updatePolicyNote: String {
+        if let pin = updater.policy.pin { return "A policy file on this Mac keeps Glide at version \(pin)." }
+        return updater.policy.autoUpdate ? "Glide installs new versions by itself and reopens while you're not using it."
+            : "A policy file on this Mac turned this off."
     }
 
     var body: some View {
@@ -860,33 +870,32 @@ struct SettingsView: View {
         Section("About") {
             if updater.isOn {
                 LabeledContent {
-                    Button(updater.state == .checking ? "Checking…" : "Check for updates") { saveTokenAndCheck() }
+                    Button(updateButton) { updater.check() }
                         .disabled(updater.state == .checking)
                 } label: {
                     Text(glideVersion)
                     Text(updateStatus)
+                    if let checked = updater.lastChecked {
+                        Text("Last checked \(checked.formatted(.relative(presentation: .named)))")
+                    }
                 }
-                if updater.state == .needsAccess || updater.state == .denied {
-                    SecureField("GitHub token", text: $githubToken, prompt: Text("Not needed if gh is signed in"))
-                        .onSubmit { saveTokenAndCheck() }
-                }
-                Toggle(isOn: model.binding({ Prefs.autoUpdate }, { Prefs.autoUpdate = $0 })) {
+                Toggle(isOn: model.binding({ Prefs.autoUpdate && updater.policy.autoUpdate }, { Prefs.autoUpdate = $0 })) {
                     Text("Update automatically")
-                    Text("Glide installs new versions by itself and reopens while you're not using it.")
+                    Text(updatePolicyNote)
+                }
+                .disabled(!updater.policy.autoUpdate)
+                if let notes = updater.releaseNotes {
+                    DisclosureGroup("What's new in this version") {
+                        Text(notes).font(.callout).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
             } else {
-                Text(glideVersion).foregroundStyle(.secondary)
+                VStack(alignment: .leading) {
+                    Text(glideVersion)
+                    Text("Updates are off in this copy.").font(.callout)
+                }
+                .foregroundStyle(.secondary)
             }
-        }
-    }
-
-    /// The Keychain can wait on an unlock prompt, so it is written off the main thread, before the check reads it.
-    private func saveTokenAndCheck() {
-        let token = GitHubToken(githubToken)
-        githubToken = ""
-        Task.detached(priority: .userInitiated) {
-            if let token { GitHubToken.saved = token.value }
-            await MainActor.run { Updater.shared.check() }
         }
     }
 
