@@ -163,7 +163,7 @@ if let i = arguments.firstIndex(of: "--shot") {
             ("guide-6-finish", guideSize, guide(.finish)),
         ]
         let savedFile = FileManager.default.temporaryDirectory.appendingPathComponent("glide-shot-saved-\(UUID().uuidString).json")
-        let saved = SavedTasks(url: savedFile)
+        let saved = SavedTasks(url: savedFile, key: .temporary())
         _ = saved.save(name: "Morning check", request: "Open my calendar and tell me today's meetings, then read the newest email subject")
         _ = saved.save(name: "Weekly leads", request: "Find 25 HR heads in Surat on LinkedIn and skip anyone already in leads.csv in my Downloads, then save the new ones to a new CSV next to it")
         let untouchable = ["com.apple.Notes": "Notes", "com.apple.MobileSMS": "Messages", "com.example.longname": "A banking app with a very long name that must be cut short"]

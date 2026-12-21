@@ -2,37 +2,138 @@ import Foundation
 
 struct SavedTask: Codable, Hashable, Identifiable {
     var name: String
-    var request: String
+    var steps: [TaskStep]
     var id: String { name.lowercased() }
+    /// The words Glide is asked, for a task that asks it something.
+    var request: String { steps.first { $0.kind == .ask }?.text ?? "" }
+
+    init(name: String, steps: [TaskStep]) {
+        self.name = name
+        self.steps = steps
+    }
+
+    /// Why these steps cannot be saved or allowed, in words for the user. The file may hold anything.
+    var problem: String? {
+        guard !steps.isEmpty, steps.allSatisfy({ !$0.text.isEmpty }) else { return "Give the task a name and say what Glide should do." }
+        guard steps.count <= TaskStep.countLimit else { return "A task can have up to \(TaskStep.countLimit) steps." }
+        for step in steps {
+            if step.kind == .command {
+                guard step.text.unicodeScalars.count <= TaskStep.commandLimit else { return "Keep each command under \(TaskStep.commandLimit) letters." }
+                guard !TypedRules.hasHiddenCharacter(step.text + step.folder) else { return "A command must be one plain line, without hidden characters." }
+            } else {
+                guard step.text.count <= SavedTasks.requestLimit else { return "That is too long for one task. Keep it under \(SavedTasks.requestLimit) letters." }
+            }
+        }
+        return nil
+    }
+
+    private enum CodingKeys: String, CodingKey { case name, steps, request }
+
+    /// Tasks saved before steps existed hold only `request`.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        if let saved = try c.decodeIfPresent([TaskStep].self, forKey: .steps) {
+            steps = saved
+        } else {
+            steps = [TaskStep(kind: .ask, text: try c.decode(String.self, forKey: .request))]
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(name, forKey: .name)
+        try c.encode(steps, forKey: .steps)
+        // An older Glide reads only this, and would otherwise find no tasks and save over them.
+        try c.encode(request, forKey: .request)
+    }
 }
 
-/// Requests the user named, to ask for again by name, by voice or from the menu. Only the words are kept: the model
-/// does the task fresh each time, and it is checked exactly as if the saved words had been typed or said then.
+/// Tasks the user named, to ask for again by name, by voice or from the menu. The model does its part fresh each
+/// time, and it is checked exactly as if the saved words had been typed or said then.
 final class SavedTasks: ObservableObject {
+    /// Has no key until `unlock`, so nothing in it is trusted before then.
     static let shared = SavedTasks(url: Journal.home.appendingPathComponent("saved-tasks.json"))
     static let limit = 50
+    static let requestLimit = 50_000
 
     @Published private(set) var all: [SavedTask] = []
     private let url: URL
+    private var key: TaskKey?
+    /// The file was there and could not be read, so writing would destroy it.
+    private var unreadable = false
+    /// The tasks still in the file as they were saved before steps.
+    private var oldTasks: Set<String> = []
 
-    init(url: URL) {
+    init(url: URL, key: TaskKey? = nil) {
         self.url = url
-        if let data = try? Data(contentsOf: url), let saved = try? JSONDecoder().decode([SavedTask].self, from: data) {
-            all = saved
+        load()
+        unlock(key)
+    }
+
+    private func load() {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        guard let data = try? Data(contentsOf: url), let saved = try? JSONDecoder().decode([SavedTask].self, from: data),
+              let fields = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
+        else {
+            unreadable = true
+            return
         }
+        all = saved
+        oldTasks = Set(zip(saved, fields).filter { $1["steps"] == nil }.map(\.0.id))
+    }
+
+    var locked: Bool { key == nil }
+
+    /// Old tasks are trusted only when the key is brand new: later, an old-format file is one somebody else wrote.
+    func unlock(_ key: TaskKey?) {
+        guard let key else { return }
+        self.key = key
+        guard key.isNew, !oldTasks.isEmpty else { return }
+        all = all.map { oldTasks.contains($0.id) ? signed($0, key) : $0 }
+        write()
+    }
+
+    /// Every step is as it was when the user saved or approved it.
+    func isTrusted(_ task: SavedTask) -> Bool {
+        guard let key else { return false }
+        return !task.steps.isEmpty && signed(task, key) == task
+    }
+
+    /// The user has read `task` and allows it. Does nothing if it changed since they were shown it.
+    func approve(_ task: SavedTask) {
+        guard task.problem == nil, let key, let i = all.firstIndex(of: task) else { return }
+        all[i] = signed(task, key)
+        write()
+    }
+
+    private func signed(_ task: SavedTask, _ key: TaskKey) -> SavedTask {
+        var task = task
+        for i in task.steps.indices {
+            task.steps[i].signature = key.signature(of: task.steps[i], task: task.id, index: i, count: task.steps.count)
+        }
+        return task
     }
 
     /// Nil when saved, otherwise why not, in words for the user.
     func save(name: String, request: String) -> String? {
+        save(name: name, steps: [TaskStep(kind: .ask, text: request)])
+    }
+
+    func save(name: String, steps: [TaskStep]) -> String? {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let request = request.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, !request.isEmpty else { return "Give the task a name and say what Glide should do." }
+        var steps = steps
+        for i in steps.indices { steps[i].text = steps[i].text.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let task = SavedTask(name: name, steps: steps)
+        guard !name.isEmpty else { return "Give the task a name and say what Glide should do." }
+        if let problem = task.problem { return problem }
         guard name.count <= 40 else { return "Use a shorter name, up to 40 letters." }
-        guard request.count <= 2000 else { return "That is too long for one task. Keep it under 2000 letters." }
         guard Routines.words(of: name).count >= 1 else { return "Use words in the name, so you can say it." }
         guard !all.contains(where: { Self.sameName($0.name, name) }) else { return "A saved task is already called that." }
         guard all.count < Self.limit else { return "You can keep up to \(Self.limit) saved tasks. Remove one first." }
-        all.append(SavedTask(name: name, request: request))
+        guard !unreadable else { return "Glide can't read your saved tasks file, so it won't overwrite it." }
+        guard let key else { return "Glide can't reach your Keychain yet, so the task was not saved." }
+        all.append(signed(task, key))
         write()
         return nil
     }
@@ -43,7 +144,13 @@ final class SavedTasks: ObservableObject {
     }
 
     private func write() {
-        guard let data = try? JSONEncoder().encode(all) else { return }
+        guard !unreadable, let data = try? JSONEncoder().encode(all) else { return }
+        if !oldTasks.isEmpty {
+            // A spare copy of the file from before steps. Saving goes on without it: the new file keeps the words too.
+            let backup = url.deletingPathExtension().appendingPathExtension("v1.json")
+            if !FileManager.default.fileExists(atPath: backup.path) { try? FileManager.default.copyItem(at: url, to: backup) }
+            oldTasks = []
+        }
         FileManager.default.createFile(atPath: url.path, contents: data, attributes: [.posixPermissions: 0o600])
     }
 

@@ -568,6 +568,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         MainActor.assumeIsolated { setUp() }
         Watchdog { Diagnostics.save("freeze") }.start()
+        loadTaskKey()
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard Diagnostics.troubleSinceLastLaunch() else { return }
             DispatchQueue.main.async {
@@ -765,6 +766,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ui.flash("Accessibility is on. Voice typing and Esc now work.", seconds: 4)
     }
 
+    /// Off the main thread: the Keychain can wait on a system prompt.
+    private func loadTaskKey() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let key = TaskKey.keychain()
+            DispatchQueue.main.async { SavedTasks.shared.unlock(key) }
+        }
+    }
+
+    /// A saved task that was changed outside Glide runs only after the user has read it.
+    @MainActor private func askToTrust(_ task: SavedTask) {
+        ui.restore(working: working)
+        guard !SavedTasks.shared.locked else {
+            loadTaskKey()
+            return ui.flash("Glide can't reach your Keychain yet. Try the task again in a moment.", seconds: 5)
+        }
+        if let problem = task.problem {
+            return ui.flash("“\(task.name)” was changed outside Glide and can't run. \(problem)", seconds: 8)
+        }
+        // All of every step: what the user can't see, they can't allow.
+        let steps = task.steps.map(\.described).joined(separator: "\n")
+        Task { @MainActor in
+            guard await ui.confirm(ConfirmText.clean("“\(task.name)” was changed outside Glide. Allow it?\n\(steps)")) else { return }
+            SavedTasks.shared.approve(task)
+            ui.flash("Allowed. Run it again", seconds: 3)
+        }
+    }
+
     @MainActor private func run(_ text: String, attachments: [Attachment] = [], allowInstant: Bool = true, alreadyInChat: Bool = false) {
         var text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         var allowInstant = allowInstant
@@ -776,6 +804,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let saved = ui.confirming ? nil : SavedTasks.shared.match(text)
         let savedTask = saved != nil
         if let saved {
+            guard SavedTasks.shared.isTrusted(saved) else { return askToTrust(saved) }
+            guard saved.steps.map(\.kind) == [.ask] else { return ui.flash("This version of Glide can't run that task's steps yet", seconds: 5) }
             text = SavedTasks.text(for: saved, askedAs: text)
             allowInstant = false
         }
