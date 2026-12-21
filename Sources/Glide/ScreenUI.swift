@@ -429,10 +429,23 @@ private struct HandsFreeStopButton: View {
         .onHover { inside in
             guard inside != hover.on else { return }
             hover.on = inside
-            (inside ? NSCursor.pointingHand : NSCursor.arrow).set()
+            PillCursor.hover(inside)
         }
         .help(Self.label)
         .accessibilityLabel(Self.label)
+    }
+}
+
+/// The bar's panel never becomes key, so macOS keeps picking the cursor of whatever is underneath, such as a text field.
+/// The bar's host asks here on every move over it.
+@MainActor enum PillCursor {
+    private static var overButton = false
+
+    static var current: NSCursor { overButton ? .pointingHand : .arrow }
+
+    static func hover(_ inside: Bool) {
+        overButton = inside
+        current.set()
     }
 }
 
@@ -455,7 +468,7 @@ private struct HandsFreeStartButton: View {
         .onHover { inside in
             guard inside != hover.on else { return }
             hover.on = inside
-            (inside ? NSCursor.pointingHand : NSCursor.arrow).set()
+            PillCursor.hover(inside)
         }
         .help(Self.label)
         .accessibilityLabel(Self.label)
@@ -478,6 +491,15 @@ final class DragHost: NSHostingView<PillView> {
     override func mouseDown(with event: NSEvent) {
         if event.clickCount == 2 { onDoubleClick?() } else { super.mouseDown(with: event) }
     }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.cursorUpdate, .mouseMoved, .activeAlways, .inVisibleRect], owner: self))
+    }
+
+    override func cursorUpdate(with event: NSEvent) { MainActor.assumeIsolated { PillCursor.current.set() } }
+
+    override func mouseMoved(with event: NSEvent) { MainActor.assumeIsolated { PillCursor.current.set() } }
 }
 
 // MARK: Card and confirm
