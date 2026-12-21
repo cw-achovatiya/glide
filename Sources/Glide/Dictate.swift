@@ -4,7 +4,10 @@ import AppKit
 /// It has its own microphone session and never sends anything to the assistant.
 @MainActor
 final class Dictate {
-    /// The microphone is about to be used; hands-free must stop listening.
+    /// The microphone is about to open; hands-free must let go of it first, or its echo cancellation
+    /// closing afterwards leaves this recording silent.
+    var onOpen: () -> Void = {}
+    /// The key is really being used to dictate.
     var onBegin: () -> Void = {}
     /// Dictation is over, however it ended.
     var onEnd: () -> Void = {}
@@ -14,6 +17,8 @@ final class Dictate {
 
     private let ui: ScreenUI
     private let voice = Voice()
+    /// Replaced in tests, which have no microphone.
+    lazy var openMicrophone: () throws -> Void = { [voice] in try voice.start { _ in } }
     private var press = DictationPress()
     private var monitors: [Any] = []
     private var tapTimer: Timer?
@@ -124,14 +129,16 @@ final class Dictate {
     }
 
     /// Recording starts on key-down so no word is lost, but the key may only be Option for a character (@ € { on many layouts).
-    private func begin() {
+    func begin() {
         startError = nil
+        onOpen()
         do {
             // What is being said is not shown: a calm capsule with moving bars is all the user needs.
-            try voice.start { _ in }
+            try openMicrophone()
             recording = true
         } catch {
             startError = error.localizedDescription
+            onEnd()
         }
         // Everything the user notices waits a beat, so using the key for a character or shortcut changes nothing.
         showTimer = Timer.scheduledTimer(withTimeInterval: DictationPress.shortest, repeats: false) { [weak self] _ in
@@ -146,7 +153,7 @@ final class Dictate {
         }
     }
 
-    /// The key is really being used to dictate: Glide stops talking and hands-free stops listening.
+    /// The key is really being used to dictate: Glide stops talking.
     /// False when the microphone failed to start; the error is shown now, on a real hold only.
     private func engage() -> Bool {
         if let startError {

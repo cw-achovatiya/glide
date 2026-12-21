@@ -109,6 +109,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var keyMonitor: Any?
     private var listener: Listener!
     private var typing: Dictate!
+    private var handsFreeAfterDictation: DispatchWorkItem?
     private let gate = Gate(recordsUsage: true)
     private struct Heard: Equatable {
         let text: String
@@ -608,10 +609,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         typing.canBegin = { [weak self] in self?.listening == false }
         typing.isWorking = { [weak self] in self?.working == true }
         // Dictated words must never be heard as a request.
+        typing.onOpen = { [weak self] in self?.listener.stop(keepingPending: true) }
         typing.onBegin = { [weak self] in
             Speaker.shared.stop()
             self?.unfinished = nil
-            self?.listener.stop()
         }
         // The microphone stays open while Glide talks so the user can cut in, unless Glide keeps hearing itself.
         Speaker.shared.onChange = { [weak self] speaking in
@@ -619,7 +620,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.listener.glideSpeaking(speaking)
             if !speaking { self.resumeHandsFree() } else if self.listener.hearsItself { self.listener.hold() }
         }
-        typing.onEnd = { [weak self] in self?.resumeHandsFree() }
+        // A moment later, so typing several Option characters or pressing ⌥Space doesn't restart the microphone each time.
+        typing.onEnd = { [weak self] in
+            self?.handsFreeAfterDictation?.cancel()
+            let resume = DispatchWorkItem { MainActor.assumeIsolated { self?.resumeHandsFree() } }
+            self?.handsFreeAfterDictation = resume
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: resume)
+        }
         // After sleep the old audio session is often dead even though nothing reported it.
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {

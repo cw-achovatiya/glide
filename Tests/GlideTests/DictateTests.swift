@@ -116,3 +116,23 @@ struct TextPolishTests {
         #expect(TextPolish.accept("<dictated>What time is it?</dictated>", for: said) == "What time is it?")
     }
 }
+
+@MainActor
+struct DictateMicrophoneTests {
+    private struct NoMicrophone: Error {}
+
+    @Test(arguments: [false, true])
+    func handsFreeLetsGoBeforeTheMicrophoneOpens(fails: Bool) {
+        let typing = Dictate(ui: ScreenUI(desktop: MacDesktop()))
+        var calls: [String] = []
+        typing.onOpen = { calls.append("hands-free stopped") }
+        typing.onEnd = { calls.append("hands-free resumed") }
+        typing.openMicrophone = {
+            calls.append("microphone opened")
+            if fails { throw NoMicrophone() }
+        }
+        typing.begin()
+        #expect(calls == ["hands-free stopped", "microphone opened"] + (fails ? ["hands-free resumed"] : []))
+        typing.makeWay()
+    }
+}

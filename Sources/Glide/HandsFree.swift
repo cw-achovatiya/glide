@@ -756,6 +756,10 @@ final class Listener {
     private func stopEngine() {
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
+        // A stopped engine still holds its echo-cancelling device, which can leave the next microphone silent.
+        guard voiceProcessing else { return }
+        voiceProcessing = false
+        engine = AVAudioEngine()
     }
 
     private func restartEngine(_ why: String) {

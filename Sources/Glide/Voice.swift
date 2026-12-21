@@ -61,18 +61,28 @@ final class Voice {
                 self.restartEngine()
             }
         }
-        // Some audio setups start without delivering any sound. One restart usually clears it.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            guard let self, self.recording, !self.ending, self.seen.withLock({ $0 }) == 0 else { return }
-            VoiceLog.add("key: no audio arrived from the microphone, restarting it")
-            self.restartEngine()
-        }
+        takes += 1
+        restartWhileSilent(take: takes, tries: 3)
         VoiceLog.add("key: listening on \(AVCaptureDevice.default(for: .audio)?.localizedName ?? "unknown mic"), \(Int(format.sampleRate)) Hz\(apple == nil ? ", Apple speech unavailable" : "")")
         if let (recognizer, r) = apple { listen(recognizer, r) }
     }
 
-    /// Counts the buffers the microphone has delivered, to notice one that is silent from the start.
+    /// Counts the buffers with sound in them, to notice a microphone that is silent from the start.
     private let seen = OSAllocatedUnfairLock(initialState: 0)
+    /// Which recording this is, so a check left over from the last one does nothing.
+    private var takes = 0
+
+    /// Some audio setups start with no buffers, or only silent ones: a real microphone is never exactly silent.
+    private func restartWhileSilent(take: Int, tries: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.takes == take, self.recording, !self.ending, self.seen.withLock({ $0 }) == 0 else { return }
+                VoiceLog.add("key: no sound from the microphone, restarting it")
+                self.restartEngine()
+                if tries > 1 { self.restartWhileSilent(take: take, tries: tries - 1) }
+            }
+        }
+    }
 
     /// The request the microphone feeds, swapped from the main thread while the audio thread appends.
     private final class Feed: @unchecked Sendable {
@@ -120,11 +130,10 @@ final class Voice {
         guard format.sampleRate > 0, format.channelCount > 0 else { throw GlideError("No microphone found") }
         let audio = self.audio, backup = AudioBackup.shared, seen = self.seen, feed = self.feed
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            seen.withLock { $0 += 1 }
             feed.append(buffer)
             audio.append(buffer)
             backup.append(buffer)
-            AudioLevel.report(buffer)
+            if AudioLevel.report(buffer) > 0 { seen.withLock { $0 += 1 } }
         }
         engine.prepare()
         do { try engine.start() } catch {
