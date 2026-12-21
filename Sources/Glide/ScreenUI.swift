@@ -196,11 +196,27 @@ final class PillModel: ObservableObject {
     private(set) var stopTappedAt = Date.distantPast
     static let stopDoubleClickGap: TimeInterval = 0.5
 
+    var onTurnOnHandsFree: (() -> Void)?
+    /// The user stopped hands-free from the capsule: it stays, switched off, so one click starts it again.
+    @Published var offCapsule = false
+
+    /// The play button sits on the capsule only while it is showing hands-free as off.
+    static func showsHandsFreeStart(mode: PillMode, handsFree: Bool, offCapsule: Bool) -> Bool {
+        mode == .resting && !handsFree && offCapsule
+    }
+
     func turnOffHandsFree(now: Date = Date()) {
         guard handsFree else { return }
         handsFree = false
+        offCapsule = true
         stopTappedAt = now
         onTurnOffHandsFree?()
+    }
+
+    func turnOnHandsFree(now: Date = Date()) {
+        guard !handsFree, offCapsule else { return }
+        stopTappedAt = now
+        onTurnOnHandsFree?()
     }
 
     func mayResetPosition(now: Date = Date()) -> Bool {
@@ -210,7 +226,7 @@ final class PillModel: ObservableObject {
     static let height: CGFloat = 52
     static let width: CGFloat = 500
     /// Room for the waveform, the word and the 24 pt stop slot, kept even after the button goes so nothing moves while the capsule hides.
-    static let restingSize = NSSize(width: 140, height: 28)
+    static let restingSize = NSSize(width: 184, height: 28)
     static let dictatingHeight: CGFloat = 34
     /// Where the text (and the input field) starts inside the pill.
     static let textX: CGFloat = 64
@@ -262,13 +278,29 @@ struct PillView: View {
                 .transition(.opacity)
             } else if resting {
                 HStack(spacing: 8) {
-                    Waveform(bars: 5, running: model.running).frame(width: 22, height: 14)
-                    Text("Listening").font(.system(size: 11.5, weight: .medium)).foregroundStyle(Look.muted).lineLimit(1)
                     let stop = PillModel.showsHandsFreeStop(mode: model.mode, handsFree: model.handsFree)
-                    HandsFreeStopButton { model.turnOffHandsFree() }
-                        .opacity(stop ? 1 : 0)
-                        .allowsHitTesting(stop)
-                        .accessibilityHidden(!stop)
+                    let start = PillModel.showsHandsFreeStart(mode: model.mode, handsFree: model.handsFree, offCapsule: model.offCapsule)
+                    ZStack {
+                        Waveform(bars: 5, running: model.running && model.handsFree).frame(width: 22, height: 14)
+                            .opacity(model.handsFree ? 1 : 0)
+                        HStack(spacing: 3) {
+                            ForEach(0..<5, id: \.self) { _ in Capsule().fill(Look.muted).frame(width: 3, height: 3) }
+                        }
+                        .opacity(model.handsFree ? 0 : 0.7)
+                    }
+                    .frame(width: 22, height: 14)
+                    Text(model.handsFree ? "Listening" : "Hands-free off").font(.system(size: 11.5, weight: .medium)).foregroundStyle(Look.muted).lineLimit(1)
+                    Spacer(minLength: 0)
+                    ZStack {
+                        HandsFreeStopButton { model.turnOffHandsFree() }
+                            .opacity(stop ? 1 : 0)
+                            .allowsHitTesting(stop)
+                            .accessibilityHidden(!stop)
+                        HandsFreeStartButton { model.turnOnHandsFree() }
+                            .opacity(start ? 1 : 0)
+                            .allowsHitTesting(start)
+                            .accessibilityHidden(!start)
+                    }
                 }
                 .padding(.leading, 14)
                 .padding(.trailing, 2)
@@ -387,6 +419,32 @@ private struct HandsFreeStopButton: View {
         Button(action: action) {
             RoundedRectangle(cornerRadius: 2, style: .continuous).fill(Look.ink)
                 .frame(width: 7, height: 7)
+                .frame(width: 18, height: 18)
+                .background(Circle().fill(Color.white.opacity(hover.on ? 0.22 : 0.13)))
+                .overlay(Circle().strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.press)
+        .onHover { inside in
+            guard inside != hover.on else { return }
+            hover.on = inside
+            (inside ? NSCursor.pointingHand : NSCursor.arrow).set()
+        }
+        .help(Self.label)
+        .accessibilityLabel(Self.label)
+    }
+}
+
+/// The round play button on the switched-off capsule: one click turns hands-free back on.
+private struct HandsFreeStartButton: View {
+    let action: () -> Void
+    @StateObject private var hover = HoverState()
+    static let label = "Turn on hands-free"
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "play.fill").font(.system(size: 8, weight: .bold)).foregroundStyle(Look.ink)
                 .frame(width: 18, height: 18)
                 .background(Circle().fill(Color.white.opacity(hover.on ? 0.22 : 0.13)))
                 .overlay(Circle().strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
@@ -766,13 +824,24 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     var onTurnOffHandsFree: (() -> Void)? {
         didSet { model.onTurnOffHandsFree = { [weak self] in self?.onTurnOffHandsFree?() } }
     }
+    var onTurnOnHandsFree: (() -> Void)? {
+        didSet { model.onTurnOnHandsFree = { [weak self] in self?.onTurnOnHandsFree?() } }
+    }
     var handsFree = false {
         didSet {
             guard handsFree != oldValue else { return }
             model.handsFree = handsFree
+            if handsFree { model.offCapsule = false }
             if handsFree, !pill.isVisible || pillHiding { showResting() }
-            if !handsFree, model.mode == .resting { hide() }
+            if !handsFree, model.mode == .resting, !model.offCapsule { hide() }
         }
+    }
+
+    /// The assistant itself went off: the switched-off capsule has nothing left to start.
+    func dropOffCapsule() {
+        guard model.offCapsule else { return }
+        model.offCapsule = false
+        if model.mode == .resting { hide() }
     }
 
     private let desktop: MacDesktop
@@ -983,7 +1052,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         answerFlash = nil
         cancelDone()
         announcer.reset()
-        if handsFree { showResting(); return }
+        if handsFree || model.offCapsule { showResting(); return }
         guard pill.isVisible, !pillHiding else { return }
         generation += 1
         pillHiding = true
@@ -1212,7 +1281,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         case #selector(NSResponder.cancelOperation(_:)):
             draft = field.stringValue
             leaveInput()
-            if isWorking { restore(working: true) } else if handsFree { showResting() }
+            if isWorking { restore(working: true) } else if handsFree || model.offCapsule { showResting() }
             return true
         default:
             return false

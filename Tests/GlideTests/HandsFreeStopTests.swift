@@ -21,6 +21,22 @@ struct HandsFreeStopTests {
         #expect(calls == 1)
     }
 
+    @MainActor @Test func stoppingLeavesASwitchedOffCapsuleThatStartsHandsFreeAgain() {
+        let model = PillModel()
+        model.handsFree = true
+        var started = 0
+        model.onTurnOnHandsFree = { started += 1 }
+        #expect(!PillModel.showsHandsFreeStart(mode: .resting, handsFree: false, offCapsule: model.offCapsule))
+        model.turnOffHandsFree()
+        #expect(PillModel.showsHandsFreeStart(mode: .resting, handsFree: false, offCapsule: model.offCapsule))
+        #expect(!PillModel.showsHandsFreeStart(mode: .working, handsFree: false, offCapsule: true))
+        #expect(!PillModel.showsHandsFreeStart(mode: .resting, handsFree: true, offCapsule: true))
+        let click = Date()
+        model.turnOnHandsFree(now: click)
+        #expect(started == 1)
+        #expect(!model.mayResetPosition(now: click.addingTimeInterval(0.2)))
+    }
+
     @MainActor @Test func aDoubleClickRightAfterTheStopButtonDoesNotResetTheBarsPlace() {
         let model = PillModel()
         let click = Date()

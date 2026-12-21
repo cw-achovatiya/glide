@@ -364,6 +364,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             unfinished = nil
         }
         ui.handsFree = Prefs.handsFree && power.assistantActive()
+        if !power.assistantActive() { ui.dropOffCapsule() }
         updateIcon()
     }
 
@@ -650,6 +651,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // A pill left showing after the setting went off still hides, and every other switch follows.
                 if Prefs.handsFree { self?.setHandsFree(false) } else { self?.ui.handsFree = false }
             }
+        }
+        ui.onTurnOnHandsFree = { [weak self] in
+            MainActor.assumeIsolated { self?.setHandsFree(true) }
         }
         Speaker.shared.onSentence = { [weak self] sentence in self?.ui.showSpeaking(sentence) }
         Speaker.shared.onFinished = { [weak self] in self?.ui.endSpeaking() }
