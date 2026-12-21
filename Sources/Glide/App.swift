@@ -111,6 +111,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var typing: Dictate!
     private var handsFreeAfterDictation: DispatchWorkItem?
     private var scriptTask: Task<Void, Never>?
+    /// Set while a saved task's Ask step is with the model.
+    private var askStep: CheckedContinuation<TaskRunner.Answer, Never>?
+    private var stepsAskedModel = false
     private let gate = Gate(recordsUsage: true)
     private struct Heard: Equatable {
         let text: String
@@ -202,7 +205,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Mac ends by itself once they have been idle a few seconds.
     @MainActor private func yieldToUser(auto: Bool) {
         // A task's own commands can't be paused.
-        guard working, scriptTask == nil else { return }
+        guard working, scriptTask == nil || askStep != nil else { return }
         let first = hold.take()
         if !auto { yieldTimer?.invalidate(); yieldTimer = nil }
         guard first else { return }
@@ -258,7 +261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor private func giveUpIfStuck() {
         // A task's own steps have their own time limits.
-        guard working, scriptTask == nil, stuckMessage == nil, patience.shouldGiveUp else { return }
+        guard working, scriptTask == nil || askStep != nil, stuckMessage == nil, patience.shouldGiveUp else { return }
         let doing = lastStep.map { " The last thing I tried was: \($0.prefix(1).lowercased() + $0.dropFirst())." } ?? ""
         stuckMessage = "I got stuck on that, so I stopped.\(doing) How should I go on?"
         stopTask(by: "stuck")
@@ -723,7 +726,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // since a hands-free request is still being judged or waiting for the rest of the sentence.
         Updater.shared.start(isIdle: { [weak self] in
             guard let self else { return false }
-            return !self.working && !self.stopping && !self.listening && !self.dictating && !self.typing.busy
+            return !self.working && self.scriptTask == nil && !self.stopping && !self.listening && !self.dictating && !self.typing.busy
                 && self.unfinished == nil && !SpeechActivity.shared.heard(within: 60)
                 && !self.ui.confirming && !Speaker.shared.speaking && self.chatVoice?.listening != true
                 && self.requests.count == 0 && !NSApp.isActive && self.chat?.draft.isEmpty != false
@@ -769,7 +772,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ui.flash("Accessibility is on. Voice typing and Esc now work.", seconds: 4)
     }
 
-    /// A saved task made only of steps Glide runs itself.
+    /// An Ask step is an ordinary agent task; the steps wait here until it ends.
+    @MainActor private func askModel(_ words: String, output: String) async -> TaskRunner.Answer {
+        guard let agent else { return .failed("Glide is still starting") }
+        guard Power.saved.assistantActive() else { return .failed("Glide is off") }
+        guard !ui.confirming else { return .failed("Glide was waiting for another answer") }
+        return await withCheckedContinuation { done in
+            askStep = done
+            stepsAskedModel = true
+            ChatLog.shared.asked(words)
+            startAgent(agent, words, context: TaskRunner.context(output), newTask: true)
+        }
+    }
+
+    @MainActor private func askEnded(_ answer: TaskRunner.Answer) {
+        let done = askStep
+        askStep = nil
+        done?.resume(returning: answer)
+    }
+
+    /// A saved task with steps of its own.
     @MainActor private func runSteps(of task: SavedTask, askedAs request: String) {
         guard !working, scriptTask == nil else { return ui.flash("Finish the current task first", seconds: 4) }
         guard Power.saved.assistantActive() else { return ui.flash("Glide is off. \(Shortcuts.turnOnHint)", seconds: 3) }
@@ -787,7 +809,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return result.ok ? nil : result.message
             },
             terminal: { await TaskRunner.openInTerminal($0, in: $1) },
-            progress: { [ui] in ui.showWorking($0) })
+            progress: { [weak self] in self?.ui.showWorking($0) },
+            ask: { [weak self] words, output in
+                // The mark keeps a task started hands-free from being permitted anything by its words.
+                let mark = ["(spoken) ", "(heard hands-free) "].first { request.hasPrefix($0) } ?? ""
+                return await self?.askModel(mark + words, output: output) ?? .stopped
+            })
         scriptTask = Task { @MainActor in
             let outcome = await TaskRunner.run(task, askFirst: request.hasPrefix("(heard hands-free)"), actions: actions)
             stepsEnded(task, outcome)
@@ -798,26 +825,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         scriptTask = nil
         ui.cancelConfirm()
         working = false
-        ui.hide()
+        // After a last Ask step the model's reply is on screen and in the chat, and is left there.
+        let replied = if case .done = outcome { task.steps.last?.kind == .ask } else { false }
         let message: String
         switch outcome {
         case .done(let line):
             message = line.isEmpty ? "Done: \(task.name)" : "\(task.name): \(line)"
-            ui.flash(message, seconds: 4)
+            if !replied {
+                ui.hide()
+                ui.flash(message, seconds: 4)
+            }
         case .failed(let why):
             message = why
+            ui.hide()
             ui.showCard(why)
         case .stopped:
             message = "Stopped."
+            ui.hide()
             ui.flash(message, seconds: 2)
         }
+        // An Ask step's reply closed the chat turn, so how the rest went needs one of its own.
+        if stepsAskedModel, !replied { ChatLog.shared.asked(task.name) }
+        stepsAskedModel = false
         ChatLog.shared.ended(.replied(message))
         stopStreamWhenIdle()
         if let next = afterStop {
             afterStop = nil
             run(next.text, attachments: next.pictures)
-        } else if !cancelledByUser, let next = requests.next(after: message) {
-            run(next)
+        } else if !cancelledByUser, requests.count > 0 {
+            // A beat, so the result can be read first, as after any task.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, !self.working, !self.cancelledByUser, let next = self.requests.next(after: message) else { return }
+                    self.run(next)
+                }
+            }
         }
     }
 
@@ -860,10 +902,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let savedTask = saved != nil
         if let saved {
             guard SavedTasks.shared.isTrusted(saved) else { return askToTrust(saved) }
-            if saved.steps.map(\.kind) != [.ask] {
-                guard !saved.steps.contains(where: { $0.kind == .ask }) else { return ui.flash("This version of Glide can't run that task's steps yet", seconds: 5) }
-                return runSteps(of: saved, askedAs: text)
-            }
+            // A task that only asks Glide something is an ordinary request.
+            if saved.steps.map(\.kind) != [.ask] { return runSteps(of: saved, askedAs: text) }
             text = SavedTasks.text(for: saved, askedAs: text)
             allowInstant = false
         }
@@ -893,7 +933,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         // Nothing else runs beside a task's own steps: there is no agent task for it to join.
-        if scriptTask != nil {
+        if scriptTask != nil, askStep == nil {
             if attachments.isEmpty { requests.add(text) } else { afterStop = (text, attachments) }
             return ui.flash("Got it. I'll do this next: \(spokenText(text))", seconds: 4)
         }
@@ -926,10 +966,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
         }
+        startAgent(agent, text, attachments: attachments, pointer: pointedAt)
+    }
+
+    /// Gives `text` to the model. `context` goes with it without being the user's words: the safety gate and
+    /// everything else that reads the request see `text` only. While Glide is working, `text` joins that task unless
+    /// `newTask` says it is one of its own.
+    @MainActor private func startAgent(_ agent: Agent, _ text: String, context: String = "", attachments: [Attachment] = [],
+                                       pointer pointedAt: CGPoint? = nil, newTask: Bool = false) {
+        let fresh = newTask || !working
         AutoScroller.shared.stop()
         safety.begin(request: text)
         patience.start()
-        if !working {
+        if fresh {
             Routines.shared.begin(text)
             lastStep = nil
             stuckMessage = nil
@@ -939,13 +988,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             gate.workingOn(text)
         }
         idleTimer?.invalidate()
-        if !working { ui.beginTask() }
+        if fresh { ui.beginTask() }
         working = true
         ui.showWorking("On it")
         // The permissions window activates Glide; keys must go to the user's app, not to us.
         if NSApp.isActive { NSApp.deactivate() }
         // Anything but yes or no closes the card, once the words are there for the agent to read.
-        agent.send(text, attachments: attachments, pointer: pointedAt, written: ui.confirming ? { [weak self] in self?.ui.cancelConfirm() } : nil)
+        agent.send(text + context, attachments: attachments, pointer: pointedAt, written: ui.confirming ? { [weak self] in self?.ui.cancelConfirm() } : nil)
     }
 
     @MainActor private func runInstant(_ command: InstantCommand, otherwise text: String) {
@@ -1117,12 +1166,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if working, reason != "stuck" { NSSound(named: "Pop")?.play() }
         ui.cancelConfirm()
         Speaker.shared.stop()
-        if let scriptTask {
-            cancelledByUser = true
-            requests.clear()
-            afterStop = nil
+        // During an Ask step the model's task is stopped below like any other, and no further step runs.
+        if let scriptTask, reason != "stuck" {
             scriptTask.cancel()
-            return
+            if askStep == nil {
+                cancelledByUser = true
+                requests.clear()
+                afterStop = nil
+                return
+            }
         }
         guard working else {
             requests.clear()
@@ -1181,10 +1233,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor private func handle(_ event: AgentEvent) {
         // No agent task runs beside a saved task's own steps, so anything arriving now is a late one.
-        if scriptTask != nil || FinishGuard.isStale(event, working: working, stopping: stopping) { return }
+        if (scriptTask != nil && askStep == nil) || FinishGuard.isStale(event, working: working, stopping: stopping) { return }
         let agentStopped = if case .stopped(byAgent: true) = event { true } else { false }
         let event = FinishGuard.ending(event)
         var ending = ""
+        var answer = TaskRunner.Answer.done
         if case .finished(let text) = event {
             Routines.shared.end(succeeded: !cancelledByUser && !agentStopped && stuckMessage == nil && !text.hasSuffix("?"))
         } else if case .failed = event {
@@ -1236,6 +1289,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let text = stuckMessage ?? text
             stuckMessage = nil
             ending = text
+            if cancelledByUser || agentStopped {
+                answer = .stopped
+            } else if wasStuck || ModelTier.gaveUp(text) {
+                answer = .failed(text)
+            } else if text.hasSuffix("?") {
+                answer = .question
+            }
             ChatLog.shared.ended(.replied(text))
             pointer.hide()
             // The docked chat already shows the reply; a card on top of it would say it twice.
@@ -1251,6 +1311,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .failed(let why):
             planner.pause()
             stuckMessage = nil
+            answer = .failed(why)
             ChatLog.shared.ended(.failed(why))
             pointer.hide()
             ui.cancelConfirm()
@@ -1261,13 +1322,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ui.cancelConfirm()
         if hold.on { hold.release(); yieldTimer?.invalidate(); yieldTimer = nil; patience.resume() }
         stopTimer?.invalidate()
-        working = false
+        // A saved task's later steps still run, so Stop, Esc and Power keep reaching them.
+        if askStep == nil { working = false }
         stopping = false
         currentTask = nil
         gate.workingOn(nil)
         patience.end()
         safety.end()
         stopStreamWhenIdle()
+        // The task's next steps come before anything queued.
+        if askStep != nil { return askEnded(answer) }
         if let next = afterStop {
             afterStop = nil
             run(next.text, attachments: next.pictures)
@@ -1644,7 +1708,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard self.working, !ConfirmKeyCapture.owns(event) else { return }
                 // Paused: Esc ends the task. Acting: one Esc pauses it, and the bar shows that it did.
                 // A command can't be paused, so one Esc ends a task's own steps.
-                if self.scriptTask != nil || self.hold.on || Date().timeIntervalSince(self.lastEscape) < 0.8 {
+                if (self.scriptTask != nil && self.askStep == nil) || self.hold.on || Date().timeIntervalSince(self.lastEscape) < 0.8 {
                     self.stopTask(by: "escape")
                 } else if self.safety.interruptible {
                     self.yieldToUser(auto: false)
@@ -1858,7 +1922,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             gate.workingOn(nil)
             patience.end()
             // A task's commands take a moment to end; `stepsEnded` marks Glide idle once they have.
-            if scriptTask == nil { working = false }
+            if scriptTask == nil || askStep != nil { working = false }
+            // The reset model sends no end, so the waiting steps are told here.
+            askEnded(.stopped)
             calm.on = false
             stopping = false
             afterStop = nil
