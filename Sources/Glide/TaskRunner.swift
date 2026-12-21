@@ -39,15 +39,16 @@ enum TaskRunner {
     /// `askFirst` for a request the user did not make by hand, such as one heard hands-free.
     @MainActor static func run(_ task: SavedTask, askFirst: Bool, actions: Actions) async -> Outcome {
         if askFirst {
-            let steps = task.steps.map(\.described).joined(separator: "\n")
-            guard await actions.confirm("Run “\(task.name)”?\n\(steps)") else { return .stopped }
+            guard await actions.confirm(SavedTask.shortened(task.card("Run “\(task.name)”?"))) else { return .stopped }
         }
         var last = "", output = ""
         for (index, step) in task.steps.enumerated() {
             if Task.isCancelled { return .stopped }
-            let dangerous = step.kind == .command && TypedRules.isDangerousShell(step.text)
+            // Off the main thread: a long script takes a while to scan.
+            let dangerous = step.kind == .command ? await Task.detached { isDangerous(step.text) }.value : false
             if step.asksFirst || dangerous {
-                guard await actions.confirm("“\(task.name)”, step \(index + 1). Run this?\n\(step.described)") else { return .stopped }
+                let question = ["“\(task.name)”, step \(index + 1). Run this?", step.described].map(SavedTask.readable).joined(separator: "\n")
+                guard await actions.confirm(SavedTask.shortened(question)) else { return .stopped }
             }
             await actions.progress("\(task.name): step \(index + 1) of \(task.steps.count)")
             let failure: String?
@@ -114,9 +115,24 @@ enum TaskRunner {
         return line.count > 200 ? line.prefix(199) + "…" : line
     }
 
-    /// The shell line Terminal is given.
+    /// The scan reads only the start and end of a long text, so a long script is given to it a line at a time,
+    /// with continued lines joined and padding removed. A line still too long to read whole counts as dangerous.
+    static func isDangerous(_ command: String) -> Bool {
+        let tidy = command.replacingOccurrences(of: "\\\n", with: " ")
+            .replacingOccurrences(of: "[ \t]+", with: " ", options: .regularExpression)
+        let size = TypedRules.maxScanned
+        if tidy.unicodeScalars.count <= size { return TypedRules.isDangerousShell(tidy) }
+        let joined = tidy.replacingOccurrences(of: "([|&(]) ?\n", with: "$1 ", options: .regularExpression)
+        return joined.split(separator: "\n").contains { $0.unicodeScalars.count > size || TypedRules.isDangerousShell(String($0)) }
+    }
+
+    /// The shell text Terminal is given. A script goes to zsh as one word: typed line by line into the user's own
+    /// shell, its comments would run and `set -e` would close the window.
     static func terminalLine(_ command: String, in folder: String) -> String {
-        "cd '\(folder.replacingOccurrences(of: "'", with: #"'\''"#))' && \(command)"
+        func quoted(_ text: String) -> String { "'\(text.replacingOccurrences(of: "'", with: #"'\''"#))'" }
+        // A tab typed into a shell asks it to complete the word.
+        let script = command.contains("\n") ? "/bin/zsh -c " + quoted(command.replacingOccurrences(of: "\t", with: "    ")) : command
+        return "cd \(quoted(folder)) && \(script)"
     }
 
     static func openInTerminal(_ command: String, in folder: String) async -> String? {

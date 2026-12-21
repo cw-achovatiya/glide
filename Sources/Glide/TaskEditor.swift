@@ -81,7 +81,6 @@ struct TaskEditor: View {
                     }
                     .menuStyle(.button)
                     .fixedSize()
-                    .disabled(drafts.count >= TaskStep.countLimit)
                 } footer: {
                     Text("Steps run from top to bottom and stop at the first one that fails. Command and Open steps use no AI.")
                 }
@@ -144,8 +143,10 @@ struct TaskEditor: View {
                     .multilineTextAlignment(.leading)
                     .font(.system(size: 12, design: .monospaced))
                     // Every line shows: saving allows whatever the command says.
-                    .lineLimit(1...40)
+                    .lineLimit(nil)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                Text("Can be a whole script: Option-Return starts a new line. Later lines run even if one fails, unless the script begins with set -e.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             chosen("Folder", text: step.folder, prompt: "Home folder", folders: true, files: false)
             Toggle(isOn: step.keepRunning) {

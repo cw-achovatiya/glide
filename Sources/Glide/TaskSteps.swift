@@ -19,8 +19,7 @@ struct TaskStep: Codable, Hashable {
     var signature = ""
 
     /// Short enough for the dangerous-command scan to read all of it.
-    static let commandLimit = 2_000
-    static let countLimit = 20
+    static let commandLimit = 50_000
 
     /// The whole step in words, as the user must see it before allowing it.
     var described: String {
@@ -29,7 +28,58 @@ struct TaskStep: Codable, Hashable {
         if keepRunning { options.append("keeps running") }
         if asksFirst { options.append("asks first") }
         if timeout > 0 { options.append("stops after \(timeout) seconds") }
-        return "\(kind.rawValue)\(options.isEmpty ? "" : " (\(options.joined(separator: ", ")))"): \(text)"
+        return "\(kind.title)\(options.isEmpty ? "" : " (\(options.joined(separator: ", ")))"): \(text)"
+    }
+}
+
+extension SavedTask {
+    /// A question about the whole task, each step on a line of its own with anything unreadable made visible.
+    func card(_ question: String) -> String {
+        // The count is said up front, so a long line that wraps to look like one more step stands out.
+        let count = steps.count == 1 ? "1 step:" : "\(steps.count) steps:"
+        return ([question, count] + steps.enumerated().map { "\($0.offset + 1). \($0.element.described)" }).map(Self.readable).joined(separator: "\n")
+    }
+
+    /// Past this a card is too slow to draw and too long to read.
+    static let cardLimit = 20_000
+
+    static func shortened(_ card: String) -> String {
+        card.count <= cardLimit ? card : card.prefix(cardLimit) + "…\n(Too long to show here. Settings has all of it.)"
+    }
+
+    /// Text for a card. A script's later lines are indented so none can pass for a step of its own, and a long
+    /// run of spaces is named so it cannot push the rest of a line out of sight.
+    static func readable(_ text: String) -> String {
+        text.split(separator: "\n", omittingEmptySubsequences: false).map { line in
+            ConfirmText.clean(line.replacingOccurrences(of: "\t", with: "    ")
+                .replacingOccurrences(of: "(?<=\\S) {8,}", with: " ‹many spaces› ", options: .regularExpression))
+        }.joined(separator: "\n      ")
+    }
+
+    static func tidied(_ text: String) -> String {
+        text.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// A task as the model drafts it. It is only a proposal: nothing is saved or run without the user's yes.
+    static func proposed(_ args: [String: Any]) throws -> SavedTask {
+        guard let name = args["name"] as? String, let listed = args["steps"] as? [[String: Any]] else {
+            throw GlideError("save_task needs a name and a list of steps")
+        }
+        let steps = try listed.map { item in
+            guard let kind = (item["kind"] as? String).flatMap(TaskStep.Kind.init(rawValue:)), let text = item["text"] as? String else {
+                throw GlideError("Each step needs a kind (command, open or ask) and a text")
+            }
+            var step = TaskStep(kind: kind, text: tidied(text))
+            step.asksFirst = item["ask_first"] as? Bool ?? false
+            if kind == .command {
+                step.folder = item["folder"] as? String ?? ""
+                step.keepRunning = item["keeps_running"] as? Bool ?? false
+            }
+            return step
+        }
+        let task = SavedTask(name: name.trimmingCharacters(in: .whitespacesAndNewlines), steps: steps)
+        if let problem = task.problem { throw GlideError(problem) }
+        return task
     }
 }
 

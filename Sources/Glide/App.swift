@@ -803,7 +803,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ui.showWorking(task.name)
         let system = nativeSystem()
         let actions = TaskRunner.Actions(
-            confirm: { [ui] in await ui.confirm(ConfirmText.clean($0)) },
+            confirm: { [ui] in await ui.confirm($0) },
             open: { target in
                 let result = await NativeExecutor(system: system).run(.open(target: target))
                 return result.ok ? nil : result.message
@@ -882,9 +882,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return ui.flash("“\(task.name)” was changed outside Glide and can't run. \(problem)", seconds: 8)
         }
         // All of every step: what the user can't see, they can't allow.
-        let steps = task.steps.map(\.described).joined(separator: "\n")
+        let card = task.card("“\(task.name)” was changed outside Glide. Allow it?")
+        guard card.count <= SavedTask.cardLimit else {
+            return ui.flash("“\(task.name)” was changed outside Glide. Check it in Settings: choose Edit.", seconds: 8)
+        }
         Task { @MainActor in
-            guard await ui.confirm(ConfirmText.clean("“\(task.name)” was changed outside Glide. Allow it?\n\(steps)")) else { return }
+            guard await ui.confirm(card) else { return }
             SavedTasks.shared.approve(task)
             ui.flash("Allowed. Run it again", seconds: 3)
         }

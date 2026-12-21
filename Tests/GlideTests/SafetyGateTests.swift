@@ -135,6 +135,30 @@ private final class FakePresenter: Presenter {
     }
 }
 
+struct ProposedTaskTests {
+    @Test func aDraftedTaskIsSavedOnlyOnAYes() async {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("drafted-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let tasks = SavedTasks(url: url, key: .temporary())
+        let presenter = FakePresenter()
+        let tools = Tools(desktop: FakeDesktop(), presenter: presenter, tasks: tasks)
+        let draft: [String: Any] = ["name": "Start work", "steps": [["kind": "command", "text": "npm run dev", "keeps_running": true]]]
+
+        _ = await tools.call("save_task", draft)
+        #expect(tasks.all.isEmpty)
+        #expect(presenter.asked.last?.contains("npm run dev") == true)
+
+        presenter.answer = true
+        _ = await tools.call("save_task", draft)
+        #expect(tasks.all.map(\.name) == ["Start work"])
+
+        // Refused before the user is asked, since a yes could not save it.
+        let asked = presenter.asked.count
+        _ = await tools.call("save_task", draft)
+        #expect(presenter.asked.count == asked)
+    }
+}
+
 /// Through `Tools.call`, the way the model reaches the desktop.
 struct GatedToolsTests {
     private let desktop = FakeDesktop()

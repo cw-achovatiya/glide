@@ -86,10 +86,11 @@ Start my day
   `package.json` that a signed command uses. The editor says so.
 - The safety gate receives only the saved words. Command output goes to the AI separately, never inside the text
   that grants permissions. The hands-free and spoken marks stay on every Ask Glide step.
-- A command is limited to 2,000 characters so the dangerous-command scan reads all of it. Hidden characters are
-  refused, and cards show commands through `ConfirmText.clean`.
+- A command may be a script of up to 50,000 characters; the dangerous-command scan reads it in overlapping
+  pieces so all of it is checked. Hidden characters are refused. Cards indent a script's later lines and name long
+  runs of spaces, so a command cannot look like another step.
 - A file that fails to load is never overwritten. Today the next save would replace it.
-- A task has at most 20 steps. A step over its limit cannot be approved.
+- There is no cap on steps or saved tasks. A step over its length limit cannot be approved.
 - Accepted limit: a signature has no version, so a step list the user signed earlier and later removed or edited
   can be written back and still be trusted.
 - Taken from `hark`: command output goes to a file, not a pipe; a timeout asks the command to stop and kills it

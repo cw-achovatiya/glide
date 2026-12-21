@@ -85,10 +85,12 @@ struct SavedTasksTests {
         #expect(try String(contentsOf: url, encoding: .utf8) == "not json")
     }
 
-    @Test func aCommandMustBeShortAndPlain() {
+    @Test func aCommandMayBeAScriptButNeverHideAnything() {
         let tasks = store()
         #expect(tasks.save(name: "Long", steps: [TaskStep(kind: .command, text: String(repeating: "a", count: TaskStep.commandLimit + 1))]) != nil)
-        #expect(tasks.save(name: "Hidden", steps: [TaskStep(kind: .command, text: "ls\nrm x")]) != nil)
+        #expect(tasks.save(name: "Script", steps: [TaskStep(kind: .command, text: "for f in *; do\n\techo $f\ndone")]) == nil)
+        #expect(tasks.save(name: "Hidden", steps: [TaskStep(kind: .command, text: "ls \u{202E}x mr")]) != nil)
+        #expect(tasks.save(name: "Two lines", steps: [TaskStep(kind: .open, text: "Notes\nMail")]) != nil)
         #expect(tasks.save(name: "Disguised", steps: [TaskStep(kind: .open, text: "safe.com\u{202E}moc.live")]) != nil)
     }
 

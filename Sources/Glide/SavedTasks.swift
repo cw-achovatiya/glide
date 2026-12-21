@@ -15,12 +15,13 @@ struct SavedTask: Codable, Hashable, Identifiable {
     /// Why these steps cannot be saved or allowed, in words for the user. The file may hold anything.
     var problem: String? {
         guard !steps.isEmpty, steps.allSatisfy({ !$0.text.isEmpty }) else { return "Give the task a name and say what Glide should do." }
-        guard steps.count <= TaskStep.countLimit else { return "A task can have up to \(TaskStep.countLimit) steps." }
         for step in steps {
             // What runs without the model is allowed by being read, so all of it must be readable.
             if step.kind != .ask {
                 guard (step.text + step.folder).unicodeScalars.count <= TaskStep.commandLimit else { return "Keep each command or thing to open under \(TaskStep.commandLimit) letters." }
-                guard !TypedRules.hasHiddenCharacter(step.text + step.folder) else { return "A command or thing to open must be one plain line, without hidden characters." }
+                // A command may be a script; its line breaks and tabs are shown, so they are not hidden.
+                let text = step.kind == .command ? step.text.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\t", with: " ") : step.text
+                guard !TypedRules.hasHiddenCharacter(text + step.folder) else { return "A command or thing to open can't have hidden characters, and only a command can span lines." }
             } else {
                 guard step.text.count <= SavedTasks.requestLimit else { return "That is too long for one task. Keep it under \(SavedTasks.requestLimit) letters." }
             }
@@ -55,7 +56,6 @@ struct SavedTask: Codable, Hashable, Identifiable {
 final class SavedTasks: ObservableObject {
     /// Has no key until `unlock`, so nothing in it is trusted before then.
     static let shared = SavedTasks(url: Journal.home.appendingPathComponent("saved-tasks.json"))
-    static let limit = 50
     static let requestLimit = 50_000
 
     @Published private(set) var all: [SavedTask] = []
@@ -125,21 +125,28 @@ final class SavedTasks: ObservableObject {
     func save(name: String, steps: [TaskStep], replacing original: SavedTask? = nil) -> String? {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         var steps = steps
-        for i in steps.indices { steps[i].text = steps[i].text.trimmingCharacters(in: .whitespacesAndNewlines) }
+        for i in steps.indices { steps[i].text = SavedTask.tidied(steps[i].text) }
         let task = SavedTask(name: name, steps: steps)
-        guard !name.isEmpty else { return "Give the task a name and say what Glide should do." }
-        if let problem = task.problem { return problem }
-        guard name.count <= 40 else { return "Use a shorter name, up to 40 letters." }
-        guard Routines.words(of: name).count >= 1 else { return "Use words in the name, so you can say it." }
         let index = original.flatMap { all.firstIndex(of: $0) }
-        guard !all.enumerated().contains(where: { $0.offset != index && Self.sameName($0.element.name, name) }) else { return "A saved task is already called that." }
+        if let refusal = refusal(of: task, at: index) { return refusal }
         // The file changed under the editor: saving as a new task would keep both.
         guard original == nil || index != nil else { return "That task changed while you were editing it. Close this and open it again." }
-        guard index != nil || all.count < Self.limit else { return "You can keep up to \(Self.limit) saved tasks. Remove one first." }
-        guard !unreadable else { return "Glide can't read your saved tasks file, so it won't overwrite it." }
         guard let key else { return "Glide can't reach your Keychain yet, so the task was not saved." }
         if let index { all[index] = signed(task, key) } else { all.append(signed(task, key)) }
         write()
+        return nil
+    }
+
+    /// Why `task` cannot be saved, at `index` when it replaces one; nil when it can.
+    func refusal(of task: SavedTask, at index: Int? = nil) -> String? {
+        guard !task.name.isEmpty else { return "Give the task a name and say what Glide should do." }
+        if let problem = task.problem { return problem }
+        guard task.name.count <= 40 else { return "Use a shorter name, up to 40 letters." }
+        guard !TypedRules.hasHiddenCharacter(task.name) else { return "A name must be one plain line, without hidden characters." }
+        guard Routines.words(of: task.name).count >= 1 else { return "Use words in the name, so you can say it." }
+        guard !all.enumerated().contains(where: { $0.offset != index && Self.sameName($0.element.name, task.name) }) else { return "A saved task is already called that." }
+        guard !unreadable else { return "Glide can't read your saved tasks file, so it won't overwrite it." }
+        guard !locked else { return "Glide can't reach your Keychain yet, so the task was not saved." }
         return nil
     }
 

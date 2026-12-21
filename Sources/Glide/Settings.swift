@@ -1421,7 +1421,7 @@ struct SavedTasksSection: View {
         } header: {
             Text("Saved tasks").id("saved")
         } footer: {
-            Text("Run one from the menu bar, or say \"run\" and its name. Command and Open steps run directly; what you ask Glide has the same checks as when you type it.")
+            Text("Run one from the menu bar, or say \"run\" and its name. Command and Open steps run directly; what you ask Glide has the same checks as when you type it. You can also tell Glide what to automate, and it drafts the task for you to check.")
         }
     }
 }
