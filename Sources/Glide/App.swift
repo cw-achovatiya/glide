@@ -1773,6 +1773,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.popover?.performClose(nil)
                 // A name sent while a question is open would be read as its answer, and its words as the request.
                 guard !self.ui.confirming else { return self.ui.flash("Answer Glide's question first", seconds: 3) }
+                // The menu greys its button out; Settings has one too.
+                guard Power.saved.assistantActive() else { return self.ui.flash("Glide is off", seconds: 3) }
                 self.run(task.name)
             }
         }
@@ -1942,6 +1944,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             w.model.chooseShortcut = { [weak self] action in MainActor.assumeIsolated { self?.chooseShortcut(for: action) } }
             w.model.clearShortcut = { [weak self] action in MainActor.assumeIsolated { self?.clearShortcut(for: action) } }
             w.model.newConversation = { [weak self] in self?.newConversation() }
+            w.model.runSaved = { [weak self] in self?.menuModel.runSaved($0) }
             w.model.improve = { [weak self] arguments in self?.improve(arguments) }
             w.model.isImproving = { [weak self] in self?.improver?.isRunning == true }
             w.model.takenKeys = { [weak self] in self?.takenKeys ?? [] }

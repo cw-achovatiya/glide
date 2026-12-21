@@ -17,9 +17,10 @@ struct SavedTask: Codable, Hashable, Identifiable {
         guard !steps.isEmpty, steps.allSatisfy({ !$0.text.isEmpty }) else { return "Give the task a name and say what Glide should do." }
         guard steps.count <= TaskStep.countLimit else { return "A task can have up to \(TaskStep.countLimit) steps." }
         for step in steps {
-            if step.kind == .command {
-                guard step.text.unicodeScalars.count <= TaskStep.commandLimit else { return "Keep each command under \(TaskStep.commandLimit) letters." }
-                guard !TypedRules.hasHiddenCharacter(step.text + step.folder) else { return "A command must be one plain line, without hidden characters." }
+            // What runs without the model is allowed by being read, so all of it must be readable.
+            if step.kind != .ask {
+                guard (step.text + step.folder).unicodeScalars.count <= TaskStep.commandLimit else { return "Keep each command or thing to open under \(TaskStep.commandLimit) letters." }
+                guard !TypedRules.hasHiddenCharacter(step.text + step.folder) else { return "A command or thing to open must be one plain line, without hidden characters." }
             } else {
                 guard step.text.count <= SavedTasks.requestLimit else { return "That is too long for one task. Keep it under \(SavedTasks.requestLimit) letters." }
             }
@@ -120,7 +121,8 @@ final class SavedTasks: ObservableObject {
         save(name: name, steps: [TaskStep(kind: .ask, text: request)])
     }
 
-    func save(name: String, steps: [TaskStep]) -> String? {
+    /// `replacing` is the task being edited, which keeps its place in the list.
+    func save(name: String, steps: [TaskStep], replacing original: SavedTask? = nil) -> String? {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         var steps = steps
         for i in steps.indices { steps[i].text = steps[i].text.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -129,11 +131,14 @@ final class SavedTasks: ObservableObject {
         if let problem = task.problem { return problem }
         guard name.count <= 40 else { return "Use a shorter name, up to 40 letters." }
         guard Routines.words(of: name).count >= 1 else { return "Use words in the name, so you can say it." }
-        guard !all.contains(where: { Self.sameName($0.name, name) }) else { return "A saved task is already called that." }
-        guard all.count < Self.limit else { return "You can keep up to \(Self.limit) saved tasks. Remove one first." }
+        let index = original.flatMap { all.firstIndex(of: $0) }
+        guard !all.enumerated().contains(where: { $0.offset != index && Self.sameName($0.element.name, name) }) else { return "A saved task is already called that." }
+        // The file changed under the editor: saving as a new task would keep both.
+        guard original == nil || index != nil else { return "That task changed while you were editing it. Close this and open it again." }
+        guard index != nil || all.count < Self.limit else { return "You can keep up to \(Self.limit) saved tasks. Remove one first." }
         guard !unreadable else { return "Glide can't read your saved tasks file, so it won't overwrite it." }
         guard let key else { return "Glide can't reach your Keychain yet, so the task was not saved." }
-        all.append(signed(task, key))
+        if let index { all[index] = signed(task, key) } else { all.append(signed(task, key)) }
         write()
         return nil
     }

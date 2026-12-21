@@ -397,6 +397,7 @@ final class SettingsModel: ObservableObject {
     @Published var scrollTarget: String?
     var changeShortcut: () -> Void = {}
     var resetBar: () -> Void = {}
+    var runSaved: (SavedTask) -> Void = { _ in }
     var chooseShortcut: (GlideAction) -> Void = { _ in }
     var clearShortcut: (GlideAction) -> Void = { _ in }
     var newConversation: () -> Void = {}
@@ -831,7 +832,7 @@ struct SettingsView: View {
         } footer: {
             Text("Work from any app. Click a key to change it.")
         }
-        SavedTasksSection(store: .shared)
+        SavedTasksSection(store: .shared, run: model.runSaved)
         Section {
             Picker(selection: model.binding({ Prefs.barAtBottom }, { Prefs.barAtBottom = $0 })) {
                 Text("Top of the screen").tag(false)
@@ -1373,42 +1374,54 @@ struct PersonalWordsSection: View {
 
 struct SavedTasksSection: View {
     @ObservedObject var store: SavedTasks
-    @State private var name = ""
-    @State private var request = ""
-    @State private var problem: String?
+    var run: (SavedTask) -> Void = { _ in }
+    @State private var editing: Editing?
+    @State private var removing: SavedTask?
+
+    /// The sheet's subject; no task for a new one.
+    private struct Editing: Identifiable {
+        let id = UUID()
+        var task: SavedTask?
+    }
 
     var body: some View {
         Section {
             ForEach(store.all) { task in
                 LabeledContent {
-                    Button { store.remove(task) } label: { Image(systemName: "trash") }
-                        .buttonStyle(.borderless)
-                        .help("Remove this saved task")
-                        .accessibilityLabel("Remove \(task.name)")
+                    HStack(spacing: 8) {
+                        Button("Run") { run(task) }
+                        Button("Edit") { editing = Editing(task: task) }
+                        Button { removing = task } label: { Image(systemName: "trash") }
+                            .buttonStyle(.borderless)
+                            .help("Remove this saved task")
+                            .accessibilityLabel("Remove \(task.name)")
+                    }
+                    .fixedSize()
                 } label: {
                     Text(task.name).lineLimit(1)
-                    Text(task.request).lineLimit(2)
-                }
-            }
-            TextField("New task name", text: $name, prompt: Text("Morning check"))
-            TextField("What Glide does", text: $request, prompt: Text("Open my calendar and tell me today's meetings"), axis: .vertical)
-                .lineLimit(1...4)
-            HStack {
-                Text(problem ?? " ").font(.caption).foregroundStyle(Color.red).lineLimit(1)
-                Spacer()
-                Button("Save task") {
-                    problem = store.save(name: name, request: request)
-                    if problem == nil {
-                        name = ""
-                        request = ""
+                    if !store.locked, !store.isTrusted(task) {
+                        Text("Changed outside Glide. Choose Edit to check it.").lineLimit(2)
+                    } else {
+                        // A request can be 50,000 characters; two lines never need more than this.
+                        Text(String(task.summary.prefix(300))).lineLimit(2)
                     }
                 }
-                .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || request.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            LabeledContent {
+                Button("New task…") { editing = Editing() }
+            } label: {
+                Text(store.all.isEmpty ? "No saved tasks yet" : "Add another task")
+                Text("For example: start your servers, open a project, then ask Glide to check your mail.")
+            }
+            .sheet(item: $editing) { TaskEditor(store: store, original: $0.task).toggleStyle(ThemedSwitch()) }
+            .confirmationDialog("Remove “\(removing?.name ?? "")”?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })) {
+                Button("Remove", role: .destructive) { removing.map(store.remove) }
+                Button("Cancel", role: .cancel) {}
             }
         } header: {
             Text("Saved tasks").id("saved")
         } footer: {
-            Text("Run one from the menu bar, or say \"run\" and its name. Glide does it fresh each time, with the same checks as when you type it.")
+            Text("Run one from the menu bar, or say \"run\" and its name. Command and Open steps run directly; what you ask Glide has the same checks as when you type it.")
         }
     }
 }

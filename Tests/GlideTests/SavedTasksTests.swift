@@ -89,6 +89,7 @@ struct SavedTasksTests {
         let tasks = store()
         #expect(tasks.save(name: "Long", steps: [TaskStep(kind: .command, text: String(repeating: "a", count: TaskStep.commandLimit + 1))]) != nil)
         #expect(tasks.save(name: "Hidden", steps: [TaskStep(kind: .command, text: "ls\nrm x")]) != nil)
+        #expect(tasks.save(name: "Disguised", steps: [TaskStep(kind: .open, text: "safe.com\u{202E}moc.live")]) != nil)
     }
 
     @Test func aLongPromptCanBeSavedUpToTheLimit() {
@@ -102,6 +103,19 @@ struct SavedTasksTests {
         #expect(tasks.save(name: "Leads", request: "Find 10 leads") == nil)
         #expect(tasks.save(name: "leads!", request: "Something else") != nil)
         #expect(tasks.save(name: "  ", request: "Find leads") != nil)
+    }
+
+    @Test func editingReplacesTheTaskWhereItWas() throws {
+        let saved = store()
+        #expect(saved.save(name: "Leads", request: "Find 10 leads") == nil)
+        #expect(saved.save(name: "Mail", request: "Check my mail") == nil)
+        let leads = try #require(saved.all.first)
+        #expect(saved.save(name: "mail", steps: leads.steps, replacing: leads) != nil)
+        #expect(saved.save(name: "New leads", steps: leads.steps, replacing: leads) == nil)
+        #expect(saved.all.map(\.name) == ["New leads", "Mail"])
+        #expect(saved.isTrusted(saved.all[0]))
+        // The editor was opened on a task that is no longer there.
+        #expect(saved.save(name: "Leads", steps: leads.steps, replacing: leads) != nil)
     }
 
     /// Asked for by a name that says "send", from the menu or by voice, a task grants only what typing its own words would.

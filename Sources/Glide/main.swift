@@ -208,6 +208,13 @@ if let i = arguments.firstIndex(of: "--shot") {
             ("menu-dont-interrupt", NSSize(width: 320, height: 470), AnyView(MenuPanel(model: { let m = MenuModel(); m.doNotInterrupt = { true }; m.status = { "Working on: Find 25 HR leads in Surat on LinkedIn" }; return m }(), missing: { [] }, setupLeft: { nil }, saved: { saved.all }))),
             ("menu-saved-empty", NSSize(width: 320, height: 428), AnyView(MenuPanel(model: MenuModel(), missing: { [] }, setupLeft: { nil }, saved: { [] }))),
             ("settings-saved-tasks", NSSize(width: 560, height: 420), form(SavedTasksSection(store: saved))),
+            ("task-editor-new", TaskEditor.size, AnyView(TaskEditor(store: saved).toggleStyle(ThemedSwitch()))),
+            ("task-editor-steps", NSSize(width: 520, height: 1700),AnyView(TaskEditor(store: saved, original: SavedTask(name: "Start my day with a very long name that goes on and on", steps: [
+                TaskStep(kind: .command, text: "docker compose up -d && git -C ~/Projects/interview-frontend pull --ff-only", folder: "~/Projects/Interview-backend"),
+                TaskStep(kind: .command, text: "npm run dev", folder: "~/Projects/interview-frontend", keepRunning: true),
+                TaskStep(kind: .open, text: "~/Projects/interview-frontend"),
+                TaskStep(kind: .ask, text: String(repeating: "Read my newest emails and tell me what needs a reply today. ", count: 40), asksFirst: true),
+            ]), height: 1700).toggleStyle(ThemedSwitch()))),
             ("settings-saved-tasks-empty", NSSize(width: 560, height: 300), form(SavedTasksSection(store: SavedTasks(url: savedFile.appendingPathExtension("none"))))),
             ("settings-never-touch", NSSize(width: 560, height: 360), form(NeverTouchSection(apps: untouchable, save: { _ in }))),
             ("settings-words", NSSize(width: 560, height: 260), form(PersonalWordsSection(text: .constant("Ansh\nSurat\ntheek hai\nTunnelQuiz")))),
