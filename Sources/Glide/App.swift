@@ -110,6 +110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var listener: Listener!
     private var typing: Dictate!
     private var handsFreeAfterDictation: DispatchWorkItem?
+    private var scriptTask: Task<Void, Never>?
     private let gate = Gate(recordsUsage: true)
     private struct Heard: Equatable {
         let text: String
@@ -200,7 +201,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Glide waits and the bar says so. A pause the user asked for lasts until Resume; one caused by them using the
     /// Mac ends by itself once they have been idle a few seconds.
     @MainActor private func yieldToUser(auto: Bool) {
-        guard working else { return }
+        // A task's own commands can't be paused.
+        guard working, scriptTask == nil else { return }
         let first = hold.take()
         if !auto { yieldTimer?.invalidate(); yieldTimer = nil }
         guard first else { return }
@@ -255,7 +257,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor private func giveUpIfStuck() {
-        guard working, stuckMessage == nil, patience.shouldGiveUp else { return }
+        // A task's own steps have their own time limits.
+        guard working, scriptTask == nil, stuckMessage == nil, patience.shouldGiveUp else { return }
         let doing = lastStep.map { " The last thing I tried was: \($0.prefix(1).lowercased() + $0.dropFirst())." } ?? ""
         stuckMessage = "I got stuck on that, so I stopped.\(doing) How should I go on?"
         stopTask(by: "stuck")
@@ -766,6 +769,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ui.flash("Accessibility is on. Voice typing and Esc now work.", seconds: 4)
     }
 
+    /// A saved task made only of steps Glide runs itself.
+    @MainActor private func runSteps(of task: SavedTask, askedAs request: String) {
+        guard !working, scriptTask == nil else { return ui.flash("Finish the current task first", seconds: 4) }
+        guard Power.saved.assistantActive() else { return ui.flash("Glide is off. \(Shortcuts.turnOnHint)", seconds: 3) }
+        if dictating { endDictation("Dictation is off.") }
+        ChatLog.shared.asked(task.name)
+        idleTimer?.invalidate()
+        cancelledByUser = false
+        working = true
+        ui.showWorking(task.name)
+        let system = nativeSystem()
+        let actions = TaskRunner.Actions(
+            confirm: { [ui] in await ui.confirm(ConfirmText.clean($0)) },
+            open: { target in
+                let result = await NativeExecutor(system: system).run(.open(target: target))
+                return result.ok ? nil : result.message
+            },
+            terminal: { await TaskRunner.openInTerminal($0, in: $1) },
+            progress: { [ui] in ui.showWorking($0) })
+        scriptTask = Task { @MainActor in
+            let outcome = await TaskRunner.run(task, askFirst: request.hasPrefix("(heard hands-free)"), actions: actions)
+            stepsEnded(task, outcome)
+        }
+    }
+
+    @MainActor private func stepsEnded(_ task: SavedTask, _ outcome: TaskRunner.Outcome) {
+        scriptTask = nil
+        ui.cancelConfirm()
+        working = false
+        ui.hide()
+        let message: String
+        switch outcome {
+        case .done(let line):
+            message = line.isEmpty ? "Done: \(task.name)" : "\(task.name): \(line)"
+            ui.flash(message, seconds: 4)
+        case .failed(let why):
+            message = why
+            ui.showCard(why)
+        case .stopped:
+            message = "Stopped."
+            ui.flash(message, seconds: 2)
+        }
+        ChatLog.shared.ended(.replied(message))
+        stopStreamWhenIdle()
+        if let next = afterStop {
+            afterStop = nil
+            run(next.text, attachments: next.pictures)
+        } else if !cancelledByUser, let next = requests.next(after: message) {
+            run(next)
+        }
+    }
+
     /// Off the main thread: the Keychain can wait on a system prompt.
     private func loadTaskKey() {
         DispatchQueue.global(qos: .userInitiated).async {
@@ -805,7 +860,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let savedTask = saved != nil
         if let saved {
             guard SavedTasks.shared.isTrusted(saved) else { return askToTrust(saved) }
-            guard saved.steps.map(\.kind) == [.ask] else { return ui.flash("This version of Glide can't run that task's steps yet", seconds: 5) }
+            if saved.steps.map(\.kind) != [.ask] {
+                guard !saved.steps.contains(where: { $0.kind == .ask }) else { return ui.flash("This version of Glide can't run that task's steps yet", seconds: 5) }
+                return runSteps(of: saved, askedAs: text)
+            }
             text = SavedTasks.text(for: saved, askedAs: text)
             allowInstant = false
         }
@@ -833,6 +891,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 ui.answer(reply == .yes)
             }
             return
+        }
+        // Nothing else runs beside a task's own steps: there is no agent task for it to join.
+        if scriptTask != nil {
+            if attachments.isEmpty { requests.add(text) } else { afterStop = (text, attachments) }
+            return ui.flash("Got it. I'll do this next: \(spokenText(text))", seconds: 4)
         }
         if working, stopping {
             // It would join the task being stopped, and be lost or run with nothing on screen to stop it.
@@ -1054,6 +1117,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if working, reason != "stuck" { NSSound(named: "Pop")?.play() }
         ui.cancelConfirm()
         Speaker.shared.stop()
+        if let scriptTask {
+            cancelledByUser = true
+            requests.clear()
+            afterStop = nil
+            scriptTask.cancel()
+            return
+        }
         guard working else {
             requests.clear()
             calm.on = false
@@ -1110,7 +1180,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor private func handle(_ event: AgentEvent) {
-        if FinishGuard.isStale(event, working: working, stopping: stopping) { return }
+        // No agent task runs beside a saved task's own steps, so anything arriving now is a late one.
+        if scriptTask != nil || FinishGuard.isStale(event, working: working, stopping: stopping) { return }
         let agentStopped = if case .stopped(byAgent: true) = event { true } else { false }
         let event = FinishGuard.ending(event)
         var ending = ""
@@ -1572,7 +1643,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // An Esc that answers a confirmation is a No, not a pause.
                 guard self.working, !ConfirmKeyCapture.owns(event) else { return }
                 // Paused: Esc ends the task. Acting: one Esc pauses it, and the bar shows that it did.
-                if self.hold.on || Date().timeIntervalSince(self.lastEscape) < 0.8 {
+                // A command can't be paused, so one Esc ends a task's own steps.
+                if self.scriptTask != nil || self.hold.on || Date().timeIntervalSince(self.lastEscape) < 0.8 {
                     self.stopTask(by: "escape")
                 } else if self.safety.interruptible {
                     self.yieldToUser(auto: false)
@@ -1776,6 +1848,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             stopStreamWhenIdle()
             ui.cancelConfirm()
+            cancelledByUser = scriptTask != nil || cancelledByUser
+            scriptTask?.cancel()
             agent?.reset()
             safety?.end()
             requests.clear()
@@ -1783,7 +1857,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             currentTask = nil
             gate.workingOn(nil)
             patience.end()
-            working = false
+            // A task's commands take a moment to end; `stepsEnded` marks Glide idle once they have.
+            if scriptTask == nil { working = false }
             calm.on = false
             stopping = false
             afterStop = nil

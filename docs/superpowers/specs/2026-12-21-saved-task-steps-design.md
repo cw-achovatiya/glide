@@ -120,7 +120,7 @@ Each phase is usable alone and gets its own tests, hang and crash review, and co
 | 2 | Runner for Open and Command: order, stop, timeout, output | new `TaskRunner.swift`, `App.swift` | Failure stops the task; Stop kills the child processes; large output does not hang |
 | 3 | Ask Glide step and hand-over of output | `App.swift`, `Agent.swift` | Command output grants nothing |
 | 4 | Editor and menu | `Settings.swift`, `MenuPanel.swift` | Screenshots of empty, long and many-step tasks |
-| 5 | Draft from a description | `App.swift`, `Tools.swift` | A draft cannot run before Save |
+| 5 | Glide makes the task itself: asking for an automation by voice or chat, or describing it in the editor, gives it a tool that proposes name and steps; a card shows every step and only a yes saves it | `App.swift`, `Tools.swift`, `MCPServer.swift` | A proposal cannot run or be saved without the yes; a hands-free yes does not count |
 | Later | Schedule ("every weekday at 9") | | Separate design: sleep, missed runs, unattended approval |
 
 ## Open decisions
