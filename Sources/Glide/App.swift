@@ -110,6 +110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var listener: Listener!
     private var typing: Dictate!
     private var handsFreeAfterDictation: DispatchWorkItem?
+    private var loadingTaskKey = false
     private var scriptTask: Task<Void, Never>?
     /// Set while a saved task's Ask step is with the model.
     private var askStep: CheckedContinuation<TaskRunner.Answer, Never>?
@@ -865,9 +866,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Off the main thread: the Keychain can wait on a system prompt.
     private func loadTaskKey() {
+        guard SavedTasks.shared.locked, !loadingTaskKey else { return }
+        loadingTaskKey = true
         DispatchQueue.global(qos: .userInitiated).async {
             let key = TaskKey.keychain()
-            DispatchQueue.main.async { SavedTasks.shared.unlock(key) }
+            DispatchQueue.main.async { [weak self] in
+                self?.loadingTaskKey = false
+                SavedTasks.shared.unlock(key)
+            }
         }
     }
 
@@ -878,6 +884,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             loadTaskKey()
             return ui.flash("Glide can't reach your Keychain yet. Try the task again in a moment.", seconds: 5)
         }
+        // A new card answers an open one with No, and a task in progress would do the same to this one.
+        guard !ui.confirming, !working, scriptTask == nil else { return ui.flash("Finish the current task first", seconds: 3) }
         if let problem = task.problem {
             return ui.flash("“\(task.name)” was changed outside Glide and can't run. \(problem)", seconds: 8)
         }
@@ -1928,7 +1936,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             patience.end()
             // A task's commands take a moment to end; `stepsEnded` marks Glide idle once they have.
             if scriptTask == nil || askStep != nil { working = false }
-            // The reset model sends no end, so the waiting steps are told here.
+            // The reset model sends no end, so the waiting steps are told here. Their result stays out of the new chat.
+            stepsAskedModel = false
             askEnded(.stopped)
             calm.on = false
             stopping = false
@@ -1940,6 +1949,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor private func showSettings(_ tab: SettingsTab, scrollTo section: String? = nil) {
+        // Tries again if the Keychain could not be read earlier, so tasks can still be saved.
+        loadTaskKey()
         if settings == nil {
             let w = SettingsWindow()
             w.model.changeShortcut = { [weak self] in self?.changeShortcut() }

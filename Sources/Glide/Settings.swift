@@ -429,6 +429,7 @@ struct SettingsView: View {
     @ObservedObject var model: SettingsModel
     @AppStorage(Theme.key) private var theme = Theme.standard
     @StateObject private var health = HealthCheck()
+    @StateObject private var taskSheets = TaskSheets()
     @ObservedObject private var updater = Updater.shared
     @ObservedObject private var speech = SpeechModelStore.shared
 
@@ -469,6 +470,7 @@ struct SettingsView: View {
                     .padding(.bottom, 2)
                 ScrollViewReader { proxy in
                     Form { content }
+                        .modifier(SavedTaskSheets(store: .shared, sheets: taskSheets))
                         .formStyle(.grouped)
                         .scrollContentBackground(.hidden)
                         .onChange(of: model.scrollTarget, initial: true) { _, target in
@@ -832,7 +834,7 @@ struct SettingsView: View {
         } footer: {
             Text("Work from any app. Click a key to change it.")
         }
-        SavedTasksSection(store: .shared, run: model.runSaved)
+        SavedTasksSection(store: .shared, run: model.runSaved, sheets: taskSheets)
         Section {
             Picker(selection: model.binding({ Prefs.barAtBottom }, { Prefs.barAtBottom = $0 })) {
                 Text("Top of the screen").tag(false)
@@ -1372,17 +1374,40 @@ struct PersonalWordsSection: View {
     }
 }
 
-struct SavedTasksSection: View {
-    @ObservedObject var store: SavedTasks
-    var run: (SavedTask) -> Void = { _ in }
-    @State private var editing: Editing?
-    @State private var removing: SavedTask?
-
+/// The editor and the remove question for saved tasks.
+final class TaskSheets: ObservableObject {
     /// The sheet's subject; no task for a new one.
-    private struct Editing: Identifiable {
+    struct Editing: Identifiable {
         let id = UUID()
         var task: SavedTask?
     }
+
+    @Published var editing: Editing?
+    @Published var removing: SavedTask?
+}
+
+/// Hung on the whole form: a row scrolled out of sight may not exist, and could show neither.
+struct SavedTaskSheets: ViewModifier {
+    let store: SavedTasks
+    @ObservedObject var sheets: TaskSheets
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(item: $sheets.editing) {
+                TaskEditor(store: store, original: $0.task, height: TaskEditor.height(inside: NSApp.keyWindow)).toggleStyle(ThemedSwitch())
+            }
+            .confirmationDialog("Remove “\(sheets.removing?.name ?? "")”?",
+                                isPresented: Binding(get: { sheets.removing != nil }, set: { if !$0 { sheets.removing = nil } })) {
+                Button("Remove", role: .destructive) { sheets.removing.map(store.remove) }
+                Button("Cancel", role: .cancel) {}
+            }
+    }
+}
+
+struct SavedTasksSection: View {
+    @ObservedObject var store: SavedTasks
+    var run: (SavedTask) -> Void = { _ in }
+    var sheets = TaskSheets()
 
     var body: some View {
         Section {
@@ -1390,8 +1415,8 @@ struct SavedTasksSection: View {
                 LabeledContent {
                     HStack(spacing: 8) {
                         Button("Run") { run(task) }
-                        Button("Edit") { editing = Editing(task: task) }
-                        Button { removing = task } label: { Image(systemName: "trash") }
+                        Button("Edit") { sheets.editing = .init(task: task) }
+                        Button { sheets.removing = task } label: { Image(systemName: "trash") }
                             .buttonStyle(.borderless)
                             .help("Remove this saved task")
                             .accessibilityLabel("Remove \(task.name)")
@@ -1408,15 +1433,10 @@ struct SavedTasksSection: View {
                 }
             }
             LabeledContent {
-                Button("New task…") { editing = Editing() }
+                Button("New task…") { sheets.editing = .init() }
             } label: {
                 Text(store.all.isEmpty ? "No saved tasks yet" : "Add another task")
                 Text("For example: start your servers, open a project, then ask Glide to check your mail.")
-            }
-            .sheet(item: $editing) { TaskEditor(store: store, original: $0.task).toggleStyle(ThemedSwitch()) }
-            .confirmationDialog("Remove “\(removing?.name ?? "")”?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })) {
-                Button("Remove", role: .destructive) { removing.map(store.remove) }
-                Button("Cancel", role: .cancel) {}
             }
         } header: {
             Text("Saved tasks").id("saved")

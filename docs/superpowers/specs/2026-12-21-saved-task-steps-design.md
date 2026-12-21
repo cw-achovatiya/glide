@@ -81,7 +81,9 @@ Start my day
 - **The saved file is not trusted.** With file access on, the AI can write to `~/.glide`. Glide signs every step
   of every type (type, text, folder, run mode, task id, position) with a key kept in the Keychain. A missing or
   wrong signature means the step does not run until the user approves it again. Any Keychain error also means it
-  does not run. Ad-hoc signed local builds may make macOS ask for Keychain access after a rebuild.
+  does not run. The key is made and read
+  with Apple's `security` tool, because macOS would ask for the Keychain password after every update of an ad-hoc
+  signed app. So a program that can already run commands can read the key.
 - Limits of signing: with terminal access on, the AI can already run commands, and it can edit files such as
   `package.json` that a signed command uses. The editor says so.
 - The safety gate receives only the saved words. Command output goes to the AI separately, never inside the text

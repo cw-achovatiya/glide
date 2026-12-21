@@ -117,7 +117,7 @@ struct TaskRunnerTests {
     }
 
     @Test func theFolderStaysOneWordInTerminal() {
-        #expect(TaskRunner.terminalLine("ls", in: "/tmp/it's here") == #"cd '/tmp/it'\''s here' && ls"#)
+        #expect(TaskRunner.terminalLine("ls", in: "/tmp/it's here") == #"cd '/tmp/it'\''s here' && /bin/zsh -c 'ls'"#)
         #expect(TaskRunner.terminalLine("a\nb", in: "/tmp") == "cd '/tmp' && /bin/zsh -c 'a\nb'")
     }
 
@@ -125,6 +125,7 @@ struct TaskRunnerTests {
         let filler = String(repeating: "echo ok\n", count: 1_000)
         #expect(TaskRunner.isDangerous(filler + "rm -rf ~/Documents\n" + filler))
         #expect(!TaskRunner.isDangerous(filler))
+        #expect(TaskRunner.isDangerous("r\\\nm -rf ~"))
         #expect(TaskRunner.isDangerous("rm" + String(repeating: " ", count: 3_000) + "-rf ~"))
         #expect(TaskRunner.isDangerous("rm " + String(repeating: "\\\n", count: 1_500) + "-rf ~"))
         #expect(TaskRunner.isDangerous("rm -" + String(repeating: "f", count: 2_500) + " -r ~"))

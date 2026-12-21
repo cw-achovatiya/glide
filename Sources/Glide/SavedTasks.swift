@@ -29,6 +29,12 @@ struct SavedTask: Codable, Hashable, Identifiable {
         return nil
     }
 
+    var unsigned: SavedTask {
+        var task = self
+        for i in task.steps.indices { task.steps[i].signature = "" }
+        return task
+    }
+
     private enum CodingKeys: String, CodingKey { case name, steps, request }
 
     /// Tasks saved before steps existed hold only `request`.
@@ -127,7 +133,8 @@ final class SavedTasks: ObservableObject {
         var steps = steps
         for i in steps.indices { steps[i].text = SavedTask.tidied(steps[i].text) }
         let task = SavedTask(name: name, steps: steps)
-        let index = original.flatMap { all.firstIndex(of: $0) }
+        // Signing it again while the editor is open is not a change to it.
+        let index = original.flatMap { old in all.firstIndex { $0.unsigned == old.unsigned } }
         if let refusal = refusal(of: task, at: index) { return refusal }
         // The file changed under the editor: saving as a new task would keep both.
         guard original == nil || index != nil else { return "That task changed while you were editing it. Close this and open it again." }

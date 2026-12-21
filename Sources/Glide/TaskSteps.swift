@@ -1,6 +1,5 @@
 import CryptoKit
 import Foundation
-import Security
 
 /// One thing a saved task does.
 struct TaskStep: Codable, Hashable {
@@ -52,7 +51,8 @@ extension SavedTask {
     static func readable(_ text: String) -> String {
         text.split(separator: "\n", omittingEmptySubsequences: false).map { line in
             ConfirmText.clean(line.replacingOccurrences(of: "\t", with: "    ")
-                .replacingOccurrences(of: "(?<=\\S) {8,}", with: " ‹many spaces› ", options: .regularExpression))
+                // Wide and blank-looking characters pad a line as well as ordinary spaces do.
+                .replacingOccurrences(of: "(?<=\\S)[\\p{Zs}\u{2800}\u{3164}\u{FFA0}]{8,}", with: " ‹many spaces› ", options: .regularExpression))
         }.joined(separator: "\n      ")
     }
 
@@ -91,24 +91,46 @@ struct TaskKey {
     let isNew: Bool
 
     /// Nil on any Keychain failure, so that nothing is trusted. May wait on a system prompt: never call on the main thread.
-    static func keychain(service: String = "Glide saved tasks") -> TaskKey? {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: "key"]
-        var read = query
-        read[kSecReturnData as String] = true
-        var item: CFTypeRef?
-        switch SecItemCopyMatching(read as CFDictionary, &item) {
-        case errSecSuccess:
-            guard let data = item as? Data, data.count == 32 else { return nil }
-            return TaskKey(key: SymmetricKey(data: data), isNew: false)
-        case errSecItemNotFound:
-            let key = SymmetricKey(size: .bits256)
-            var add = query
-            add[kSecValueData as String] = key.withUnsafeBytes { Data($0) }
-            guard SecItemAdd(add as CFDictionary, nil) == errSecSuccess else { return nil }
-            return TaskKey(key: key, isNew: true)
-        default:
+    ///
+    /// Goes through Apple's `security` tool: macOS ties an item Glide makes itself to that one ad-hoc signed build,
+    /// and would ask for the Keychain password after every update.
+    static func keychain(service: String = "Glide saved tasks key") -> TaskKey? {
+        let item = "-s \"\(service)\" -a key"
+        func read() -> (status: Int32, key: Data?)? {
+            guard let found = security(["find-generic-password", "-s", service, "-a", "key", "-w"]) else { return nil }
+            let data = Data(base64Encoded: found.output.trimmingCharacters(in: .whitespacesAndNewlines))
+            return (found.status, data?.count == 32 ? data : nil)
+        }
+        guard let first = read() else { return nil }
+        if first.status == 0 { return first.key.map { TaskKey(key: SymmetricKey(data: $0), isNew: false) } }
+        // 44: there is no such item. Anything else is a Keychain that can't be read just now.
+        guard first.status == 44 else { return nil }
+        let made = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        // Given on standard input, so the key never shows in the list of running processes.
+        guard security(["-i"], input: "add-generic-password \(item) -w \(made.base64EncodedString())\n") != nil,
+              read()?.key == made else { return nil }
+        return TaskKey(key: SymmetricKey(data: made), isNew: true)
+    }
+
+    private static func security(_ arguments: [String], input: String = "") -> (status: Int32, output: String)? {
+        let process = Process(), stdin = Pipe(), stdout = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        process.arguments = arguments
+        process.standardInput = stdin
+        process.standardOutput = stdout
+        process.standardError = FileHandle.nullDevice
+        let ended = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in ended.signal() }
+        guard (try? process.run()) != nil else { return nil }
+        try? stdin.fileHandleForWriting.write(contentsOf: Data(input.utf8))
+        try? stdin.fileHandleForWriting.close()
+        // Long enough to type the password of a locked Keychain. The output is far smaller than a pipe holds.
+        guard ended.wait(timeout: .now() + 60) == .success else {
+            process.terminate()
             return nil
         }
+        let output = (try? stdout.fileHandleForReading.readToEnd()).flatMap { $0 }
+        return (process.terminationStatus, String(decoding: output ?? Data(), as: UTF8.self))
     }
 
     /// A key that exists only while Glide runs, for tests and screenshots.

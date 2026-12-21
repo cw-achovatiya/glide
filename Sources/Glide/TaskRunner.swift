@@ -118,7 +118,8 @@ enum TaskRunner {
     /// The scan reads only the start and end of a long text, so a long script is given to it a line at a time,
     /// with continued lines joined and padding removed. A line still too long to read whole counts as dangerous.
     static func isDangerous(_ command: String) -> Bool {
-        let tidy = command.replacingOccurrences(of: "\\\n", with: " ")
+        // The shell drops a backslash before a line break altogether, even in the middle of a word.
+        let tidy = command.replacingOccurrences(of: "\\\n", with: "")
             .replacingOccurrences(of: "[ \t]+", with: " ", options: .regularExpression)
         let size = TypedRules.maxScanned
         if tidy.unicodeScalars.count <= size { return TypedRules.isDangerousShell(tidy) }
@@ -126,13 +127,12 @@ enum TaskRunner {
         return joined.split(separator: "\n").contains { $0.unicodeScalars.count > size || TypedRules.isDangerousShell(String($0)) }
     }
 
-    /// The shell text Terminal is given. A script goes to zsh as one word: typed line by line into the user's own
-    /// shell, its comments would run and `set -e` would close the window.
+    /// The shell text Terminal is given. The command goes to zsh as one word: typed raw into the user's own shell,
+    /// `!` would pull in their history, comments would run and `set -e` would close the window.
     static func terminalLine(_ command: String, in folder: String) -> String {
         func quoted(_ text: String) -> String { "'\(text.replacingOccurrences(of: "'", with: #"'\''"#))'" }
         // A tab typed into a shell asks it to complete the word.
-        let script = command.contains("\n") ? "/bin/zsh -c " + quoted(command.replacingOccurrences(of: "\t", with: "    ")) : command
-        return "cd \(quoted(folder)) && \(script)"
+        return "cd \(quoted(folder)) && /bin/zsh -c \(quoted(command.replacingOccurrences(of: "\t", with: "    ")))"
     }
 
     static func openInTerminal(_ command: String, in folder: String) async -> String? {

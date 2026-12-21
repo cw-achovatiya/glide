@@ -42,9 +42,16 @@ struct TaskEditor: View {
     @State private var name: String
     @State private var drafts: [Draft]
     @State private var problem: String?
+    @State private var discarding = false
     @Environment(\.dismiss) private var dismiss
 
     static let size = CGSize(width: 520, height: 560)
+
+    /// Leaves a margin inside the window the sheet hangs from, which can be as short as 420 points.
+    @MainActor static func height(inside window: NSWindow?) -> CGFloat {
+        guard let window = window?.sheetParent ?? window else { return size.height }
+        return min(size.height, window.frame.height - 64)
+    }
 
     init(store: SavedTasks, original: SavedTask? = nil, height: CGFloat = TaskEditor.size.height) {
         self.store = store
@@ -80,17 +87,26 @@ struct TaskEditor: View {
                         Label("Add step", systemImage: "plus")
                     }
                     .menuStyle(.button)
+                    .menuIndicator(.hidden)
                     .fixedSize()
                 } footer: {
-                    Text("Steps run from top to bottom and stop at the first one that fails. Command and Open steps use no AI.")
+                    Text("Steps run in order and stop if one fails.")
                 }
             }
             .formStyle(.grouped)
+            // Always-on scroll bars are a heavy grey strip on this dark sheet; scrolling works without them.
+            .scrollIndicators(.never)
             Divider()
             HStack(spacing: 8) {
                 Text(problem ?? " ").font(.caption).foregroundStyle(Color.red).lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                // Esc is this button too, and must not throw away a long script unasked.
+                Button("Cancel") { if changed { discarding = true } else { dismiss() } }
+                    .keyboardShortcut(.cancelAction)
+                    .confirmationDialog("Discard your changes?", isPresented: $discarding) {
+                        Button("Discard", role: .destructive) { dismiss() }
+                        Button("Keep editing", role: .cancel) {}
+                    }
                 Button(original == nil ? "Save task" : "Save changes", action: save)
                     .keyboardShortcut(.defaultAction)
             }
@@ -98,6 +114,10 @@ struct TaskEditor: View {
             .frame(height: 56)
         }
         .frame(width: Self.size.width, height: height)
+    }
+
+    private var changed: Bool {
+        name != (original?.name ?? "") || drafts.map(\.step) != (original?.steps ?? [TaskStep(kind: .ask, text: "")])
     }
 
     private func section(_ draft: Binding<Draft>) -> some View {
@@ -169,7 +189,8 @@ struct TaskEditor: View {
                 TextEditor(text: step.text)
                     .font(.system(size: 13))
                     .scrollContentBackground(.hidden)
-                    .frame(height: 132)
+                    .scrollIndicators(.never)
+                    .frame(height: max(64, min(132, height - 428)))
                     .padding(6)
                     .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .textBackgroundColor)))
                     .accessibilityLabel("What to ask")
@@ -182,7 +203,7 @@ struct TaskEditor: View {
     private func chosen(_ label: String, text: Binding<String>, prompt: String, folders: Bool, files: Bool) -> some View {
         HStack {
             TextField(label, text: text, prompt: Text(prompt), axis: .vertical)
-                .lineLimit(1...40)
+                .lineLimit(nil)
             Button("Choose…") {
                 let panel = NSOpenPanel()
                 panel.canChooseDirectories = folders

@@ -209,6 +209,7 @@ if let i = arguments.firstIndex(of: "--shot") {
             ("menu-saved-empty", NSSize(width: 320, height: 428), AnyView(MenuPanel(model: MenuModel(), missing: { [] }, setupLeft: { nil }, saved: { [] }))),
             ("settings-saved-tasks", NSSize(width: 560, height: 420), form(SavedTasksSection(store: saved))),
             ("task-editor-new", TaskEditor.size, AnyView(TaskEditor(store: saved).toggleStyle(ThemedSwitch()))),
+            ("task-editor-small", NSSize(width: 520, height: 496), AnyView(TaskEditor(store: saved, height: 496).toggleStyle(ThemedSwitch()))),
             ("task-editor-steps", NSSize(width: 520, height: 1700),AnyView(TaskEditor(store: saved, original: SavedTask(name: "Start my day with a very long name that goes on and on", steps: [
                 TaskStep(kind: .command, text: "docker compose up -d && git -C ~/Projects/interview-frontend pull --ff-only", folder: "~/Projects/Interview-backend"),
                 TaskStep(kind: .command, text: "npm run dev", folder: "~/Projects/interview-frontend", keepRunning: true),
