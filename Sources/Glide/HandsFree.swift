@@ -556,7 +556,12 @@ final class Listener {
                 guard let self, self.running, note.object as? AVAudioEngine === self.engine else { return }
                 // Pointing the engine at the built-in microphone can report a change of its own as it starts.
                 // Echo cancellation can rebuild the device as it starts, too.
-                if self.onBuiltIn || self.voiceProcessing, Date().timeIntervalSince(self.engineStarted) < 1 { return }
+                let sinceStart = Date().timeIntervalSince(self.engineStarted)
+                if self.onBuiltIn || self.voiceProcessing, sinceStart < 1 { return }
+                if Self.echoCancellationKeepsRebuilding(active: self.voiceProcessing, sinceStart: sinceStart) {
+                    self.voiceProcessingFailed = true
+                    VoiceLog.add("hands-free: echo cancellation keeps changing the audio device, listening without it")
+                }
                 self.restartEngine("audio device changed")
             }
         }
@@ -712,6 +717,12 @@ final class Listener {
     /// a microphone picked by hand, whose setting the echo-cancelling unit may not keep.
     nonisolated static func usesVoiceProcessing(allowed: Bool, outputPrivate: Bool, failedBefore: Bool, otherMicrophone: Bool) -> Bool {
         allowed && !outputPrivate && !failedBefore && !otherMicrophone
+    }
+
+    /// A device change soon after echo cancellation started is its own doing on some Macs: restarting would
+    /// rebuild the device again, each time on the main thread.
+    nonisolated static func echoCancellationKeepsRebuilding(active: Bool, sinceStart: TimeInterval) -> Bool {
+        active && sinceStart < 10
     }
 
     /// Falls back to the microphone without echo cancellation, as it ran before, for the rest of this launch.

@@ -35,6 +35,12 @@ struct MultiChannelMicTests {
         #expect(second == [false, false, true])
     }
 
+    @Test func aDeviceChangeSoonAfterEchoCancellationStartedTurnsItOff() {
+        #expect(Listener.echoCancellationKeepsRebuilding(active: true, sinceStart: 3))
+        #expect(!Listener.echoCancellationKeepsRebuilding(active: true, sinceStart: 60))
+        #expect(!Listener.echoCancellationKeepsRebuilding(active: false, sinceStart: 3))
+    }
+
     @Test func savedAudioFromManyChannelsIsNotSilent() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("glide-mic-test-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
