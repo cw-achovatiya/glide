@@ -1058,8 +1058,10 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         pillHiding = true
         pill.ignoresMouseEvents = true
         let mine = generation
+        VoiceLog.add("clicks: bar fading out, ignores clicks until it is gone")
         fadeOut(pill, shrink: true) { [weak self] in
             guard let self, self.generation == mine else { return }
+            VoiceLog.add("clicks: bar gone")
             self.pill.orderOut(nil)
             self.pillHiding = false
             self.model.running = false
@@ -1258,6 +1260,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     }
 
     func setPassThrough(_ on: Bool) {
+        if on != passThrough { VoiceLog.add("clicks: Glide's windows \(on ? "ignore clicks while Glide acts" : "take clicks again")") }
         passThrough = on
         pill.ignoresMouseEvents = on
         card?.ignoresMouseEvents = on
