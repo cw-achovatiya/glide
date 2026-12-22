@@ -359,6 +359,7 @@ enum ACP {
     static func prompt(_ content: [[String: Any]], images: Bool = true) -> [[String: Any]] {
         var dropped = 0
         var blocks: [[String: Any]] = content.compactMap { block in
+            if block["type"] as? String == "document" { return ["type": "text", "text": Attachments.words(of: block)] }
             if let source = block["source"] as? [String: Any] {
                 guard images else {
                     dropped += 1

@@ -22,6 +22,13 @@ struct TaskPlan: Codable, Equatable {
     var steps: [Step]
     /// When the user last spoke to this plan. Glide carries it on by itself only for an hour after that.
     var since: Date
+    /// Made from speech Glide only overheard, so resuming it keeps that request's checks.
+    var overheard: Bool?
+
+    var resumeRequest: String {
+        (overheard == true ? "(heard hands-free) " : "")
+            + "Resume the unfinished plan. Check the screen first and skip any step that already took effect. Carry on."
+    }
 
     var current: Int? { steps.firstIndex { $0.state != .done } }
     var doneCount: Int { steps.filter { $0.state == .done }.count }
@@ -103,7 +110,7 @@ final class Planner {
     var progressedThisTurn: Bool { lock.withLock { progressed } }
     var block: String? { lock.withLock { plan?.block(paused: !running) } }
 
-    func set(goal: String, steps raw: [String]) throws -> String {
+    func set(goal: String, steps raw: [String], overheard: Bool = false) throws -> String {
         let goal = TaskPlan.clip(goal, 300)
         let steps = raw.map { TaskPlan.clip($0, 200) }.filter { !$0.isEmpty }
         guard !goal.isEmpty else { throw GlideError("'goal' must be a short sentence") }
@@ -115,11 +122,12 @@ final class Planner {
                     throw GlideError("a plan has at most \(TaskPlan.maxSteps) steps; merge steps instead")
                 }
                 plan?.steps += added.map { TaskPlan.Step(text: $0) }
+                if overheard { plan?.overheard = true }
                 return added.isEmpty ? "No new steps; the plan is unchanged. Steps are never removed." : "Added \(added.count) step(s). Steps are never removed."
             }
             guard steps.count >= 2 else { throw GlideError("a plan needs at least 2 steps; do a one-step job without one") }
             guard steps.count <= TaskPlan.maxSteps else { throw GlideError("a plan has at most \(TaskPlan.maxSteps) steps; merge steps instead") }
-            plan = TaskPlan(goal: goal, steps: steps.map { TaskPlan.Step(text: $0) }, since: now())
+            plan = TaskPlan(goal: goal, steps: steps.map { TaskPlan.Step(text: $0) }, since: now(), overheard: overheard ? true : nil)
             running = true
             mayResume = true
             return "Plan saved: \(steps.count) steps. The user sees it as a checklist."

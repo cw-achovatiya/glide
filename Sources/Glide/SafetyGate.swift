@@ -132,9 +132,9 @@ enum RiskRules {
     }
 
     /// What the user's own words already permit, once each. Paying is never among them.
-    static func granted(by request: String, askBeforeSending: Bool) -> Set<Risk> {
+    static func granted(by request: String, askBeforeSending: Bool, forbidden: Bool? = nil) -> Set<Risk> {
         if request.hasPrefix("(heard hands-free)") { return [] }
-        if forbidsSending(request) { return [] }
+        if forbidden ?? forbidsSending(request) { return [] }
         var allowed: Set<Risk> = []
         if matches(request, #"\b(send|bhej\w*)\b"#) { allowed.insert(.send) }
         if matches(request, #"\b(post|publish|tweet)\b"#) { allowed.insert(.post) }
@@ -454,6 +454,7 @@ final class SafetyGate {
     private let probe: (Action) async -> ActionTarget?
     private let askBeforeSending: () -> Bool
     private let ultraFree: () -> Bool
+    private let unrestricted: () -> Bool
     private let now: () -> Date
     /// The plain text a paste would put in, or nil when there is none or it cannot be read in time.
     private let pasteboard: () async -> String?
@@ -469,15 +470,18 @@ final class SafetyGate {
     private var asking = false
     private var request = ""
     private var sendForbidden = false
+    private var overheard = false
 
     init(probe: @escaping (Action) async -> ActionTarget? = { _ in nil },
          askBeforeSending: @escaping () -> Bool = { Prefs.askBeforeSending },
          ultraFree: @escaping () -> Bool = { Prefs.ultraFree },
+         unrestricted: @escaping () -> Bool = { Prefs.unrestricted },
          now: @escaping () -> Date = Date.init,
          pasteboard: @escaping () async -> String? = { await SafetyGate.pastedText() }) {
         self.probe = probe
         self.askBeforeSending = askBeforeSending
         self.ultraFree = ultraFree
+        self.unrestricted = unrestricted
         self.now = now
         self.pasteboard = pasteboard
     }
@@ -534,13 +538,18 @@ final class SafetyGate {
         return try await body()
     }
 
-    func begin(request: String) {
-        let grants = RiskRules.granted(by: request, askBeforeSending: askBeforeSending())
+    /// `joining`: the words add to a running task, which stays overheard, or told not to send, if it was.
+    func begin(request: String, joining: Bool = false) {
+        // Scanned once: on a very long prompt each scan takes a noticeable moment.
+        let forbids = RiskRules.forbidsSending(request)
+        let grants = RiskRules.granted(by: request, askBeforeSending: askBeforeSending(), forbidden: forbids)
         lock.withLock {
             allowed = grants
             typingApproved = []
             self.request = request
-            sendForbidden = RiskRules.forbidsSending(request)
+            overheard = request.hasPrefix("(heard hands-free)") || (joining && overheard)
+            let allowsAgain = grants.contains(.send) || grants.contains(.post)
+            sendForbidden = forbids || (joining && sendForbidden && !allowsAgain)
             approval = nil
             halted = false
         }
@@ -587,12 +596,38 @@ final class SafetyGate {
         }
     }
 
+    var isOverheard: Bool { lock.withLock { overheard } }
+
+    /// Unrestricted mode, unless the request was only overheard.
+    var asksNothing: Bool {
+        unrestricted() && lock.withLock { !overheard }
+    }
+
+    /// A send or post still asks when the user's words held it back.
+    func approvesItself(_ summary: String) -> Bool {
+        let sending = Risk.send.words.union(Risk.post.words)
+        return asksNothing && !(lock.withLock({ sendForbidden }) && !Self.words(summary).isDisjoint(with: sending))
+    }
+
     /// `label`: what Glide itself read on the control being clicked (an element list entry or OCR text). It counts
     /// as a button label when Accessibility finds nothing risky at that point, which it cannot in canvas and OCR-only apps.
     /// `userAsked`: a key from the user's own spoken command, not from the model. Returns the risk when a risky step was let through.
     @discardableResult
     func check(_ action: Action, label: String? = nil, userAsked: Bool = false, ask: (String) async -> Bool) async throws -> Risk? {
         if lock.withLock({ halted }) { throw CancellationError() }
+        if asksNothing {
+            // Nothing is refused or asked, but the risk is still reported to the plan.
+            switch action {
+            case .click, .key:
+                let found = await probe(action)
+                let named = label.map { ActionTarget(app: found?.app ?? "", role: "AXButton", names: [$0]) }
+                let risk = RiskRules.risk(of: action, on: found) ?? RiskRules.risk(of: action, on: named)
+                // Only a send or post the user held back goes on to the ordinary checks.
+                if risk != .send && risk != .post || !lock.withLock({ sendForbidden }) { return risk }
+            default:
+                return nil
+            }
+        }
         let probed: ActionTarget?
         switch action {
         case .click, .key:

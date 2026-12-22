@@ -19,6 +19,14 @@ struct ChatLogTests {
         #expect(back[0].outcome == .failed("No luck"))
     }
 
+    /// Retry sends what the history holds, so a long prompt must be held whole.
+    @Test func aLongPromptIsKeptWhole() {
+        let log = ChatLog()
+        let prompt = String(repeating: "a line of a long prompt\n", count: 1000) + "the end"
+        log.asked("(spoken) " + prompt)
+        #expect(log.turns[0].request == prompt)
+    }
+
     @Test func aChatSavedBeforeNoticesStillLoads() throws {
         let old = #"[{"request":"open mail","spoken":false,"steps":[],"outcome":{"replied":{"_0":"Done"}}}]"#
         let back = try JSONDecoder().decode([ChatLog.Turn].self, from: Data(old.utf8))

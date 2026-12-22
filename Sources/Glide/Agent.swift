@@ -325,7 +325,9 @@ final class Agent {
     private func ask(_ text: String, attachments: [Attachment], pointer: CGPoint?, written: (() -> Void)?, submitted: Date, started: Int,
                      session: Int, retrying: Bool, continuing: Bool) {
         // `provider` is set only once the process starts, which is after this frame is taken.
-        let normalized = (fixedProvider ?? Provider(rawValue: Prefs.provider) ?? Providers.lastChoice) == .antigravity
+        let chosen = fixedProvider ?? Provider(rawValue: Prefs.provider) ?? Providers.lastChoice
+        let normalized = chosen == .antigravity
+        let takesPDF = chosen != .antigravity && chosen != .codex
         Task {
             var content: [[String: Any]] = []
             var note = ""
@@ -353,13 +355,14 @@ final class Agent {
             } catch {
                 note = "No frame available: \(error.localizedDescription)"
             }
-            let pictures = Attachments.load(attachments)
+            let loaded = Attachments.load(attachments)
+            let pictures = loaded.filter { $0.0.isPicture }
             if !pictures.isEmpty {
                 let first = content.count + 1
                 notes.append(pictures.count == 1 ? "The user attached a picture: image \(first)." : "The user attached \(pictures.count) pictures: images \(first) to \(first + pictures.count - 1).")
             }
             for (attachment, data) in pictures {
-                content.append(Self.image(data))
+                content.append(Attachments.block(attachment, data))
                 guard let region = attachment.region else { continue }
                 guard let b = bounds, let size else {
                     notes.append("Picture \(content.count) is an area the user marked on screen.")
@@ -368,7 +371,19 @@ final class Agent {
                 notes.append(Pointing.regionNote(picture: content.count, Pointing.frameRect(region, bounds: b, frame: size, normalized: normalized),
                                                  normalized: normalized))
             }
-            if pictures.count < attachments.count { notes.append("\(attachments.count - pictures.count) attached picture(s) could not be read.") }
+            for (attachment, data) in loaded where !attachment.isPicture {
+                var block = Attachments.block(attachment, data)
+                // Read here, not where it is written: a long PDF on `queue` would hold up Stop and quitting.
+                if !takesPDF, block["type"] as? String == "document" {
+                    let document = block
+                    let words = try? await within(20, "Reading the PDF took too long.") {
+                        await Task.detached { Attachments.words(of: document) }.value
+                    }
+                    block = ["type": "text", "text": words ?? "The user attached a PDF that Glide could not read in time. Tell them."]
+                }
+                content.append(block)
+            }
+            if loaded.count < attachments.count { notes.append("\(attachments.count - loaded.count) attached file(s) could not be read.") }
             let frame = content
             let context = ([note] + notes).joined(separator: "\n")
             let tableLines = lines
@@ -862,6 +877,8 @@ final class Agent {
 
     private func consume(_ data: Data) {
         buffer.append(data)
+        // An attached file is echoed back as one very long line; rescanning it for every chunk would stall the queue.
+        guard data.contains(0x0A) else { return }
         for line in Activity.lines(in: &buffer) {
             guard let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
             if provider == .codex {

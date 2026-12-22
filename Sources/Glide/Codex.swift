@@ -272,6 +272,9 @@ enum Codex {
     /// Claude message content blocks as Codex input: pictures as data addresses, then the words.
     static func input(_ content: [[String: Any]]) -> [[String: Any]] {
         content.compactMap { block in
+            if block["type"] as? String == "document" {
+                return ["type": "text", "text": Attachments.words(of: block), "text_elements": [Any]()]
+            }
             if let source = block["source"] as? [String: Any] {
                 let type = source["media_type"] as? String ?? "image/jpeg"
                 return ["type": "image", "url": "data:\(type);base64,\(source["data"] as? String ?? "")"]
