@@ -217,7 +217,7 @@ private final class SlowCheck: @unchecked Sendable {
 }
 
 struct AgentCodexStartTests {
-    @Test func slowCodexChecksBlockNeitherSendNorStopNorShutdown() {
+    @Test func slowCodexChecksBlockNeitherSendNorStopNorShutdown() async {
         let slow = SlowCheck()
         let dir = TestSetup.workdir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -225,22 +225,22 @@ struct AgentCodexStartTests {
         let agent = Agent(desktop: QuietDesktop(), server: server, model: "test", provider: .codex,
                           resolve: { _ in (.codex, "/nonexistent/codex") }, prepareCodex: slow.run, workdir: dir)
         agent.warm()
-        #expect(slow.started.wait(timeout: .now() + 3) == .success)
+        #expect(await TestSetup.signalled(slow.started, within: 3))
         let t0 = Date()
         agent.send("hello")
         agent.stop(by: "test")
         // The checks block for 5 s: anything that waited on them would take that long.
         #expect(Date().timeIntervalSince(t0) < 2, "send and stop returned at once")
-        #expect(slow.cancelled.wait(timeout: .now() + 2) == .success, "stop cancelled the checks")
+        #expect(await TestSetup.signalled(slow.cancelled, within: 2), "stop cancelled the checks")
         agent.warm()
-        #expect(slow.started.wait(timeout: .now() + 3) == .success)
+        #expect(await TestSetup.signalled(slow.started, within: 3))
         let t1 = Date()
         agent.shutdown()
         #expect(Date().timeIntervalSince(t1) < 1, "shutdown did not wait for the checks")
-        #expect(slow.cancelled.wait(timeout: .now() + 2) == .success, "shutdown cancelled the checks")
+        #expect(await TestSetup.signalled(slow.cancelled, within: 2), "shutdown cancelled the checks")
     }
 
-    @Test func stoppingSeveralRequestsHeldForTheChecksSaysStoppedOnce() {
+    @Test func stoppingSeveralRequestsHeldForTheChecksSaysStoppedOnce() async throws {
         let slow = SlowCheck()
         let dir = TestSetup.workdir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -251,16 +251,16 @@ struct AgentCodexStartTests {
         agent.onEvent = events.add
         agent.send("one")
         agent.send("two")
-        #expect(slow.started.wait(timeout: .now() + 3) == .success)
-        usleep(500_000)
+        #expect(await TestSetup.signalled(slow.started, within: 3))
+        try await Task.sleep(nanoseconds: 500_000_000)
         agent.stop(by: "test")
-        #expect(slow.cancelled.wait(timeout: .now() + 2) == .success)
-        usleep(500_000)
+        #expect(await TestSetup.signalled(slow.cancelled, within: 2))
+        try await Task.sleep(nanoseconds: 500_000_000)
         #expect(events.stops == [false])
         agent.shutdown()
     }
 
-    @Test func aRequestHeldForTheChecksReadsTheScreenAgainBeforeItIsSent() throws {
+    @Test func aRequestHeldForTheChecksReadsTheScreenAgainBeforeItIsSent() async throws {
         TestSetup.ignoreBrokenPipes()
         let fake = try FakeAppServer(answers: false)
         defer { fake.remove() }
@@ -272,13 +272,12 @@ struct AgentCodexStartTests {
                           resolve: { _ in (.codex, fake.path) }, prepareCodex: { _, _, _, _ in usleep(300_000); return ["app-server"] },
                           workdir: dir)
         agent.send("hello")
-        let deadline = Date().addingTimeInterval(5)
-        while desktop.frames < 2, Date() < deadline { usleep(20_000) }
+        #expect(await TestSetup.until(5) { desktop.frames >= 2 })
         #expect(desktop.frames == 2)
         agent.shutdown()
     }
 
-    @Test func aCodexThatStopsReadingItsInputDoesNotHoldUpShutdown() throws {
+    @Test func aCodexThatStopsReadingItsInputDoesNotHoldUpShutdown() async throws {
         TestSetup.ignoreBrokenPipes()
         let fake = try FakeAppServer(answers: true)
         defer { fake.remove() }
@@ -289,7 +288,7 @@ struct AgentCodexStartTests {
         let agent = Agent(desktop: desktop, server: server, model: "test", provider: .codex,
                           resolve: { _ in (.codex, fake.path) }, prepareCodex: { _, _, _, _ in ["app-server"] }, workdir: dir)
         agent.send("hello")
-        usleep(2_000_000)
+        try await Task.sleep(nanoseconds: 2_000_000_000)
         let done = DispatchSemaphore(value: 0)
         let t0 = Date()
         DispatchQueue.global().async {
@@ -298,7 +297,7 @@ struct AgentCodexStartTests {
             done.signal()
         }
         // The fake sleeps 20 s without reading: a shutdown that waited on it would take that long.
-        #expect(done.wait(timeout: .now() + 10) == .success)
+        #expect(await TestSetup.signalled(done, within: 10))
         #expect(Date().timeIntervalSince(t0) < 3)
     }
 

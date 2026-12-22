@@ -57,7 +57,7 @@ private final class BlockingEnv: AutoScrollEnvironment, @unchecked Sendable {
     private var waiting: CheckedContinuation<Void, Never>?
     private var cancelled = false
     private let entered = DispatchSemaphore(value: 0)
-    func waitUntilSleeping() -> Bool { entered.wait(timeout: .now() + 10) == .success }
+    func waitUntilSleeping() async -> Bool { await TestSetup.signalled(entered, within: 10) }
 
     func now() -> Date { Date(timeIntervalSince1970: 1_000_000) }
     func sleep(_ seconds: Double) async throws {
@@ -225,7 +225,7 @@ struct AutoScrollerTests {
         let scroller = AutoScroller()
         let gate = SafetyGate(askBeforeSending: { false }, ultraFree: { false })
         let task = await scroller.start(up: false, env: env)
-        #expect(env.waitUntilSleeping())
+        #expect(await env.waitUntilSleeping())
         RequestStart.begin("faster", working: false, action: .autoScroll(.faster), gate: gate, scroller: scroller)
         RequestStart.begin("stop", working: false, action: .autoScroll(.stop), gate: gate, scroller: scroller)
         #expect(scroller.running)

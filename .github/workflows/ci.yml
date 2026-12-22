@@ -19,4 +19,5 @@ jobs:
         with:
           persist-credentials: false
       - name: Test
-        run: swift test
+        # Many tests time real work; side by side they starve each other on a small runner.
+        run: swift test --no-parallel

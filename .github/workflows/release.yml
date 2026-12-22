@@ -48,7 +48,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Test
-        run: swift test
+        run: swift test --no-parallel
       - name: Package
         run: |
           test -f updates.pub || { echo "updates.pub is missing, so the app could not check updates." >&2; exit 1; }
