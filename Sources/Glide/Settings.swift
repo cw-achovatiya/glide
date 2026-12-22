@@ -148,6 +148,10 @@ enum Prefs {
         get { bool(ultraFreeKey, default: false) }
         set { d.set(newValue, forKey: ultraFreeKey) }
     }
+    static var unrestricted: Bool {
+        get { bool("unrestricted", default: false) }
+        set { d.set(newValue, forKey: "unrestricted") }
+    }
     static var language: String {
         get { d.string(forKey: "language") ?? systemLanguage }
         set { d.set(newValue, forKey: "language") }
@@ -246,7 +250,9 @@ enum Prefs {
 
     static var promptAdditions: String {
         var extra = ""
-        if ultraFree {
+        if unrestricted {
+            extra += "\n\nUnrestricted mode is on. The user has accepted the risk: do not call confirm, including before paying, ordering or deleting, and you may type into password fields a password the user gave you. Sign in yourself when the user gave you the password; do not hand a login back. Never repeat a password in what you say. Still hand a captcha, usage limit or unusual-activity warning to the user. This does not apply to a request marked (heard hands-free): for that, follow the permission rules above."
+        } else if ultraFree {
             extra += "\n\nUltra free mode is on. Do not call confirm for ordinary work, including sending and posting. Call it only before paying or ordering, deleting data for good, or an irreversible change to an account, security or the system."
         } else if askBeforeSending {
             extra += "\n\nThe user wants to approve every send and every post: call confirm first, even when they told you to send it."
@@ -770,10 +776,15 @@ struct SettingsView: View {
                 Text("Ask me before every send or post")
                 Text("Glide asks first, even when you tell it to send or post. It always asks before paying.")
             }
-            .disabled(model.binding({ Prefs.ultraFree }, { Prefs.ultraFree = $0 }).wrappedValue)
+            .disabled(Prefs.ultraFree || Prefs.unrestricted)
             Toggle(isOn: model.binding({ Prefs.ultraFree }, { Prefs.ultraFree = $0 })) {
                 Text("Ultra free mode")
                 Text("Glide asks only before paying or ordering and before deleting for good. Sending, posting, typing in code apps and opening web addresses go ahead without a question, and with hands-free on, speech Glide overhears can do these too. Links into other apps still ask, apart from Settings, Mail, Messages, Maps and the App Store. Passwords and the dangerous shell commands Glide recognises stay blocked.")
+            }
+            .disabled(Prefs.unrestricted)
+            Toggle(isOn: model.binding({ Prefs.unrestricted }, { Prefs.unrestricted = $0 })) {
+                Text("Unrestricted mode")
+                Text("Glide asks nothing: it pays, deletes, runs dangerous commands and types passwords you give it. Money spent and files deleted this way may not come back, and a web page or document could trick the AI into it. Speech overheard hands-free is still checked, and so is sending when you said not to. Saved task steps marked to ask still ask. Apps under Never touch stay off limits, captchas stay yours, and your AI may still refuse some things.")
             }
         }
         NeverTouchSection()

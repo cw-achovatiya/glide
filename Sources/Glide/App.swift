@@ -242,7 +242,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let goal = TaskPlan.clip(plan.goal, 80)
         // A card closed by another request also answers no, so no keeps the plan; "continue" or New chat decide later.
         guard await ui.confirm(ConfirmText.clean("Resume “\(goal)” (\(label.lowercased()))? Glide checks the screen first.")), !working else { return }
-        run("Resume the unfinished plan. Check the screen first and skip any step that already took effect. Carry on.", allowInstant: false)
+        run(plan.resumeRequest, allowInstant: false)
     }
 
     /// From the menu, its shortcut or by voice. Turning it off by hand says so; the end of a task turns it off quietly.
@@ -817,7 +817,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return await self?.askModel(mark + words, output: output) ?? .stopped
             })
         scriptTask = Task { @MainActor in
-            let outcome = await TaskRunner.run(task, askFirst: request.hasPrefix("(heard hands-free)"), actions: actions)
+            let overheard = request.hasPrefix("(heard hands-free)")
+            let outcome = await TaskRunner.run(task, askFirst: overheard, unrestricted: Prefs.unrestricted && !overheard, actions: actions)
             stepsEnded(task, outcome)
         }
     }
@@ -957,7 +958,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if dictating { endDictation("Dictation is off.") }
         // A request that fell through from a shortcut is already in the chat.
         if !alreadyInChat, allowInstant || !attachments.isEmpty || savedTask { ChatLog.shared.asked(text, attachments: attachments) }
-        if allowInstant, !working {
+        // A shortcut is a short command; matching a pasted page against them only stalls the window.
+        if allowInstant, !working, text.utf8.count <= 2000 {
             let command = Instant.match(text)
             let action = command == nil ? NativeParser.parse(text) : nil
             RequestStart.begin(text, working: working, action: action, gate: safety)
@@ -987,7 +989,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                        pointer pointedAt: CGPoint? = nil, newTask: Bool = false) {
         let fresh = newTask || !working
         AutoScroller.shared.stop()
-        safety.begin(request: text)
+        safety.begin(request: text, joining: !fresh)
         patience.start()
         if fresh {
             Routines.shared.begin(text)
@@ -1868,7 +1870,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let chat else { return }
         guard chat.draft.room > 0 else {
             chat.show()
-            return ui.flash("A message can carry up to \(Attachments.limit) pictures", seconds: 3)
+            return ui.flash("A message can carry up to \(Attachments.limit) files", seconds: 3)
         }
         guard !areaPicker.isOpen else { return }
         areaPicker.problem = { [weak self] why in self?.ui.flash(why, seconds: 5) }

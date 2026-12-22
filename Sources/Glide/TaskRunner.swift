@@ -37,7 +37,7 @@ enum TaskRunner {
     }
 
     /// `askFirst` for a request the user did not make by hand, such as one heard hands-free.
-    @MainActor static func run(_ task: SavedTask, askFirst: Bool, actions: Actions) async -> Outcome {
+    @MainActor static func run(_ task: SavedTask, askFirst: Bool, unrestricted: Bool = false, actions: Actions) async -> Outcome {
         if askFirst {
             guard await actions.confirm(SavedTask.shortened(task.card("Run “\(task.name)”?"))) else { return .stopped }
         }
@@ -45,7 +45,7 @@ enum TaskRunner {
         for (index, step) in task.steps.enumerated() {
             if Task.isCancelled { return .stopped }
             // Off the main thread: a long script takes a while to scan.
-            let dangerous = step.kind == .command ? await Task.detached { isDangerous(step.text) }.value : false
+            let dangerous = step.kind == .command && !unrestricted ? await Task.detached { isDangerous(step.text) }.value : false
             if step.asksFirst || dangerous {
                 let question = ["“\(task.name)”, step \(index + 1). Run this?", step.described].map(SavedTask.readable).joined(separator: "\n")
                 guard await actions.confirm(SavedTask.shortened(question)) else { return .stopped }

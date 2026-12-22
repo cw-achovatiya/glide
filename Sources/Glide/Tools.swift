@@ -423,7 +423,8 @@ final class Tools {
             return [Self.text("Highlighted.")]
         case "confirm":
             let summary = try str("summary", in: args)
-            let ok = await ask(summary)
+            var ok = gate.approvesItself(summary)
+            if !ok { ok = await ask(summary) }
             try Task.checkCancellation()
             if ok { gate.userApproved(summary) }
             return [Self.text(ok ? "Approved. Go ahead with exactly that step." : "The user declined. Do not do it. Leave things as they are and say what is left.")]
@@ -445,7 +446,7 @@ final class Tools {
         case "plan_set":
             guard let steps = args["steps"] as? [String] else { throw GlideError("'steps' must be an array of strings") }
             let wasRunning = planner.isRunning
-            let saved = try planner.set(goal: try str("goal", in: args), steps: steps)
+            let saved = try planner.set(goal: try str("goal", in: args), steps: steps, overheard: gate.isOverheard)
             // Opus plan: Opus writes the plan, and Glide runs it on Sonnet from the next turn.
             let handOver = !wasRunning && Prefs.model == ModelTier.opusPlan
             return [Self.text(saved + (handOver ? " End your turn now without a message; Glide carries on with step 1." : ""))]
@@ -557,7 +558,7 @@ final class Tools {
             guard Self.textEntry.contains(e.role) else { throw GlideError("#\(e.id) is a \(e.role); focus only clicks text fields, use press") }
             return ([click], label)
         case .type(let text):
-            if e.role == "password field" { throw GlideError(TypedRules.passwordRefusal) }
+            if e.role == "password field", !gate.asksNothing { throw GlideError(TypedRules.passwordRefusal) }
             // A click lands the caret mid-text: a one-line field is replaced, a text area is added to at its end.
             guard Self.textEntry.contains(e.role) else { return ([click, .type(text)], label) }
             let caret = e.role == "text area" ? "cmd+down" : "cmd+a"

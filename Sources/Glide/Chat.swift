@@ -44,8 +44,12 @@ final class ChatLog: ObservableObject {
         /// A line from Glide about the chat itself, such as a model change, shown in place of a request.
         var notice: Bool?
         var attachments: [Attachment]?
+        var overheard: Bool?
 
-        private enum CodingKeys: String, CodingKey { case request, spoken, steps, outcome, notice, attachments }
+        /// What Retry sends: an overheard request stays one.
+        var resent: String { overheard == true ? "(heard hands-free) " + request : request }
+
+        private enum CodingKeys: String, CodingKey { case request, spoken, steps, outcome, notice, attachments, overheard }
     }
 
     struct Step: Equatable, Codable {
@@ -118,10 +122,12 @@ final class ChatLog: ObservableObject {
         guard persistent else { return }
         saving?.cancel()
         let snapshot = Array(turns.suffix(Self.keep))
-        saving = Task { [snapshot] in
+        let previous = saving, url = Self.file
+        // Off the main thread: long prompts make a large file. Waiting for the last write keeps them in order.
+        saving = Task.detached(priority: .utility) { [snapshot] in
+            await previous?.value
             try? await Task.sleep(nanoseconds: 500_000_000)
             guard !Task.isCancelled else { return }
-            let url = Self.file
             if snapshot.isEmpty {
                 try? FileManager.default.removeItem(at: url)
             } else if let data = try? JSONEncoder().encode(snapshot) {
@@ -133,9 +139,10 @@ final class ChatLog: ObservableObject {
 
     func asked(_ request: String, attachments: [Attachment] = []) {
         if open == nil { live = Live() }
-        let text = spokenText(request, limit: 4000)
+        let text = spokenText(request, limit: .max)
         turns.append(Turn(request: text, spoken: request.hasPrefix("(spoken)") || request.hasPrefix("(heard hands-free)"),
                           attachments: attachments.isEmpty ? nil : attachments))
+        if request.hasPrefix("(heard hands-free)") { turns[turns.count - 1].overheard = true }
         if turns.count > 200 { turns.removeFirst() }
     }
 
@@ -313,17 +320,17 @@ final class ChatDraft: ObservableObject {
         queue(sources.map { source in { source } }, region: region)
     }
 
-    /// Dropped items: picture files, or picture data such as one dragged out of a browser.
+    /// Dropped items: files, or picture data such as one dragged out of a browser.
     func add(_ providers: [NSItemProvider]) {
         let pictures = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) || $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) }
-        queue(pictures.map { provider in { try await within(10, "That picture could not be read. Try again.") { try await Self.source(of: provider) } } },
+        queue(pictures.map { provider in { try await within(10, "That file could not be read. Try again.") { try await Self.source(of: provider) } } },
               region: nil)
     }
 
     /// Reads and shrinks the pictures one after another, so they keep the order they were chosen in. Each step has a
     /// time limit: a file that never arrives must not leave Send disabled.
     private func queue(_ loads: [() async throws -> Attachments.Source], region: CGRect?) {
-        problem = loads.count > room ? "A message can carry up to \(Attachments.limit) pictures." : nil
+        problem = loads.count > room ? "A message can carry up to \(Attachments.limit) files." : nil
         let taken = Array(loads.prefix(room))
         preparing += taken.count
         Task { @MainActor in
@@ -331,8 +338,15 @@ final class ChatDraft: ObservableObject {
                 defer { preparing -= 1 }
                 do {
                     let source = try await load()
-                    let file = try await within(20, "Adding that picture took too long. Try again.") { try await Attachments.prepare(source) }
-                    pictures.append(Attachment(file: file, region: region))
+                    let file = try await within(20, "Adding that file took too long. Try again.") { try await Attachments.prepare(source) }
+                    var added = Attachment(file: file, region: region)
+                    if !added.isPicture, case .file(let url) = source { added.name = url.lastPathComponent }
+                    let files = pictures.map(\.file) + [file]
+                    guard await Task.detached(operation: { Attachments.pdfsFit(files) }).value else {
+                        Attachments.remove([file])
+                        throw GlideError("Together those PDFs are too large. Use up to \(Attachments.maxPDFPages) pages and 20 MB in one message.")
+                    }
+                    pictures.append(added)
                 } catch {
                     problem = error.localizedDescription
                 }
@@ -350,7 +364,7 @@ final class ChatDraft: ObservableObject {
                 _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in c.resume(returning: data.map { .data($0) }) }
             }
         }
-        guard let source else { throw GlideError("That file is not a picture Glide can read.") }
+        guard let source else { throw GlideError("Glide can't read that file. Add a picture, a PDF or a text file.") }
         return source
     }
 
@@ -481,7 +495,7 @@ struct ChatView: View {
                         LazyVStack(alignment: .leading, spacing: 26) {
                             ForEach(log.turns) { turn in
                                 let newest = turn.id == log.turns.last?.id
-                                TurnView(turn: turn, newest: newest, retry: { _ = send(turn.request, turn.attachments ?? []) },
+                                TurnView(turn: turn, newest: newest, retry: { _ = send(turn.resent, turn.attachments ?? []) },
                                          modelChoices: choices, working: log.isWorking,
                                          live: newest && turn.outcome == .working ? log.live : nil, shell: log.shell).id(turn.id)
                                     .transition(Motion.bubbleTransition(reduceMotion: reduceMotion))
@@ -521,7 +535,7 @@ struct ChatView: View {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(theme.accent ?? Color.primary.opacity(0.5), style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
                     .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(Text(draft.room > 0 ? "Drop to add to your message" : "This message already has \(Attachments.limit) pictures")
+                    .overlay(Text(draft.room > 0 ? "Drop to add to your message" : "This message already has \(Attachments.limit) files")
                         .font(.system(size: 13, weight: .semibold)))
                     .padding(8)
                     .allowsHitTesting(false)
@@ -666,7 +680,8 @@ struct ChatView: View {
             HStack(alignment: .bottom, spacing: 8) {
                 addMenu
                 // Not a multi-line TextField: that keeps its old wrapping width when the window is resized and cuts text off.
-                Text(draft.text.isEmpty ? " " : draft.text + " ")
+                // Only sizes the box, up to six lines, so a huge draft is not laid out twice.
+                Text(draft.text.isEmpty ? " " : draft.text.prefix(2000) + " ")
                     .font(.system(size: 13))
                     .lineLimit(6)
                     .padding(.horizontal, 5)
@@ -750,7 +765,7 @@ struct ChatView: View {
 
     private var addMenu: some View {
         Menu {
-            Button("Add pictures…", action: pickPictures).disabled(draft.room == 0)
+            Button("Add files…", action: pickFiles).disabled(draft.room == 0)
             Button("Mark an area on screen", action: markArea).disabled(draft.room == 0)
         } label: {
             Image(systemName: "plus")
@@ -763,16 +778,16 @@ struct ChatView: View {
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help(draft.room == 0 ? "A message can carry up to \(Attachments.limit) pictures" : "Add a picture, or mark an area on screen")
-        .accessibilityLabel("Add a picture")
+        .help(draft.room == 0 ? "A message can carry up to \(Attachments.limit) files" : "Add a file, or mark an area on screen")
+        .accessibilityLabel("Add a file")
     }
 
-    private func pickPictures() {
+    /// Any file can be chosen: what is in it, not its name, decides whether a model can take it.
+    private func pickFiles() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.image]
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
-        panel.message = "Choose up to \(draft.room) picture\(draft.room == 1 ? "" : "s") to add to your message"
+        panel.message = "Choose up to \(draft.room) file\(draft.room == 1 ? "" : "s") to add to your message"
         panel.prompt = "Add"
         panel.begin { [draft] response in
             guard response == .OK else { return }
@@ -785,7 +800,7 @@ struct ChatView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 ForEach(draft.pictures, id: \.file) { picture in
-                    PictureThumb(file: picture.file, size: 52)
+                    PictureThumb(file: picture.file, name: picture.name, size: 52)
                         .overlay(alignment: .topTrailing) {
                             Button { draft.remove(picture) } label: {
                                 Image(systemName: "xmark")
@@ -797,17 +812,17 @@ struct ChatView: View {
                             }
                             .buttonStyle(.press)
                             .offset(x: 5, y: -5)
-                            .help("Remove this picture")
-                            .accessibilityLabel("Remove picture")
+                            .help(picture.isPicture ? "Remove this picture" : "Remove this file")
+                            .accessibilityLabel(picture.isPicture ? "Remove picture" : "Remove file")
                         }
-                        .help(picture.region == nil ? "Picture" : "Area you marked on screen")
+                        .help(picture.region == nil ? picture.name ?? "Picture" : "Area you marked on screen")
                 }
                 ForEach(0..<draft.preparing, id: \.self) { _ in
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(Color.primary.opacity(0.08))
                         .frame(width: 52, height: 52)
                         .overlay(ProgressView().controlSize(.small))
-                        .accessibilityLabel("Adding picture")
+                        .accessibilityLabel("Adding file")
                 }
                 Spacer(minLength: 0)
             }
@@ -900,9 +915,10 @@ struct PlanChecklist: View {
     }
 }
 
-/// A picture from a chat message, small. Read off the main thread; a picture that is gone shows as an empty tile.
+/// A file from a chat message, small. Read off the main thread; a picture that is gone shows as an empty tile.
 struct PictureThumb: View {
     let file: String
+    var name: String?
     let size: CGFloat
     @State private var image: NSImage?
 
@@ -913,13 +929,20 @@ struct PictureThumb: View {
             .overlay {
                 if let image {
                     Image(nsImage: image).resizable().scaledToFill()
+                } else if let name {
+                    VStack(spacing: 3) {
+                        Image(systemName: "doc.text").font(.system(size: size * 0.3))
+                        Text(name).font(.system(size: 8)).lineLimit(1).truncationMode(.middle)
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4)
                 } else {
                     Image(systemName: "photo").font(.system(size: size * 0.3)).foregroundStyle(.secondary)
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .task(id: file) { image = await Attachments.thumbnail(file) }
-            .accessibilityLabel("Picture")
+            .task(id: file) { if name == nil { image = await Attachments.thumbnail(file) } }
+            .accessibilityLabel(name ?? "Picture")
     }
 }
 
@@ -1102,8 +1125,8 @@ private struct TurnView: View {
                 HStack(spacing: 6) {
                     Spacer(minLength: 48)
                     ForEach(pictures, id: \.file) { picture in
-                        PictureThumb(file: picture.file, size: 56)
-                            .help(picture.region == nil ? "Picture you added" : "Area you marked on screen")
+                        PictureThumb(file: picture.file, name: picture.name, size: 56)
+                            .help(picture.region == nil ? picture.name ?? "Picture you added" : "Area you marked on screen")
                     }
                 }
             }
@@ -1113,7 +1136,8 @@ private struct TurnView: View {
                     if turn.spoken {
                         Image(systemName: "waveform").font(.system(size: 10)).opacity(0.75).accessibilityLabel("Spoken")
                     }
-                    Text(turn.request).textSelection(.enabled)
+                    // Only the bubble is clipped: laying out a huge text would stall the window.
+                    Text(spokenText(turn.request, limit: 4000)).textSelection(.enabled)
                 }
                 .font(.system(size: 13))
                 .lineSpacing(2)
@@ -1227,14 +1251,15 @@ final class ChatWindow: NSObject, NSWindowDelegate {
         show()
     }
 
-    /// ⌘V with a picture or picture file on the clipboard adds it; anything else pastes as usual.
-    /// True when the key press was a paste of pictures and has been handled.
+    /// ⌘V with a picture, or a picture, PDF or text file, on the clipboard adds it; anything else pastes as usual.
+    /// True when the key press was such a paste and has been handled.
     private func pasted(_ event: NSEvent) -> Bool {
         guard event.window === window, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
               event.charactersIgnoringModifiers?.lowercased() == "v" else { return false }
         let board = NSPasteboard.general
         let files = board.readObjects(forClasses: [NSURL.self], options: [
-            .urlReadingFileURLsOnly: true, .urlReadingContentsConformToTypes: [UTType.image.identifier],
+            .urlReadingFileURLsOnly: true,
+            .urlReadingContentsConformToTypes: [UTType.image.identifier, UTType.pdf.identifier, UTType.text.identifier],
         ]) as? [URL] ?? []
         if !files.isEmpty {
             draft.add(files.map { .file($0) })

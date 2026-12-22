@@ -62,6 +62,7 @@ struct MenuPanel: View {
     var saved: () -> [SavedTask] = { SavedTasks.shared.all }
     var updateState: (() -> Updater.State)?
     var ultraFree: () -> Bool = { Prefs.ultraFree }
+    var unrestricted: () -> Bool = { Prefs.unrestricted }
 
     var body: some View {
         let blocked = missing()
@@ -110,7 +111,8 @@ struct MenuPanel: View {
 
             HStack(spacing: 8) {
                 tile("Assistant", p.assistant ? "On, \(Prefs.shortcutLabel)" : "Off", icon: "sparkles", isOn: p.assistant, enabled: running,
-                     help: off ?? (ultraFree() ? "Does tasks on your screen. " + Self.ultraNote : "Does tasks on your screen")) {
+                     help: off ?? ["Does tasks on your screen", Self.onNote(ultraFree: ultraFree(), unrestricted: unrestricted())]
+                         .compactMap { $0 }.joined(separator: ". ")) {
                     var next = p
                     next.assistant.toggle()
                     model.setPower(next)
@@ -267,10 +269,14 @@ struct MenuPanel: View {
 
     static let ultraNote = "Ultra free: asks only before paying or deleting"
 
-    static func isUltraNote(_ note: String) -> Bool { note == ultraNote }
+    static let unrestrictedNote = "Unrestricted: asks nothing"
 
-    /// Said when Glide is on: only Ultra free mode, which takes most questions away, is worth a reminder.
-    static func onNote(ultraFree: Bool) -> String? { ultraFree ? ultraNote : nil }
+    static func isUltraNote(_ note: String) -> Bool { note == ultraNote || note == unrestrictedNote }
+
+    /// Said when Glide is on: only the modes that take questions away are worth a reminder.
+    static func onNote(ultraFree: Bool, unrestricted: Bool = false) -> String? {
+        unrestricted ? unrestrictedNote : ultraFree ? ultraNote : nil
+    }
 
     /// The menu's update row: only when a new version waits; nothing otherwise.
     static func updateRow(_ state: Updater.State) -> (title: String, detail: String)? {
@@ -302,7 +308,7 @@ struct MenuPanel: View {
         if let until = p.pausedUntil, p.paused() {
             return "Paused until \(until.formatted(date: .omitted, time: .shortened))"
         }
-        return on(p) ? Self.onNote(ultraFree: ultraFree()) : "Off. " + (Shortcuts.label(.toggleGlide).map { "\($0) turns it on" } ?? "Turn it on here")
+        return on(p) ? Self.onNote(ultraFree: ultraFree(), unrestricted: unrestricted()) : "Off. " + (Shortcuts.label(.toggleGlide).map { "\($0) turns it on" } ?? "Turn it on here")
     }
 
     private func card(_ radius: CGFloat) -> some View {

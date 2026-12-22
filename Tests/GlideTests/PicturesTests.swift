@@ -102,7 +102,40 @@ struct AttachmentTests {
         #expect(draft.isEmpty)
         draft.text = "half a message"
         #expect(!draft.isEmpty)
-        #expect(draft.problem == "That file is not a picture Glide can read.")
+        #expect(draft.problem == "Glide can't read that file. Add a picture, a PDF or a text file.")
+    }
+
+    @Test func aPDFAndATextFileAreKeptAsTheyAreAndOthersRefused() throws {
+        let dir = folder()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        func file(_ name: String, _ data: Data) throws -> Attachments.Source {
+            let url = dir.appendingPathComponent(name)
+            try data.write(to: url)
+            return .file(url)
+        }
+        let page = NSMutableData()
+        var bounds = CGRect(x: 0, y: 0, width: 300, height: 100)
+        let context = try #require(CGDataConsumer(data: page).flatMap { CGContext(consumer: $0, mediaBox: &bounds, nil) })
+        context.beginPDFPage(nil)
+        context.textPosition = CGPoint(x: 20, y: 50)
+        CTLineDraw(CTLineCreateWithAttributedString(NSAttributedString(string: "tax total 4200")), context)
+        context.endPDFPage()
+        context.closePDF()
+        let pdf = page as Data
+        let kept = try Attachments.store(try file("tax.pdf", pdf), in: dir)
+        #expect(kept.hasSuffix(".pdf") && Attachments.isOwn(kept))
+        let text = try Attachments.store(try file("notes.rs", Data("fn main() {}".utf8)), in: dir)
+        #expect(text.hasSuffix(".txt"))
+
+        let block = Attachments.block(Attachment(file: kept, name: "tax.pdf"), pdf)
+        #expect(block["type"] as? String == "document")
+        // Codex and Antigravity take no PDF, so they get its words.
+        for sent in [ACP.prompt([block], images: false), Codex.input([block])] {
+            #expect((sent.first?["text"] as? String)?.contains("4200") == true)
+        }
+        #expect(throws: GlideError.self) { try Attachments.store(try file("a.docx", Data([0x50, 0x4B, 3, 4, 0, 0])), in: dir) }
+        #expect(throws: GlideError.self) { try Attachments.store(try file("big.txt", Data(repeating: 97, count: Attachments.maxTextBytes + 1)), in: dir) }
     }
 }
 
