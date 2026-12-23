@@ -220,7 +220,7 @@ final class HealthCheck: ObservableObject {
         return HealthItem(.ok, detail)
     }
 
-    /// Codex (beta): found, a checked version, and signed in with ChatGPT. Uses none of the plan.
+    /// Codex (beta): found, answering, and signed in with ChatGPT. Uses none of the plan.
     nonisolated static func codex() -> HealthItem {
         guard let path = Providers.find("codex") else {
             return HealthItem(.fail, "Codex is not installed, so Glide cannot use your ChatGPT plan.",
@@ -228,10 +228,7 @@ final class HealthCheck: ObservableObject {
                               actionTitle: "Install Codex", action: CodexTerminal.openInstallPage)
         }
         let version = Codex.run(path, ["--version"])?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard Codex.checkedVersions.contains(where: version.hasPrefix) else {
-            return HealthItem(.fail, "Codex \(version.isEmpty ? "did not answer" : "is \(version)"), which Glide is not checked with (0.172 and 0.179).",
-                              fix: "Update Glide, or install a checked Codex.")
-        }
+        guard !version.isEmpty else { return HealthItem(.fail, "Codex did not answer.", fix: "Run `codex --version` in Terminal.") }
         switch Codex.signIn(path: path) {
         case .chatgpt: return HealthItem(.ok, "Installed and signed in with ChatGPT, \(version). Beta.")
         case .apiKey:

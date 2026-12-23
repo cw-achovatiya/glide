@@ -22,19 +22,22 @@ struct CodexSafetyTests {
 
     @Test func startsOnlyWhenTheShellAndEveryToolReportOff() {
         let requested = ["shell_tool", "unified_exec", "apps"]
-        let v = "codex-cli 0.172.0"
-        #expect(Codex.offenders(listed: ["shell_tool": false, "unified_exec": true, "apps": false], requested: requested, version: v).isEmpty)
-        #expect(Codex.offenders(listed: ["shell_tool": false, "unified_exec": false, "apps": true], requested: requested, version: v) == ["apps"])
-        #expect(Codex.offenders(listed: ["shell_tool": true, "unified_exec": false, "apps": false], requested: requested, version: v) == ["shell_tool"])
-        #expect(Codex.offenders(listed: ["unified_exec": false, "apps": false], requested: requested, version: v) == ["shell_tool"])
-        #expect(Codex.offenders(listed: ["shell_tool": true], requested: [], version: v) == ["shell_tool"])
+        #expect(Codex.offenders(listed: ["shell_tool": false, "unified_exec": true, "apps": false], requested: requested).isEmpty)
+        #expect(Codex.offenders(listed: ["shell_tool": false, "unified_exec": false, "apps": true], requested: requested) == ["apps"])
+        #expect(Codex.offenders(listed: ["shell_tool": true, "unified_exec": false, "apps": false], requested: requested) == ["shell_tool"])
+        #expect(Codex.offenders(listed: ["unified_exec": false, "apps": false], requested: requested) == ["shell_tool"])
+        #expect(Codex.offenders(listed: ["shell_tool": true], requested: []) == ["shell_tool"])
         // A tool that went missing from the second list is not proof that it is off.
-        #expect(Codex.offenders(listed: ["shell_tool": false, "unified_exec": false], requested: requested, version: v) == ["apps"])
+        #expect(Codex.offenders(listed: ["shell_tool": false, "unified_exec": false], requested: requested) == ["apps"])
     }
 
-    @Test func theShellHelperExceptionIsOnlyForCheckedVersions() {
-        let listed = ["shell_tool": false, "unified_exec": true]
-        #expect(Codex.offenders(listed: listed, requested: ["shell_tool", "unified_exec"], version: "codex-cli 0.200.1") == ["unified_exec"])
+    @Test func aCodexOfAnyVersionStartsOnceItsToolsReportOff() throws {
+        let fake = try fakeCodex(version: "0.180.0", features: "shell_tool stable false\nunified_exec stable true")
+        defer { try? FileManager.default.removeItem(at: fake.dir) }
+        Codex.forget()
+        let flags = try Codex.prepare(path: fake.path, port: 4242, env: ["HOME": NSHomeDirectory()])
+        #expect(flags.first == "app-server")
+        Codex.forget()
     }
 
     @Test func theStartFlagsKeepCodexToGlideAlone() {
@@ -48,6 +51,10 @@ struct CodexSafetyTests {
         }
         #expect(zip(args, args.dropFirst()).contains { $0 == "--disable" && $1 == "shell_tool" })
         #expect(!args.joined().contains("bearer_token\""), "the token is never in the arguments")
+    }
+
+    @Test func aDottedFeatureNameIsStillRead() {
+        #expect(Codex.parseFeatures("shell_exec.v2 stable true") == ["shell_exec.v2": true])
     }
 
     @Test func otherMCPServersMustBeOffAndNamesMustBePlain() {
@@ -77,21 +84,21 @@ struct CodexSafetyTests {
         #expect(Codex.signIn(output: "", status: 0) == .unknown)
     }
 
-    @Test func prepareRefusesAnUnsignedOrUncheckedCodexBeforeAnythingStarts() {
+    @Test func prepareRefusesACodexThatDoesNotAnswerBeforeAnythingStarts() {
         #expect(throws: Codex.Refusal.self) { try Codex.prepare(path: "/nonexistent/codex", port: 1, env: [:]) }
     }
 
     /// A stand-in for codex that answers like a safe, signed-in 0.172 and logs the CODEX_HOME each command got.
-    private func fakeCodex() throws -> (path: String, log: URL, dir: URL) {
+    private func fakeCodex(version: String = "0.172.0", features: String = "shell_tool stable false") throws -> (path: String, log: URL, dir: URL) {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glide-fake-codex-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let script = """
         #!/bin/sh
         echo "${CODEX_HOME:-none}" >> "$(dirname "$0")/calls.log"
         case "$*" in
-          --version) echo "codex-cli 0.172.0" ;;
-          "login status") echo "Logged in using ChatGPT" ;;
-          *"features list"*) echo "shell_tool stable false" ;;
+          --version) echo "codex-cli \(version)" ;;
+          "login status") echo "Logged in using ChatGPT" >&2 ;;
+          *"features list"*) printf '%s\\n' '\(features)' ;;
           *mcp_servers.glide.url*) echo '[{"name":"glide","enabled":true}]' ;;
           *"mcp list"*) echo '[]' ;;
         esac
@@ -529,6 +536,9 @@ struct CodexLinkTests {
             #expect(failure(out) != nil, "\(item["type"] ?? "") must stop the request")
         }
         #expect(failure(l.receive(["method": "item/started", "params": ["threadId": "t1", "item": ["type": "agentMessage"]]])) == nil)
+        // A tool reported only when it is done stops the request too.
+        #expect(failure(l.receive(["method": "item/completed", "params": ["threadId": "t1", "item": ["type": "commandExecution"]]])) != nil)
+        #expect(failure(l.receive(["method": "item/completed", "params": ["threadId": "t1", "item": ["type": "mcpToolCall", "server": "other"]]])) != nil)
     }
 
     @Test func anApprovalRequestIsRefusedAndEndsTheRequest() {
