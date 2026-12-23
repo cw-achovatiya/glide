@@ -36,7 +36,8 @@ final class TextPolish: @unchecked Sendable {
     private var unpriced = false
 
     init(cleanup: Bool) {
-        guard let (provider, command) = try? Providers.resolve(nil), provider != .antigravity else { return }
+        // Claude's command line only: the providers that take turns do not speak it.
+        guard let (provider, command) = try? Providers.resolve(nil), !provider.usesTurns else { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: command)
         p.arguments = [

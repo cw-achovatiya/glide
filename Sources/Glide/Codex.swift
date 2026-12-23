@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// The ChatGPT plan as a second brain (beta), through the official Codex CLI: `codex app-server`, JSON-RPC over stdio.
 /// Codex gets only Glide's own MCP server. Its shell, edits, web search, apps, plugins, hooks, memories, helper agents
@@ -46,8 +47,10 @@ enum Codex {
     }
 
     /// The features to switch off: every known tool this Codex lists, and any listed feature that is named like one.
+    /// `code_mode_host` stays: models that only call tools through `exec` reach Glide's own tools with it, and with it
+    /// off every call answers "code-mode host is disabled".
     static func featuresToDisable(_ listed: [String: Bool]) -> [String] {
-        listed.keys.filter { tools.contains($0) || toolWords.contains(where: $0.contains) }.sorted()
+        listed.keys.filter { $0 != "code_mode_host" && (tools.contains($0) || toolWords.contains(where: $0.contains)) }.sorted()
     }
 
     static func disableArguments(_ features: [String]) -> [String] { features.flatMap { ["--disable", $0] } }
@@ -188,7 +191,8 @@ enum Codex {
     }
 
     private static let lock = NSLock()
-    private static var proven: (key: String, arguments: [String], at: Date)?
+    /// By proof key: the agent and the hands-free gate start Codex on different ports, and both proofs are kept.
+    private static var proven: [String: (arguments: [String], at: Date)] = [:]
 
     /// What a proof holds for: the same binary, port, environment and config files. A Codex update replaces the binary.
     /// The system and managed files are the paths named in Codex 0.172's own binary.
@@ -207,12 +211,12 @@ enum Codex {
     /// The flags of a proof under ten minutes old for exactly this start, without running anything.
     static func cached(path: String, port: UInt16, env: [String: String]) -> [String]? {
         let key = proofKey(path: path, port: port, env: env)
-        guard let kept = lock.withLock({ proven }), kept.key == key, Date().timeIntervalSince(kept.at) < 600 else { return nil }
+        guard let kept = lock.withLock({ proven[key] }), Date().timeIntervalSince(kept.at) < 600 else { return nil }
         return kept.arguments
     }
 
     /// After a start that failed, so the next one checks everything again, the sign-in too.
-    static func forget() { lock.withLock { proven = nil } }
+    static func forget() { lock.withLock { proven = [:] } }
 
     /// The flags to start Codex with, after proving that its tools are off. Runs commands for up to a minute: never on
     /// the main thread or Agent's queue. The proof is kept for ten minutes, and dropped when the binary, the environment
@@ -253,7 +257,7 @@ enum Codex {
         guard let check = run(listFlags + ["mcp", "list", "--json"], within: 20), let now = servers(check), onlyGlide(now)
         else { throw Refusal("Glide could not switch off the other MCP servers in Codex, so it did not start it.") }
         guard cancel?.isCancelled != true else { throw Refusal("Stopped.") }
-        lock.withLock { proven = (key, arguments, Date()) }
+        lock.withLock { proven[key] = (arguments, Date()) }
         return arguments
     }
 
@@ -292,6 +296,101 @@ enum Codex {
         var text = (result?["content"] as? [[String: Any]] ?? []).compactMap { $0["text"] as? String }.joined(separator: " ")
         if text.isEmpty, failed { text = (item["error"] as? [String: Any])?["message"] as? String ?? "failed" }
         return ["type": "user", "message": ["content": [["type": "tool_result", "tool_use_id": item["id"] ?? "", "is_error": failed, "content": text] as [String: Any]]]]
+    }
+}
+
+/// A words-only Codex session for small side jobs: no tools at all, not even Glide's. One caller at a time.
+final class CodexChat {
+    private let process = Process()
+    private let input = Pipe(), output = Pipe()
+    private let link: CodexLink
+    private var buffer = Data()
+    private let stop: Codex.Cancel
+    /// The last `ask` ran out of time.
+    private(set) var timedOut = false
+
+    var isRunning: Bool { process.isRunning }
+
+    /// Runs Codex's checks first, for up to a minute: never on the main thread. `stop` ends the checks and, later,
+    /// the session, from any thread.
+    init(path: String, instructions: String, log: StderrLog, stop: Codex.Cancel) throws {
+        self.stop = stop
+        let env = Codex.commandEnvironment(path: path)
+        // Glide's server is switched off, so its port is never used.
+        let arguments = try Codex.prepare(path: path, port: 0, env: env, cancel: stop) + ["-c", "mcp_servers.glide.enabled=false"]
+        link = CodexLink(cwd: Codex.workspace, model: "", effort: "low", instructions: instructions)
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = arguments
+        process.environment = env
+        process.currentDirectoryURL = URL(fileURLWithPath: Codex.workspace)
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = log.pipe
+        try process.run()
+        guard stop.track(process) else { throw Codex.Refusal("Stopped.") }
+        _ = send(link.begin())
+    }
+
+    /// SIGKILL, to its group too: a child left holding the pipe would hang the read.
+    func terminate() { Self.kill(process) }
+
+    private static func kill(_ p: Process) {
+        // The group even after Codex itself ended: what it started can still hold the pipe.
+        killpg(p.processIdentifier, SIGKILL)
+        if p.isRunning { Darwin.kill(p.processIdentifier, SIGKILL) }
+    }
+
+    /// The reply as a claude result event, or nil when Codex ended or took longer than `seconds`.
+    func ask(_ text: String, within seconds: Double) -> [String: Any]? {
+        let expired = OSAllocatedUnfairLock(initialState: false)
+        let timeout = DispatchWorkItem { [process] in
+            expired.withLock { $0 = true }
+            Self.kill(process)
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + seconds, execute: timeout)
+        defer {
+            timeout.cancel()
+            timedOut = expired.withLock { $0 }
+        }
+        var reply = ""
+        var outs = link.prompt([["type": "text", "text": text]])
+        while true {
+            for out in outs {
+                switch out {
+                case .text(let delta): reply += delta
+                case .finished(let status, let error, let usage, _):
+                    return Codex.result(status: status, error: error, text: reply, usage: usage)
+                case .fail(let why):
+                    terminate()
+                    return ["type": "result", "is_error": true, "result": why]
+                default: break
+                }
+            }
+            guard send(outs), let message = nextMessage() else { return nil }
+            outs = link.receive(message)
+        }
+    }
+
+    private func send(_ outs: [CodexLink.Out]) -> Bool {
+        for case .send(let message) in outs {
+            guard var data = try? JSONSerialization.data(withJSONObject: message) else { return false }
+            data.append(0x0A)
+            guard (try? input.fileHandleForWriting.write(contentsOf: data)) != nil else { return false }
+        }
+        return true
+    }
+
+    private func nextMessage() -> [String: Any]? {
+        while true {
+            while let nl = buffer.firstIndex(of: 0x0A) {
+                let line = Data(buffer[..<nl])
+                buffer = Data(buffer[buffer.index(after: nl)...])
+                if let message = try? JSONSerialization.jsonObject(with: line) as? [String: Any] { return message }
+            }
+            let chunk = output.fileHandleForReading.availableData
+            if chunk.isEmpty { return nil }
+            buffer.append(chunk)
+        }
     }
 }
 

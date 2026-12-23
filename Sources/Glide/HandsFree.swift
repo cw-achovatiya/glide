@@ -82,10 +82,17 @@ final class Gate {
     private var log: StderrLog?
     private var meter = CostMeter()
     private var unpriced = false
+    /// The session, instead of `process`, when hands-free runs on Codex: it speaks its own protocol.
+    private var codex: CodexChat?
+    /// Stops Codex's checks and session. Behind a lock: `shutdown` runs on the main thread, everything else on `queue`.
+    private let codexStop = OSAllocatedUnfairLock(initialState: Codex.Cancel())
+    private let resolve: (Provider?) throws -> (Provider, String)
 
-    init(recordsUsage: Bool = false, provider: Provider? = nil) {
+    init(recordsUsage: Bool = false, provider: Provider? = nil,
+         resolve: @escaping (Provider?) throws -> (Provider, String) = { try Providers.resolve($0) }) {
         self.recordsUsage = recordsUsage
         fixedProvider = provider
+        self.resolve = resolve
     }
 
     /// Records Glide's last message if it was a question, so a short reply to it is not mistaken for chatter.
@@ -129,12 +136,19 @@ final class Gate {
 
     func shutdown() {
         process?.terminate()
+        codexStop.withLock { $0 }.cancel()
+    }
+
+    /// Lets Codex start again after `shutdown`, without starting it now.
+    func rearm() {
+        codexStop.withLock { if $0.isCancelled { $0 = Codex.Cancel() } }
     }
 
     func warm() {
+        rearm()
         // Already running means already warm; asking again only pays for a pointless call.
         queue.async {
-            guard self.process?.isRunning != true else { return }
+            guard self.process?.isRunning != true, self.codex?.isRunning != true else { return }
             _ = self.ask("hello", working: false)
             self.recent = []
         }
@@ -143,7 +157,13 @@ final class Gate {
     private func ask(_ utterance: String, working: Bool) -> Verdict {
         // Every call re-reads the whole conversation, so a short one is far cheaper than a long one. `recent` carries what matters across.
         if served >= 12 { kill() }
-        do { try ensure() } catch { return trouble(error.localizedDescription) }
+        do { try ensure() } catch {
+            // Turned off while Codex was being checked: there is nothing to report.
+            guard codexStop.withLock({ $0 }).isCancelled else { return trouble(error.localizedDescription) }
+            // Not a real verdict, so it is not kept for the same words heard again.
+            troubled = true
+            return .ignore
+        }
         let history = recent.isEmpty ? "(none)" : recent.joined(separator: "\n")
         var state = "Glide is idle."
         if working { state = task.map { "Glide is working on this task: \"\($0)\"" } ?? "Glide is working on a task." }
@@ -151,6 +171,15 @@ final class Gate {
             state += " Glide just asked the user: \"\(q.text)\""
         }
         let text = "Recent utterances:\n\(history)\n\(state)\nNew utterance: \(utterance)"
+        if let codex {
+            served += 1
+            // The first reply also waits for the handshake.
+            guard let event = codex.ask(text, within: served == 1 ? 60 : 20) else { return silent(timedOut: codex.timedOut) }
+            record(event)
+            // Codex's own words: FriendlyError's sentences name Claude.
+            if event["is_error"] as? Bool == true { return refused(String((event["result"] as? String ?? "").prefix(160))) }
+            return verdict(in: event, working: working)
+        }
         var message: [String: Any] = ["type": "user", "message": ["role": "user", "content": [["type": "text", "text": text]]]]
         if let session { message = ACP.request(3 + served, "session/prompt", ["sessionId": session, "prompt": [["type": "text", "text": text]]]) }
         guard let p = process, send(message) else {
@@ -180,26 +209,45 @@ final class Gate {
                 event = ACP.result(line, text: said)
             }
             guard event["type"] as? String == "result" else { continue }
-            let cost = meter.turn(event)
-            if recordsUsage, let tokens = Tokens(event: event) {
-                Usage.record("hands-free", tokens, model: Usage.model(of: event), cost: cost, unpriced: unpriced)
-            }
-            // A sign-in or limit error is not speech: its text could even contain a verdict word.
+            record(event)
             if event["is_error"] as? Bool == true {
-                kill()
-                Providers.forget()
                 let text = event["result"] as? String ?? ""
-                return trouble(text.isEmpty ? "Check that the AI is signed in (Settings > AI)." : String(FriendlyError.message(for: text).prefix(160)))
+                return refused(text.isEmpty ? "" : String(FriendlyError.message(for: text).prefix(160)))
             }
-            let reply = (event["result"] as? String ?? "").uppercased()
-            let verdict = [Verdict.ignore, .stop, .exit, .status, .next, .wait, .act].first { reply.contains($0.rawValue) } ?? .ignore
-            // With nothing running there is nothing to wait behind or report on.
-            return !working && (verdict == .next || verdict == .status) ? .act : verdict
+            return verdict(in: event, working: working)
         }
-        let why = log?.lastLine ?? ""
+        return silent(timedOut: timedOut.withLock { $0 })
+    }
+
+    private func record(_ event: [String: Any]) {
+        let cost = meter.turn(event)
+        if recordsUsage, let tokens = Tokens(event: event) {
+            Usage.record("hands-free", tokens, model: Usage.model(of: event), cost: cost, unpriced: unpriced)
+        }
+    }
+
+    /// A sign-in or limit error is not speech: its text could even contain a verdict word.
+    private func refused(_ why: String) -> Verdict {
+        if codex != nil { Codex.forget() }
         kill()
-        return trouble(why.isEmpty ? "Check your internet, and that the AI is signed in (Settings > AI)." : String(FriendlyError.message(for: why).prefix(160)),
-                       source: timedOut.withLock { $0 } ? "timeout" : "no answer")
+        Providers.forget()
+        return trouble(why.isEmpty ? "Check that the AI is signed in (Settings > AI)." : why)
+    }
+
+    private func silent(timedOut: Bool) -> Verdict {
+        var why = log?.reason ?? ""
+        // FriendlyError's sentences name Claude, so Codex keeps its own words.
+        if codex != nil { Codex.forget() } else { why = FriendlyError.message(for: why) }
+        kill()
+        return trouble(why.isEmpty ? "Check your internet, and that the AI is signed in (Settings > AI)." : String(why.prefix(160)),
+                       source: timedOut ? "timeout" : "no answer")
+    }
+
+    private func verdict(in event: [String: Any], working: Bool) -> Verdict {
+        let reply = (event["result"] as? String ?? "").uppercased()
+        let verdict = [Verdict.ignore, .stop, .exit, .status, .next, .wait, .act].first { reply.contains($0.rawValue) } ?? .ignore
+        // With nothing running there is nothing to wait behind or report on.
+        return !working && (verdict == .next || verdict == .status) ? .act : verdict
     }
 
     private func send(_ message: [String: Any]) -> Bool {
@@ -226,6 +274,8 @@ final class Gate {
     private func kill() {
         process?.terminate()
         process = nil
+        codex?.terminate()
+        codex = nil
         input = nil
         output = nil
         buffer = Data()
@@ -235,10 +285,17 @@ final class Gate {
     }
 
     private func ensure() throws {
-        if let process, process.isRunning { return }
+        if process?.isRunning == true || codex?.isRunning == true { return }
         kill()
-        let (provider, command) = try Providers.resolve(fixedProvider)
+        let (provider, command) = try resolve(fixedProvider)
         unpriced = provider != .claude
+        if provider == .codex {
+            let log = StderrLog("hands-free")
+            self.log = log
+            codex = try CodexChat(path: command, instructions: gatePrompt(language: Prefs.language), log: log,
+                                  stop: codexStop.withLock { $0 })
+            return
+        }
         let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".glide")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let prompt = dir.appendingPathComponent("gate-prompt.txt")

@@ -309,6 +309,16 @@ final class StderrLog {
         }
     }
 
+    /// The last line, or the first `error:` line when the last one is only the CLI's "try '--help'" hint.
+    var reason: String {
+        let last = lastLine
+        guard last.contains("'--help'") else { return last }
+        let error = lock.withLock {
+            tail.split(separator: "\n").first { $0.lowercased().hasPrefix("error:") }.map { String($0.prefix(200)) }
+        }
+        return error ?? last
+    }
+
     private func append(_ data: Data) {
         lock.withLock {
             tail = String((tail + String(decoding: data, as: UTF8.self)).suffix(2000))
