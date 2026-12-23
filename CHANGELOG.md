@@ -6,6 +6,11 @@ Notable changes to Glide. The format follows [Keep a Changelog](https://keepacha
 
 Next version: 2.0.
 
+### Fixed
+
+- With the ChatGPT plan Glide can operate apps again: Codex's code-mode host stays on, so calls to Glide's tools no longer fail with "code-mode host is disabled".
+- Hands-free works with the ChatGPT plan: it no longer starts Codex with Claude's command line. A CLI that fails now shows its `error:` line, not its closing hint.
+
 ### Changed
 
 - Releases are built and published to this public repository with a SHA-256 checksum and a signature. Downloading and updating need no GitHub account.

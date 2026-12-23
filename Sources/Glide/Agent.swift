@@ -840,9 +840,9 @@ final class Agent {
                 if busy && !wasStopping {
                     Providers.forget()
                     if self.provider == .codex { Codex.forget() }
-                    let reason = log.lastLine.isEmpty ? "" : " It said: \(log.lastLine)"
+                    let reason = log.reason.isEmpty ? "" : " It said: \(log.reason)"
                     // An old CLI, a sign-in or a limit has a plain answer; anything else keeps the CLI's own words.
-                    if !self.provider.usesTurns, let known = FriendlyError.known(log.lastLine) { return self.emit(.failed(known)) }
+                    if !self.provider.usesTurns, let known = FriendlyError.known(log.reason) { return self.emit(.failed(known)) }
                     if self.retry(because: "the process stopped") { return }
                     self.emit(.failed(self.provider == .custom
                         ? "The custom model stopped unexpectedly. Check its address, model name and key in Settings > AI.\(reason)"

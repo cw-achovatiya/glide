@@ -308,7 +308,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor private func resumeHandsFree(retrying: Bool = true) {
         guard Prefs.handsFree, Power.saved.assistantActive(), !listening, !typing.busy,
               !(Speaker.shared.speaking && listener.hearsItself) else { return }
-        do { try listener.start() } catch {
+        do {
+            try listener.start()
+            gate.rearm()
+        } catch {
             VoiceLog.add("hands-free: could not start listening: \(error.localizedDescription)")
             guard retrying else { return ui.flash(error.localizedDescription, seconds: 6) }
             // A microphone that just appeared or woke up is often not ready at once.

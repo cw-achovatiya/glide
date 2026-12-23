@@ -10,6 +10,7 @@ struct CodexSafetyTests {
     web_search_request                       deprecated         true
     future_browser_helper                    under development  true
     fast_mode                                stable             true
+    code_mode_host                           stable             true
     """
 
     @Test func everyToolFeatureIsSwitchedOffIncludingNewOnesNamedLikeATool() {
@@ -18,6 +19,7 @@ struct CodexSafetyTests {
         let flags = Codex.disableArguments(off)
         for name in off { #expect(flags.contains(name)) }
         #expect(!flags.contains("fast_mode"))
+        #expect(!flags.contains("code_mode_host"), "without the host, Glide's own tools cannot be called")
     }
 
     @Test func startsOnlyWhenTheShellAndEveryToolReportOff() {
@@ -146,6 +148,50 @@ struct CodexSafetyTests {
         try FileManager.default.createDirectory(at: dir.appendingPathComponent(".codex"), withIntermediateDirectories: true)
         try "".write(to: dir.appendingPathComponent(".codex/config.toml"), atomically: true, encoding: .utf8)
         #expect(Codex.proofKey(path: "/bin/sh", port: 1, env: [:], workspace: dir.path) != before)
+    }
+}
+
+struct CodexGateTests {
+    /// Answers the checks and the app-server's handshake, and replies ACT. Claude's flags would get nothing back.
+    @Test func handsFreeOnCodexSpeaksCodexsProtocol() async throws {
+        TestSetup.ignoreBrokenPipes()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glide-fake-gate-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let script = #"""
+        #!/bin/sh
+        case "$*" in
+          --version) echo "codex-cli 0.180.0" ;;
+          "login status") echo "Logged in using ChatGPT" >&2 ;;
+          app-server*)
+            while IFS= read -r line; do
+              case "$line" in
+                *'"id":1,'*|*'"id":1}'*) echo '{"id":1,"result":{}}' ;;
+                *'"id":2,'*|*'"id":2}'*) echo '{"id":2,"result":{"account":{"type":"chatgpt"}}}' ;;
+                *'"id":3,'*|*'"id":3}'*) echo '{"id":3,"result":{"thread":{"id":"t1"},"approvalPolicy":"never","sandbox":{"type":"readOnly"}}}' ;;
+                *'"id":4,'*|*'"id":4}'*)
+                  echo '{"id":4,"result":{"turn":{"id":"u1"}}}'
+                  echo '{"method":"item/agentMessage/delta","params":{"threadId":"t1","itemId":"m1","delta":"ACT"}}'
+                  echo '{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"u1","status":"completed"}}}' ;;
+              esac
+            done ;;
+          *"features list"*) echo "shell_tool stable false" ;;
+          *mcp_servers.glide.url*) echo '[{"name":"glide","enabled":true}]' ;;
+          *"mcp list"*) echo '[]' ;;
+        esac
+        """#
+        let path = dir.appendingPathComponent("codex").path
+        try script.write(toFile: path, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+        let gate = Gate(provider: .codex, resolve: { _ in (.codex, path) })
+        defer { gate.shutdown() }
+        #expect(await gate.judge("open my calendar", working: false) == .act)
+    }
+
+    @Test func theFirstErrorLineIsTheReason() async throws {
+        let log = StderrLog("test")
+        log.pipe.fileHandleForWriting.write(Data("error: unexpected argument '--input-format'\n\nFor more information, try '--help'.\n".utf8))
+        #expect(await TestSetup.until(3) { log.reason == "error: unexpected argument '--input-format'" })
     }
 }
 
