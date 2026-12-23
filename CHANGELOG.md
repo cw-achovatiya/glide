@@ -38,7 +38,7 @@ Next version: 2.0.
 - More commands that need no model: scroll by amount with "again" and "more", key presses and phrases such as "copy" and "next tab", Notification Center, and "click" plus a label when exactly one control matches. They pass the same safety checks as the model's steps.
 - Slow reading scroll by voice ("scroll slowly", "faster", "slower", "stop"). It also ends on any click or key, at the end of the page, when the front window changes and after 10 minutes. Windows by place ("go to the window on the left", "the app above Claude") only bring a window to the front.
 - Ultra free mode (Settings > AI, off by default): Glide asks only before paying or ordering and before deleting for good. Passwords and dangerous shell text stay blocked.
-- ChatGPT plan through the Codex CLI (beta, off by default, checked with Codex 0.172 and 0.179). Codex's shell and other tools are switched off and every step goes through Glide's safety checks.
+- ChatGPT plan through the Codex CLI (beta, off by default). Any Codex version starts once it reports its shell and other tools as switched off, and every step goes through Glide's safety checks.
 - Each request writes timings, turns and token counts, with no words from you, to `~/.glide/metrics.jsonl`, and `scripts/benchmark/` with `docs/BENCHMARK.md` measures speed and tokens. Nothing is sent anywhere.
 - A paste-into-Claude-Code setup prompt in the README.
 

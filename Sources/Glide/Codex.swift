@@ -7,9 +7,6 @@ import Foundation
 enum Codex {
     static let name = "ChatGPT (Codex)"
 
-    /// Codex versions whose feature list was read for this. Any other version is refused: an update could add a tool.
-    static let checkedVersions = ["codex-cli 0.172.", "codex-cli 0.179."]
-
     /// Features that give Codex a tool of its own. All of them must report off before it starts.
     static let tools: Set<String> = [
         "shell_tool", "apps", "plugins", "browser_use", "browser_use_external", "browser_use_full_cdp_access", "computer_use",
@@ -20,7 +17,7 @@ enum Codex {
     /// A feature that is new in a later version is switched off too when its name says it is a tool.
     private static let toolWords = ["shell", "browser", "computer_use", "web_search", "multi_agent", "plugin", "apps", "exec", "code_mode",
                                     "js_repl", "automation", "agent_message"]
-    /// With the shell off Codex still lists these as on, and a live check found no shell then. Only for a checked version.
+    /// With the shell off Codex still lists these as on, and a live check found no shell then.
     private static let shellHelpers: Set<String> = ["unified_exec"]
 
     static var workspace: String {
@@ -42,7 +39,7 @@ enum Codex {
         var found: [String: Bool] = [:]
         for row in text.split(separator: "\n") {
             let words = row.split(whereSeparator: \.isWhitespace)
-            guard let name = words.first, name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") }) else { continue }
+            guard let name = words.first, name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "_.-".contains($0)) }) else { continue }
             found[String(name)] = words.last != "false"
         }
         return found
@@ -56,10 +53,9 @@ enum Codex {
     static func disableArguments(_ features: [String]) -> [String] { features.flatMap { ["--disable", $0] } }
 
     /// What is still on after the flags, which means Codex must not start. Empty when it is safe.
-    static func offenders(listed: [String: Bool], requested: [String], version: String) -> [String] {
+    static func offenders(listed: [String: Bool], requested: [String]) -> [String] {
         guard listed["shell_tool"] == false else { return ["shell_tool"] }
-        let checked = checkedVersions.contains { version.hasPrefix($0) }
-        return requested.filter { listed[$0] != false && !(checked && shellHelpers.contains($0)) }.sorted()
+        return requested.filter { listed[$0] != false && !shellHelpers.contains($0) }.sorted()
     }
 
     // MARK: Servers
@@ -167,7 +163,7 @@ enum Codex {
     /// A short Codex command: what it printed and how it ended, or nil when it did not start, took longer than `seconds`
     /// or was cancelled.
     static func run(_ path: String, _ arguments: [String], within seconds: Double = 10, env: [String: String]? = nil,
-                    cancel: Cancel? = nil) -> (text: String, status: Int32)? {
+                    cancel: Cancel? = nil, withErrors: Bool = false) -> (text: String, status: Int32)? {
         let p = Process(), out = Pipe()
         p.executableURL = URL(fileURLWithPath: path)
         p.arguments = arguments
@@ -176,7 +172,7 @@ enum Codex {
         p.currentDirectoryURL = URL(fileURLWithPath: workspace)
         p.standardInput = FileHandle.nullDevice
         p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
+        p.standardError = withErrors ? out : FileHandle.nullDevice
         guard (try? p.run()) != nil else { return nil }
         guard cancel?.track(p) ?? true else { return nil }
         defer { _ = cancel?.track(nil) }
@@ -186,7 +182,8 @@ enum Codex {
 
     /// Whether Codex is signed in with a ChatGPT plan. Never reads Codex's own files.
     static func signIn(path: String, env: [String: String]? = nil, cancel: Cancel? = nil) -> SignIn {
-        guard let r = run(path, ["login", "status"], env: env, cancel: cancel) else { return .unknown }
+        // `login status` prints its line to stderr.
+        guard let r = run(path, ["login", "status"], env: env, cancel: cancel, withErrors: true) else { return .unknown }
         return signIn(output: r.text, status: r.status)
     }
 
@@ -227,11 +224,8 @@ enum Codex {
         func run(_ arguments: [String], within seconds: Double = 10) -> String? {
             Codex.run(path, arguments, within: seconds, env: env, cancel: cancel)?.text
         }
-        guard let version = run(["--version"])?.trimmingCharacters(in: .whitespacesAndNewlines), !version.isEmpty else {
+        guard let version = run(["--version"]), !version.isEmpty else {
             throw Refusal("Codex did not answer, so Glide did not start it.")
-        }
-        guard checkedVersions.contains(where: version.hasPrefix) else {
-            throw Refusal("Glide is checked with Codex 0.172 and 0.179, not \(version). Update Glide, or install a checked Codex, then try again.")
         }
         switch signedIn(path, env, cancel) {
         case .chatgpt: break
@@ -245,7 +239,7 @@ enum Codex {
         guard parseFeatures(before)["shell_tool"] != nil else { throw Refusal("This version of Codex is not supported. Update Codex and try again.") }
         let flags = disableArguments(requested)
         guard let after = run(flags + ["features", "list"]) else { throw Refusal("Glide could not read Codex's features, so it did not start it.") }
-        let on = offenders(listed: parseFeatures(after), requested: requested, version: version)
+        let on = offenders(listed: parseFeatures(after), requested: requested)
         guard on.isEmpty else {
             throw Refusal("Glide could not switch off Codex's own tools (\(on.joined(separator: ", "))), so it did not start it.")
         }
@@ -512,7 +506,11 @@ final class CodexLink {
     }
 
     private func itemCompleted(_ item: [String: Any]) -> [Out] {
-        switch item["type"] as? String {
+        let kind = item["type"] as? String ?? ""
+        guard Self.textOnly.contains(kind) || (kind == "mcpToolCall" && item["server"] as? String == "glide") else {
+            return [.fail("\(Codex.name) tried to use a tool, so I stopped.")]
+        }
+        switch kind {
         case "mcpToolCall":
             tools.remove(item["id"] as? String ?? "")
             return [.event(Codex.toolResult(item))]
