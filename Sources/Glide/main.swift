@@ -31,30 +31,30 @@ if let i = arguments.firstIndex(of: "--shot") {
             w.orderOut(nil)
         }
         let log = ChatLog()
-        log.asked("(spoken) open Chrome and search for the weather in Surat")
+        log.asked("(spoken) open Chrome and search for the weather in Springfield")
         log.step("Opening Chrome")
         log.step("Typing the search")
-        log.ended(.replied("It's 27° and clear in Surat right now."))
+        log.ended(.replied("It's 27° and clear in Springfield right now."))
         log.asked("reply to the last email saying I'll join at four")
         log.step("Opening the message")
         let job = ChatLog()
         job.asked("Find 25 leads for our product on LinkedIn and skip anyone already in leads.csv in my Downloads")
-        job.step("I read leads.csv: 42 people to skip. Starting with the search for HR heads in Surat.", said: true)
+        job.step("I read leads.csv: 42 people to skip. Starting with the search for HR heads in Springfield.", said: true)
         job.step("Scrolling")
         job.step("12 of 25 found, 4 skipped as already in your list.", said: true)
         job.step("Opening the next page")
         let switched = ChatLog()
-        switched.asked("(spoken) open Chrome and search for the weather in Surat")
+        switched.asked("(spoken) open Chrome and search for the weather in Springfield")
         switched.step("Opening Chrome")
-        switched.ended(.replied("It's 27° and clear in Surat right now."))
+        switched.ended(.replied("It's 27° and clear in Springfield right now."))
         switched.notice("Now using Opus. It starts fresh, with a short summary of this chat.")
         let talking = ChatVoice()
         talking.on = true
         talking.listening = true
-        talking.partial = "Only look at companies in Gujarat"
+        talking.partial = "Only look at companies in Oregon"
         let failures = ChatLog()
         for (asked, why) in [("Open my email", FriendlyError.signedOut),
-                             ("Summarise this page", FriendlyError.message(for: "You've hit your limit · resets 3pm (Asia/Kolkata)")),
+                             ("Summarise this page", FriendlyError.message(for: "You've hit your limit · resets 3pm (America/Chicago)")),
                              ("Find a flight to Goa", FriendlyError.offline),
                              ("Reply to Sam", "Glide closed before this finished.")] {
             failures.asked(asked)
@@ -128,10 +128,10 @@ if let i = arguments.firstIndex(of: "--shot") {
             if working { chat.stoppable = true } else { chat.ended(.replied("Step \(done + 1) needs you: \(blocked ?? ""). How should I go on?")) }
             return chat
         }
-        let planSteps = ["Read leads.csv in Downloads", "Open LinkedIn search", "Search HR heads in Surat", "Collect 25 new names",
+        let planSteps = ["Read leads.csv in Downloads", "Open LinkedIn search", "Search HR heads in Springfield", "Collect 25 new names",
                          "Skip people already in the list", "Save the list as a CSV", "Check the count", "Tell the user where it is"]
-        let planRunning = planned(planSteps, done: 2, goal: "Find 25 HR leads in Surat on LinkedIn", working: true)
-        let planBlocked = planned(planSteps, done: 3, blocked: "LinkedIn asks you to sign in", goal: "Find 25 HR leads in Surat on LinkedIn", working: false)
+        let planRunning = planned(planSteps, done: 2, goal: "Find 25 HR leads in Springfield on LinkedIn", working: true)
+        let planBlocked = planned(planSteps, done: 3, blocked: "LinkedIn asks you to sign in", goal: "Find 25 HR leads in Springfield on LinkedIn", working: false)
         let planLong = planned((1...40).map { "Reply to message \($0) in the support inbox with the saved answer that fits it best" }, done: 31,
                                goal: "Answer every open message in the support inbox with the saved answers, and flag the ones that need a person", working: true)
         let noTurns = ChatLog()
@@ -165,7 +165,7 @@ if let i = arguments.firstIndex(of: "--shot") {
         let savedFile = FileManager.default.temporaryDirectory.appendingPathComponent("glide-shot-saved-\(UUID().uuidString).json")
         let saved = SavedTasks(url: savedFile, key: .temporary())
         _ = saved.save(name: "Morning check", request: "Open my calendar and tell me today's meetings, then read the newest email subject")
-        _ = saved.save(name: "Weekly leads", request: "Find 25 HR heads in Surat on LinkedIn and skip anyone already in leads.csv in my Downloads, then save the new ones to a new CSV next to it")
+        _ = saved.save(name: "Weekly leads", request: "Find 25 HR heads in Springfield on LinkedIn and skip anyone already in leads.csv in my Downloads, then save the new ones to a new CSV next to it")
         let untouchable = ["com.apple.Notes": "Notes", "com.apple.MobileSMS": "Messages", "com.example.longname": "A banking app with a very long name that must be cut short"]
         func form<V: View>(_ v: V) -> AnyView { AnyView(Form { v }.formStyle(.grouped).toggleStyle(ThemedSwitch())) }
         let long = String(repeating: "**What I need from you**\n1. **Who should I look for?** Give me the job titles, industry and country.\n\n", count: 10)
@@ -186,7 +186,7 @@ if let i = arguments.firstIndex(of: "--shot") {
             ("confirm-short", confirmShort.0, confirmShort.1),
             ("confirm-long", confirmLong.0, confirmLong.1),
             ("pill-waiting-answer", NSSize(width: 500, height: 52), AnyView({ () -> PillView in let m = PillModel(); m.mode = .working; m.text = "Waiting for your answer"; m.running = true; return PillView(model: m) }())),
-            ("pill-working-longest", NSSize(width: 500, height: 52), AnyView({ () -> PillView in let m = PillModel(); m.mode = .working; m.text = "Step 3 of 8: Searching HR heads in Surat for the new list"; m.running = true; return PillView(model: m) }())),
+            ("pill-working-longest", NSSize(width: 500, height: 52), AnyView({ () -> PillView in let m = PillModel(); m.mode = .working; m.text = "Step 3 of 8: Searching HR heads in Springfield for the new list"; m.running = true; return PillView(model: m) }())),
             ("menu-ultra", NSSize(width: 320, height: 428), AnyView(MenuPanel(model: MenuModel(), missing: { [] }, setupLeft: { nil }, ultraFree: { true }))),
             ("menu-update-ready", NSSize(width: 320, height: 478), AnyView(MenuPanel(model: MenuModel(), missing: { [] }, setupLeft: { nil }, updateState: { .ready("0.9.1") }, ultraFree: { true }))),
             ("pill-resting-handsfree", PillModel.restingSize, AnyView({ () -> PillView in let m = PillModel(); m.mode = .resting; m.handsFree = true; m.running = true; return PillView(model: m) }())),
@@ -205,7 +205,7 @@ if let i = arguments.firstIndex(of: "--shot") {
             ("card", NSSize(width: 380, height: 552), AnyView(CardView(text: long, textHeight: 520, overflows: true, onClose: {}))),
             ("menu", NSSize(width: 320, height: 428), AnyView(MenuPanel(model: MenuModel(), missing: { [] }, setupLeft: { nil }))),
             ("menu-saved", NSSize(width: 320, height: 428), AnyView(MenuPanel(model: MenuModel(), missing: { [] }, setupLeft: { nil }, saved: { saved.all }))),
-            ("menu-dont-interrupt", NSSize(width: 320, height: 470), AnyView(MenuPanel(model: { let m = MenuModel(); m.doNotInterrupt = { true }; m.status = { "Working on: Find 25 HR leads in Surat on LinkedIn" }; return m }(), missing: { [] }, setupLeft: { nil }, saved: { saved.all }))),
+            ("menu-dont-interrupt", NSSize(width: 320, height: 470), AnyView(MenuPanel(model: { let m = MenuModel(); m.doNotInterrupt = { true }; m.status = { "Working on: Find 25 HR leads in Springfield on LinkedIn" }; return m }(), missing: { [] }, setupLeft: { nil }, saved: { saved.all }))),
             ("menu-saved-empty", NSSize(width: 320, height: 428), AnyView(MenuPanel(model: MenuModel(), missing: { [] }, setupLeft: { nil }, saved: { [] }))),
             ("settings-saved-tasks", NSSize(width: 560, height: 420), form(SavedTasksSection(store: saved))),
             ("task-editor-new", TaskEditor.size, AnyView(TaskEditor(store: saved).toggleStyle(ThemedSwitch()))),
@@ -218,7 +218,7 @@ if let i = arguments.firstIndex(of: "--shot") {
             ]), height: 1700).toggleStyle(ThemedSwitch()))),
             ("settings-saved-tasks-empty", NSSize(width: 560, height: 300), form(SavedTasksSection(store: SavedTasks(url: savedFile.appendingPathExtension("none"))))),
             ("settings-never-touch", NSSize(width: 560, height: 360), form(NeverTouchSection(apps: untouchable, save: { _ in }))),
-            ("settings-words", NSSize(width: 560, height: 260), form(PersonalWordsSection(text: .constant("Ansh\nSurat\ntheek hai\nTunnelQuiz")))),
+            ("settings-words", NSSize(width: 560, height: 260), form(PersonalWordsSection(text: .constant("Priya\nSpringfield\ntheek hai\nAcme")))),
             ("settings-never-touch-empty", NSSize(width: 560, height: 240), form(NeverTouchSection(apps: [:], save: { _ in }))),
             ("menu-finish-setup", NSSize(width: 320, height: 478), AnyView(MenuPanel(model: MenuModel(), setupLeft: { 3 }))),
             ("menu-blocked", NSSize(width: 320, height: 538), AnyView(MenuPanel(model: MenuModel(), missing: { Permission.all.filter(\.required) }, setupLeft: { nil }))),
@@ -240,15 +240,15 @@ if let i = arguments.firstIndex(of: "--shot") {
             ("chat-plan", NSSize(width: 400, height: 560), AnyView(ChatView(log: planRunning, send: { _, _ in true }, newConversation: {}, voice: ChatVoice()))),
             ("chat-plan-blocked", NSSize(width: 400, height: 560), AnyView(ChatView(log: planBlocked, send: { _, _ in true }, newConversation: {}, voice: ChatVoice()))),
             ("chat-plan-long-narrow", NSSize(width: 340, height: 560), AnyView(ChatView(log: planLong, send: { _, _ in true }, newConversation: {}, voice: ChatVoice()))),
-            ("pill-working-plan", NSSize(width: 500, height: 52), AnyView({ () -> PillView in let m = PillModel(); m.mode = .working; m.text = "Step 3 of 8: Searching HR heads in Surat"; m.running = true; return PillView(model: m) }())),
+            ("pill-working-plan", NSSize(width: 500, height: 52), AnyView({ () -> PillView in let m = PillModel(); m.mode = .working; m.text = "Step 3 of 8: Searching HR heads in Springfield"; m.running = true; return PillView(model: m) }())),
         ] + guideShots
         // One chat as it grows, the frames of the demo GIF in the README.
         let demo: [(ChatLog) -> Void] = [
             { _ in },
-            { $0.asked("(spoken) open Chrome and search for the weather in Surat") },
+            { $0.asked("(spoken) open Chrome and search for the weather in Springfield") },
             { $0.step("Opening Chrome") },
             { $0.step("Typing the search") },
-            { $0.ended(.replied("It's 27° and clear in Surat right now.")) },
+            { $0.ended(.replied("It's 27° and clear in Springfield right now.")) },
         ]
         let frames = demo.indices.map { frame -> (String, NSSize, AnyView) in
             let chat = ChatLog()

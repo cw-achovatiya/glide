@@ -209,15 +209,15 @@ struct SpeechModelStoreTests {
 
 struct PersonalWordsTests {
     @Test func theListIsOneEntryPerLineOrCommaEachOnce() {
-        #expect(Prefs.words(in: "Ansh\n  Surat, theek hai\n\nansh\n") == ["Ansh", "Surat", "theek hai"])
+        #expect(Prefs.words(in: "Priya\n  Springfield, theek hai\n\npriya\n") == ["Priya", "Springfield", "theek hai"])
         #expect(Prefs.words(in: (1...150).map(String.init).joined(separator: "\n")).count == 100)
     }
 
     @Test func whisperWritingTheListBackOutOfSilenceIsDropped() {
-        let list = ["Ansh", "Surat", "theek hai"]
-        #expect(SpeechAudio.repeatsPrompt("Ansh, Surat, theek hai.", words: list))
-        #expect(!SpeechAudio.repeatsPrompt("Ansh", words: list))
-        #expect(!SpeechAudio.repeatsPrompt("call Ansh in Surat", words: list))
-        #expect(!SpeechAudio.repeatsPrompt("Ansh Surat", words: []))
+        let list = ["Priya", "Springfield", "theek hai"]
+        #expect(SpeechAudio.repeatsPrompt("Priya, Springfield, theek hai.", words: list))
+        #expect(!SpeechAudio.repeatsPrompt("Priya", words: list))
+        #expect(!SpeechAudio.repeatsPrompt("call Priya in Springfield", words: list))
+        #expect(!SpeechAudio.repeatsPrompt("Priya Springfield", words: []))
     }
 }

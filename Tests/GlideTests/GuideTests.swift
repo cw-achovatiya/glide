@@ -95,8 +95,8 @@ struct ChatFixTests {
 
     @Test func aFollowUpIsKeptForTheResend() {
         let first = Agent.asked("", adding: "Find 10 leads", startsTask: true)
-        let both = Agent.asked(first, adding: "Only in Gujarat", startsTask: false)
-        #expect(both.contains("Find 10 leads") && both.contains("Only in Gujarat"))
+        let both = Agent.asked(first, adding: "Only in Oregon", startsTask: false)
+        #expect(both.contains("Find 10 leads") && both.contains("Only in Oregon"))
         #expect(Agent.asked(both, adding: "Open Notes", startsTask: true) == "Open Notes")
     }
 }

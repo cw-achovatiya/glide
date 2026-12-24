@@ -102,7 +102,7 @@ To turn hands-free off, press the stop button on the Listening pill, or say "tha
 </tr>
 </table>
 
-**Try:** "Open Chrome and search for the weather in Surat" or "Reply to the last email saying I'll join at four".
+**Try:** "Open Chrome and search for the weather in Springfield" or "Reply to the last email saying I'll join at four".
 
 ## Safety
 

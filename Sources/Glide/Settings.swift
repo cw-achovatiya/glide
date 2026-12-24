@@ -1379,7 +1379,7 @@ struct PersonalWordsSection: View {
                 .font(.system(size: 13))
                 .scrollContentBackground(.hidden)
                 .frame(height: 84)
-            Text("Names and words you use, one per line, like Ansh, Surat or theek hai. Every speech model on this Mac listens for them. Up to 100.")
+            Text("Words you use, one per line, such as names of people, places or your company. Every speech model on this Mac listens for them. Up to 100.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
