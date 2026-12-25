@@ -8,6 +8,14 @@ Next version: 2.0.
 
 ### Fixed
 
+- A click or drag is refused when the display changed since Glide looked, and a drag can't answer a macOS security question.
+- A switched-off display stays off when the last one Glide may use is unplugged.
+- A spoken yes approves only the question that was on screen when you began to say it, and VoiceOver reads the whole question.
+- Nothing is read aloud or heard on a locked Mac, and "Pause for an hour" ends on time after sleep.
+- A task that already sent, paid or deleted something is not run a second time by another model.
+- A key typed for one server is not sent to another, and a server that only answers with a web page is no longer reported as working.
+- Claude Code can't read or edit Glide's own private folder.
+- A busy server is no longer reported as your usage limit, and a slow network is no longer blamed on a proxy.
 - With the ChatGPT plan Glide can operate apps again: Codex's code-mode host stays on, so calls to Glide's tools no longer fail with "code-mode host is disabled".
 - `--uninstall --purge` removes every key Glide saved in the Keychain, also the Claude API and Bedrock ones, and Glide's permissions in macOS. It says what it could not remove.
 - A failed update says why: no connection, no free space, a failed safety check, or a copy that could not be replaced.
