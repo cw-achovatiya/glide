@@ -53,7 +53,7 @@ final class ConfirmCountdownModel: ObservableObject {
 
 /// Says each state once to VoiceOver, never every step.
 struct StateAnnouncer {
-    private var last: String?
+    private(set) var last: String?
 
     /// The words to say, or nil when this state was the last one said.
     mutating func next(_ text: String) -> String? {

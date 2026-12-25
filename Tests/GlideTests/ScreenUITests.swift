@@ -116,6 +116,14 @@ struct ConfirmCardTests {
         #expect(ScreenUI.mayApprove(shownAt: 100, pressedAt: 100.5, fullyShown: true))
     }
 
+    @Test func theWholeQuestionIsSaid() async {
+        let (ui, answer) = await asking(String(repeating: "word ", count: 45) + "to Priya")
+        #expect(ui.reading.seenEnd, "short enough to fit the card")
+        #expect(ui.announcer.last?.contains("to Priya") == true)
+        ui.answer(.no)
+        _ = await answer.value
+    }
+
     @Test func aYesBegunBeforeTheCardDoesNotApproveIt() async {
         let before = ProcessInfo.processInfo.systemUptime
         let (ui, answer) = await asking()

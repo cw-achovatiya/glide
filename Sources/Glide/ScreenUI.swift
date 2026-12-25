@@ -1163,7 +1163,7 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
     private static let waitingText = "Waiting for your answer"
     private var countdown = ConfirmCountdown(now: Date())
     private let countdownModel = ConfirmCountdownModel()
-    private var announcer = StateAnnouncer()
+    private(set) var announcer = StateAnnouncer()
     /// The last step the bar showed, so it comes back after a question instead of the bare word "Working".
     private var lastStep = ""
     private var flashTimer: Timer?
@@ -1997,8 +1997,9 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
                                   })
                 if !pill.headless { NSSound(named: "Glass")?.play() }
                 let yes = Prefs.confirmYesKey.label
-                // A question that must be read to its end is said to its end.
-                announce("Glide needs your answer. \(reading.seenEnd ? String(summary.prefix(200)) : summary) "
+                // The whole question: what is left out could be the part that matters. The same one asked again is said again.
+                announcer.reset()
+                announce("Glide needs your answer. \(summary) "
                     + (reading.seenEnd ? "Press \(yes) to do it" : "Press \(yes) to read on, and again at the end to do it") + ", or \(Prefs.confirmNoKey.label) for not now.")
                 if pill.isVisible, !pillHiding, model.mode == .working {
                     model.fadeStep = false
