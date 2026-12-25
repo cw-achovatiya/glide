@@ -13,22 +13,19 @@ struct BargeInTests {
         var trouble = EchoTrouble()
         troubled(&trouble, at: [0, 5, 10])
         #expect(trouble.on)
-        let early = trouble.clears(at: start + 129, outputPrivate: false, voiceProcessing: false)
+        let early = trouble.clears(at: start + 129,voiceProcessing: false)
         #expect(!early && trouble.on)
-        let late = trouble.clears(at: start + 130, outputPrivate: false, voiceProcessing: false)
+        let late = trouble.clears(at: start + 130,voiceProcessing: false)
         #expect(late && !trouble.on)
         // It starts again only with three new drops.
         troubled(&trouble, at: [131, 132])
         #expect(!trouble.on)
     }
 
-    @Test func hearingItselfClearsOnHeadphonesOrEchoCancellation() {
+    @Test func hearingItselfClearsWithEchoCancellation() {
         var trouble = EchoTrouble()
-        troubled(&trouble, at: [0, 1, 2])
-        let headphones = trouble.clears(at: start + 3, outputPrivate: true, voiceProcessing: false)
-        #expect(headphones)
         troubled(&trouble, at: [4, 5, 6])
-        let cancelled = trouble.clears(at: start + 7, outputPrivate: false, voiceProcessing: true)
+        let cancelled = trouble.clears(at: start + 7, voiceProcessing: true)
         #expect(cancelled)
     }
 

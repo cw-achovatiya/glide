@@ -42,6 +42,10 @@ struct EchoFilterTests {
     @Test func cuttingInOnHeadphonesTakesTwoWords() {
         #expect(Listener.cutsIn("send it", spoken: spoken, headphones: true))
         #expect(!Listener.cutsIn("hmm", spoken: spoken, headphones: true))
+        // A Bluetooth speaker counts as headphones, so Glide's own first words may come back.
+        #expect(!Listener.cutsIn("your next", spoken: spoken, headphones: true))
+        #expect(!Listener.cutsIn("okay", spoken: "Okay, opening your calendar now.", headphones: true))
+        #expect(Listener.cutsIn("stop", spoken: spoken, headphones: true))
     }
 
     @Test func wordsSaidOverGlideSurviveAndPureEchoIsStillDropped() {

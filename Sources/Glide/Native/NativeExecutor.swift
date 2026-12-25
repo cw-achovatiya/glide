@@ -13,8 +13,11 @@ protocol NativeSystem: AnyObject {
     /// Paths of files in the user's home whose names contain every word, most recently used first.
     func spotlight(_ words: [String], limit: Int, within seconds: Double) async -> [String]
     func fileExists(_ path: String) -> Bool
-    /// Scrolls the pointer's display; positive is down.
-    func scroll(dy: Double) async throws
+    /// Scrolls the pointer's display; positive is down. False when nothing on it moved.
+    func scroll(dy: Double) async throws -> Bool
+    /// The height of the pointer's display, in what `scroll` counts in.
+    func pageHeight() async throws -> Double
+    func press(_ key: MediaKey) async throws
     /// A key press that goes through the safety gate first. Throws where there is no gate and the key needs one.
     func pressChecked(_ combo: String) async throws
     /// The numbered elements of the app in front, read now. Nil where nothing can be read.
@@ -27,13 +30,18 @@ protocol NativeSystem: AnyObject {
     func placedWindows() async -> [PlacedWindow]
     /// Brings one of the windows `placedWindows()` just returned to the front. Closes and moves nothing.
     func raise(_ window: PlacedWindow) async throws
+    /// False when the clock in the menu bar was not found, so another way may be tried.
+    func openNotificationCenter() async -> Bool
 }
 
 extension NativeSystem {
+    func openNotificationCenter() async -> Bool { false }
     func autoScroll(_ command: AutoScrollCommand) async throws -> String { throw GlideError("scrolling is not available here") }
     func placedWindows() async -> [PlacedWindow] { [] }
     func raise(_ window: PlacedWindow) async throws { throw GlideError("switching windows is not available here") }
-    func scroll(dy: Double) async throws { throw GlideError("scrolling is not available here") }
+    func scroll(dy: Double) async throws -> Bool { throw GlideError("scrolling is not available here") }
+    func pageHeight() async throws -> Double { throw GlideError("scrolling is not available here") }
+    func press(_ key: MediaKey) async throws { throw GlideError("keys are not available here") }
     func pressChecked(_ combo: String) async throws { throw GlideError("keys are not available here") }
     func elements() async -> ElementTable? { nil }
     func clickChecked(_ element: UIElement) async throws { throw GlideError("clicking is not available here") }
@@ -84,17 +92,25 @@ enum SettingsPanes {
 struct NativeExecutor {
     let system: NativeSystem
     /// How long System Settings gets to come to the front before the next candidate page is tried.
-    var settleTimeout: Double = 2
+    var settleTimeout: Double = 5
     var scrolls: ScrollMemoryStore = .shared
+    var routines: Routines = .shared
+    /// Controlling System Events makes macOS ask the user first, once; this is long enough to answer.
+    private static let permissionTimeout: Double = 60
 
     private static let cgSession = "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession"
 
     func run(_ action: NativeAction) async -> NativeResult {
         // "again" means the scroll just before it, not one with other things done in between.
-        if case .scroll = action {} else { scrolls.clear() }
+        switch action {
+        case .scroll, .scrollPages: break
+        default: scrolls.clear()
+        }
+        // An open is recorded by the desktop that does it; nothing else here is.
+        if case .open = action {} else { routines.spoil() }
         // A scroll the person asked for, a key or a click would fight a slow scroll still running.
         switch action {
-        case .scroll, .key, .clickLabel: _ = try? await system.autoScroll(.stop)
+        case .scroll, .scrollPages, .key, .clickLabel: _ = try? await system.autoScroll(.stop)
         default: break
         }
         switch action {
@@ -115,13 +131,17 @@ struct NativeExecutor {
                 return Self.failure(error)
             }
         case .scroll(let dy):
+            return await scroll { dy }
+        case .scrollPages(let pages):
+            // A little is kept from the page before, so the reader finds their place.
+            return await scroll { try await system.pageHeight() * 0.85 * pages }
+        case .media(let key):
             do {
-                try await system.scroll(dy: dy)
+                try await system.press(key)
+                return NativeResult(ok: true, message: key.done)
             } catch {
                 return Self.failure(error)
             }
-            scrolls.note(dy)
-            return NativeResult(ok: true, message: dy < 0 ? "Scrolled up" : "Scrolled down")
         case .key(let combo):
             do {
                 try await system.pressChecked(combo)
@@ -130,12 +150,15 @@ struct NativeExecutor {
                 return Self.failure(error)
             }
         case .notificationCenter:
+            if await system.openNotificationCenter() { return NativeResult(ok: true, message: "Opened Notification Center") }
             let source = """
                 tell application "System Events"
                     click menu bar item "Clock" of menu bar 1 of application process "ControlCenter"
                 end tell
                 """
-            return await script(source) { _ in "Opened Notification Center" }
+            return await script(source, timeout: Self.permissionTimeout, failed: "Could not open Notification Center. Click the clock at the top right of the screen.") { _ in
+                "Opened Notification Center"
+            }
         case .clickLabel(let label):
             guard let table = await system.elements() else { return .failed("Could not read the screen.") }
             guard let element = NativeParser.uniqueElement(named: label, in: table) else {
@@ -157,7 +180,7 @@ struct NativeExecutor {
             return Self.found(query, paths: await system.spotlight(words, limit: 8, within: 2), home: NSHomeDirectory())
         case .setVolume(let percent):
             let value = Self.clamp(percent)
-            return await script("set volume output volume \(value)") { _ in "Volume \(value)%" }
+            return await script("set volume output volume \(value)", failed: Self.noVolume) { _ in "Volume \(value)%" }
         case .changeVolume(let delta):
             let step = max(-100, min(100, delta))
             let source = """
@@ -167,9 +190,9 @@ struct NativeExecutor {
                 set volume output volume v
                 return v
                 """
-            return await script(source) { "Volume \($0)%" }
+            return await script(source, failed: Self.noVolume) { "Volume \($0)%" }
         case .mute(let on):
-            return await script("set volume output muted \(on)") { _ in on ? "Muted" : "Unmuted" }
+            return await script("set volume output muted \(on)", failed: Self.noVolume) { _ in on ? "Muted" : "Unmuted" }
         case .darkMode(let on):
             let change = on.map { "set dark mode to \($0)" } ?? "set dark mode to not dark mode"
             let source = """
@@ -180,7 +203,8 @@ struct NativeExecutor {
                     end tell
                 end tell
                 """
-            return await script(source) { $0 == "true" ? "Dark mode on" : "Dark mode off" }
+            let failed = "Could not change dark mode. Allow Glide to control System Events in System Settings > Privacy & Security > Automation, then try again."
+            return await script(source, timeout: Self.permissionTimeout, failed: failed) { $0 == "true" ? "Dark mode on" : "Dark mode off" }
         case .lockScreen:
             if system.fileExists(Self.cgSession) {
                 if await system.run(Self.cgSession, ["-suspend"], timeout: 3) != nil { return NativeResult(ok: true, message: "Locked") }
@@ -205,17 +229,30 @@ struct NativeExecutor {
 
     // MARK: Steps
 
+    private func scroll(_ amount: () async throws -> Double) async -> NativeResult {
+        do {
+            let dy = try await amount()
+            guard try await system.scroll(dy: dy) else { return NativeResult(ok: true, message: Instant.nothingMoved) }
+            scrolls.note(dy)
+            return NativeResult(ok: true, message: dy < 0 ? "Scrolled up" : "Scrolled down")
+        } catch {
+            return Self.failure(error)
+        }
+    }
+
     private func open(_ raw: String) async -> NativeResult {
         let target = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty else { return .failed("Nothing to open.") }
         let resolved = Self.resolve(target)
+        let opened = "Opened " + (resolved.hasPrefix("/") ? (resolved as NSString).lastPathComponent : target)
         do {
             try await system.open(resolved)
+        } catch let error as GlideError where error.opened {
+            return NativeResult(ok: false, message: error.message, opened: opened)
         } catch {
             return .failed(error.localizedDescription)
         }
-        let name = resolved.hasPrefix("/") ? (resolved as NSString).lastPathComponent : target
-        return NativeResult(ok: true, message: "Opened \(name)")
+        return NativeResult(ok: true, message: opened)
     }
 
     private func settings(_ pane: String) async -> NativeResult {
@@ -238,10 +275,10 @@ struct NativeExecutor {
         }
     }
 
-    private func script(_ source: String, done: (String) -> String) async -> NativeResult {
-        guard let out = await system.run("/usr/bin/osascript", ["-e", source], timeout: 3) else {
-            return .failed("The Mac did not do it in time, or refused.")
-        }
+    private static let noVolume = "Could not change the volume. Some displays and speakers only have their own volume control."
+
+    private func script(_ source: String, timeout: Double = 3, failed: String, done: (String) -> String) async -> NativeResult {
+        guard let out = await system.run("/usr/bin/osascript", ["-e", source], timeout: timeout) else { return .failed(failed) }
         return NativeResult(ok: true, message: done(out))
     }
 
@@ -261,7 +298,7 @@ struct NativeExecutor {
     /// A "no" to the safety prompt, or a stop, is an answer: handing the request to the model would ask again or restart it.
     static func failure(_ error: Error) -> NativeResult {
         if error is CancellationError { return NativeResult(ok: true, message: "Stopped") }
-        if error.localizedDescription.hasPrefix("The user declined") { return NativeResult(ok: true, message: "Okay, not done") }
+        if ConfirmAnswer.isRefusal(error.localizedDescription) { return NativeResult(ok: true, message: "Okay, not done") }
         return .failed(error.localizedDescription)
     }
 

@@ -6,7 +6,7 @@ import Speech
 /// we can't see. Never holds the words that were said.
 enum VoiceLog {
     private static let queue = DispatchQueue(label: "glide.voicelog")
-    private static let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".glide/voice.log")
+    private static let url = Journal.home.appendingPathComponent("voice.log")
     private static let keep = 400
 
     static func add(_ event: String) {

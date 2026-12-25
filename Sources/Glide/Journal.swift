@@ -23,10 +23,13 @@ struct Playbook {
 /// What happened on each real task, kept on this Mac for the daily self-review. Used from the agent's queue only.
 /// Screen content and typed text are left out on purpose.
 final class Journal {
-    /// Private to this user: folders made by older versions are tightened on first use.
+    /// Private to this user: folders made by older versions are tightened on first use. A test run gets a temporary
+    /// folder, decided here because any test may be the first to use it.
     static let home: URL = {
-        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".glide")
         let fm = FileManager.default
+        let testing = CommandLine.arguments.contains { $0.contains(".xctest") }
+        let dir = testing ? fm.temporaryDirectory.appendingPathComponent("glide-test-home-\(getpid())")
+            : fm.homeDirectoryForCurrentUser.appendingPathComponent(".glide")
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
         for name in ["chat.json", "voice.log", "system-prompt.txt", "usage.jsonl", "journal.jsonl", "metrics.jsonl"] {
@@ -39,6 +42,8 @@ final class Journal {
     private var steps: [String] = []
     private var errors: [String] = []
     private var tools: [String: String] = [:]
+    /// Never written: only taken out of what is, since it can be a password.
+    private var typed: [String] = []
     private var began = Date()
     private var tokens = Tokens()
     private var metrics: MetricsBuilder?
@@ -63,7 +68,7 @@ final class Journal {
     /// `pictures` are attachment file names; the pictures themselves never go in the journal.
     func request(_ text: String, pictures: [String] = [], submitted: Date = Date()) {
         if entry != nil {
-            steps.append("user added while it was working: \(text.prefix(300))" + (pictures.isEmpty ? "" : " (pictures: \(pictures.joined(separator: ", ")))"))
+            steps.append("user added while it was working: \(Redact.clean(text).prefix(300))" + (pictures.isEmpty ? "" : " (pictures: \(pictures.joined(separator: ", ")))"))
             return
         }
         defer { if !pictures.isEmpty { entry?["pictures"] = pictures } }
@@ -74,15 +79,19 @@ final class Journal {
         steps = []
         errors = []
         tools = [:]
-        entry = ["at": ISO8601DateFormatter().string(from: began), "request": String(text.prefix(600))]
+        typed = []
+        entry = ["at": ISO8601DateFormatter().string(from: began), "request": String(Redact.clean(text).prefix(600))]
         metrics = MetricsBuilder(began: submitted, lane: lane)
     }
 
     func toolUse(id: String, name: String, input: [String: Any]) {
         tools[id] = name
         metrics?.toolUse(name, at: Date())
-        guard entry != nil, steps.count < 60 else { return }
-        if name == "mcp__glide__act", let actions = input["actions"] as? [[String: Any]] {
+        guard entry != nil else { return }
+        let actions = name == "mcp__glide__act" ? input["actions"] as? [[String: Any]] : nil
+        typed += (actions ?? []).filter { $0["do"] as? String == "type" }.compactMap { $0["text"] as? String }
+        guard steps.count < 60 else { return }
+        if let actions {
             steps.append("act: " + actions.map { a in
                 switch a["do"] as? String ?? "?" {
                 case "type": return "type(\((a["text"] as? String ?? "").count) chars)"
@@ -108,7 +117,9 @@ final class Journal {
         if let blocks = content as? [[String: Any]] {
             text = blocks.compactMap { $0["text"] as? String }.joined(separator: " ")
         }
-        errors.append(String(text.prefix(300)))
+        // What a field holds is the user's own text. It can have quotes in it, so nothing after its start is kept.
+        text = text.replacingOccurrences(of: #"(?s)\bholds ".*"#, with: "holds something else", options: .regularExpression)
+        errors.append(String(Redact.clean(text, typed: typed).prefix(300)))
     }
 
     func end(_ outcome: String, _ message: String, stoppedBy: String? = nil) {
@@ -122,7 +133,7 @@ final class Journal {
         e["outcome"] = outcome
         if let stoppedBy { e["stopped_by"] = stoppedBy }
         if tokens.total > 0 { e["tokens"] = tokens.total }
-        e["said"] = String(message.prefix(300))
+        e["said"] = String(Redact.clean(message, typed: typed).prefix(300))
         e["seconds"] = Int(Date().timeIntervalSince(began))
         e["steps"] = steps
         if !errors.isEmpty { e["errors"] = errors }
@@ -170,6 +181,7 @@ final class Journal {
                 if fm.fileExists(atPath: path), (try? fm.removeItem(atPath: path)) == nil { ok = false }
             }
             Attachments.removeAll(except: [], in: home.appendingPathComponent("attachments"))
+            if !PastChats.removeAll(in: home) { ok = false }
             if !fm.fileExists(atPath: home.appendingPathComponent("journal.jsonl").path) {
                 moveReviewCursor(in: home) { _ in 0 }
             }

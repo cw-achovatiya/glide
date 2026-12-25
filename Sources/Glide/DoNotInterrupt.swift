@@ -44,5 +44,9 @@ struct DoNotInterrupt: Equatable {
         return offPhrases.contains(said) ? false : nil
     }
 
-    static func isStop(_ text: String) -> Bool { stopPhrases.contains(phrase(text)) }
+    /// Also in the language chosen in Settings.
+    static func isStop(_ text: String, language: String = Prefs.language) -> Bool {
+        let said = phrase(text)
+        return stopPhrases.contains(said) || SpokenWords.isStop(said, language: language)
+    }
 }

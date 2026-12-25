@@ -35,6 +35,10 @@ struct NativeParserTests {
         ("turn the volume up", .changeVolume(delta: 10)),
         ("volume down", .changeVolume(delta: -10)),
         ("turn up the volume by 20", .changeVolume(delta: 20)),
+        ("turn the volume up to 50", .setVolume(percent: 50)),
+        ("lower the volume to 20", .setVolume(percent: 20)),
+        ("open desktop", .open(target: "~/Desktop")),
+        ("show me the desktop folder", .open(target: "~/Desktop")),
         ("mute", .mute(true)),
         ("unmute the sound", .mute(false)),
         ("turn on dark mode", .darkMode(true)),
@@ -71,7 +75,8 @@ struct NativeParserTests {
         "search the weather", "what is the weather today", "open it", "open the file I sent yesterday",
         "open northwind", "open something else", "open", "", "show orbit", "open notes.txt",
         "open chrome settings", "change sound settings", "turn the volume up on the video", "volume",
-        "where is the file", "open the downloads folder in the second window please now",
+        "where is the file", "where are my files", "find files on my desktop", "find my recent files", "find large files",
+        "show desktop", "show me the desktop", "open the downloads folder in the second window please now",
     ])
     func everythingElseGoesToTheModel(text: String) {
         #expect(NativeParser.parse(text, apps: Self.apps) == nil)
@@ -99,6 +104,7 @@ private final class FakeSystem: NativeSystem {
     var opened: [String] = []
     var urls: [String] = []
     var runs: [[String]] = []
+    var timeouts: [Double] = []
     var keys: [String] = []
     var front: String?
     /// The settings page id after which System Settings comes to the front.
@@ -106,7 +112,12 @@ private final class FakeSystem: NativeSystem {
     var output: String? = ""
     var found: [String] = []
 
-    func open(_ target: String) async throws { opened.append(target) }
+    var openError: Error?
+
+    func open(_ target: String) async throws {
+        opened.append(target)
+        if let openError { throw openError }
+    }
     func openURL(_ url: URL) async -> Bool {
         urls.append(url.absoluteString)
         if let frontAfter, url.absoluteString.hasSuffix(frontAfter) { front = SettingsPanes.bundleID }
@@ -115,6 +126,7 @@ private final class FakeSystem: NativeSystem {
     func frontmostBundleID() async -> String? { front }
     func run(_ tool: String, _ arguments: [String], timeout: Double) async -> String? {
         runs.append([tool] + arguments)
+        timeouts.append(timeout)
         return output
     }
     func press(_ combo: String, layoutAware: Bool) async throws { keys.append(combo) }
@@ -155,6 +167,12 @@ struct NativeExecutorTests {
         #expect(system.runs.last == ["/usr/bin/osascript", "-e", "set volume output volume \(expected)"])
     }
 
+    @Test func thereIsTimeToAnswerMacOSBeforeSystemEventsIsControlled() async {
+        let system = FakeSystem()
+        for action in [NativeAction.darkMode(true), .notificationCenter, .mute(true)] { _ = await executor(system).run(action) }
+        #expect(system.timeouts == [60, 60, 3])
+    }
+
     @Test func aFailedScriptIsAFailure() async {
         let system = FakeSystem()
         system.output = nil
@@ -167,6 +185,17 @@ struct NativeExecutorTests {
         _ = await executor(system).run(.open(target: "~/Downloads"))
         _ = await executor(system).run(.open(target: "Orbit"))
         #expect(system.opened == ["https://youtube.com", NSHomeDirectory() + "/Downloads", "Orbit"])
+    }
+
+    /// Asking the model to do it again would open it twice.
+    @Test func anAppThatOpenedBehindTheOthersIsKnownToBeOpen() async {
+        let system = FakeSystem()
+        system.openError = GlideError("opened Orbit, but it did not come to the front", opened: true)
+        let behind = await executor(system).run(.open(target: "Orbit"))
+        #expect(!behind.ok, "the model still has to look before it types")
+        #expect(behind.opened == "Opened Orbit")
+        system.openError = GlideError("Orbit is not installed")
+        #expect(await executor(system).run(.open(target: "Orbit")).opened == nil)
     }
 
     @Test func screenshotsUseTheSystemShortcuts() async {
@@ -190,6 +219,8 @@ struct NativeExecutorTests {
         #expect(try NativeAction.fromTool(["do": "settings"]) == .open(target: "System Settings"))
         #expect(try NativeAction.fromTool(["do": "volume", "change": -10]) == .changeVolume(delta: -10))
         #expect(try NativeAction.fromTool(["do": "dark_mode"]) == .darkMode(nil))
+        #expect(try NativeAction.fromTool(["do": "media", "value": "next"]) == .media(.next))
+        #expect(throws: GlideError.self) { try NativeAction.fromTool(["do": "media", "value": "play"]) }
         #expect(throws: GlideError.self) { try NativeAction.fromTool(["do": "empty_trash"]) }
         #expect(throws: GlideError.self) { try NativeAction.fromTool(["do": "open"]) }
     }

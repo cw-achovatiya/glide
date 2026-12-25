@@ -6,7 +6,8 @@ enum NativeParser {
     static func parse(
         _ text: String, apps: @autoclosure () -> [String] = InstalledApps.names,
         scroll memory: @autoclosure () -> ScrollMemory = ScrollMemoryStore.shared.value,
-        autoScrolling: @autoclosure () -> Bool = AutoScroller.shared.running
+        autoScrolling: @autoclosure () -> Bool = AutoScroller.shared.running,
+        front: @autoclosure () -> String? = TabbedApps.front()
     ) -> NativeAction? {
         let raw = normalized(text)
         let words = raw.map { $0.lowercased() }
@@ -15,7 +16,7 @@ enum NativeParser {
         let system = volume(words) ?? mute(words) ?? darkMode(words) ?? lock(words) ?? sleepDisplay(words)
             ?? screenshot(words) ?? findFiles(words) ?? settings(words)
         if let system { return system }
-        let input = autoScroll(words, running: autoScrolling()) ?? windowByPlace(words) ?? scroll(words, memory: memory()) ?? keys(words) ?? notifications(words) ?? clickLabel(words)
+        let input = autoScroll(words, running: autoScrolling()) ?? mediaKeys[words.joined(separator: " ")].map(NativeAction.media) ?? windowByPlace(words) ?? scroll(words, memory: memory()) ?? keys(words, front: front()) ?? notifications(words) ?? clickLabel(words)
         return input ?? open(words, raw: raw, apps: apps)
     }
 
@@ -75,6 +76,8 @@ enum NativeParser {
         let down = !Set(rest).isDisjoint(with: ["down", "decrease", "lower", "reduce", "kam", "ghatao"])
         guard !(up && down) else { return nil }
         if let n = numbers.first {
+            // "Up to 50" is where to stop; "up by 50" is how far to go.
+            if zip(words, words.dropFirst()).contains(where: { $0 == "to" && number($1) != nil }) { return .setVolume(percent: n) }
             return up ? .changeVolume(delta: n) : down ? .changeVolume(delta: -n) : .setVolume(percent: n)
         }
         if !Set(rest).isDisjoint(with: ["max", "maximum", "full"]) { return .setVolume(percent: 100) }
@@ -88,6 +91,17 @@ enum NativeParser {
         guard on != off else { return nil }
         return .mute(on)
     }
+
+    /// Whole phrases only: "play" with a name after it is a search, which needs the model. "resume" alone may mean the last task.
+    private static let mediaKeys: [String: MediaKey] = [
+        "pause": .playPause, "pause the music": .playPause, "pause music": .playPause, "pause the song": .playPause,
+        "resume the music": .playPause, "resume music": .playPause, "resume the song": .playPause,
+        "gaana roko": .playPause, "gana roko": .playPause, "music band karo": .playPause,
+        "next song": .next, "next track": .next, "play the next song": .next, "skip this song": .next, "skip the song": .next,
+        "agla gaana": .next, "agla gana": .next,
+        "previous song": .previous, "previous track": .previous, "play the previous song": .previous,
+        "pichla gaana": .previous, "pichla gana": .previous,
+    ]
 
     private static func darkMode(_ words: [String]) -> NativeAction? {
         let allowed: Set<String> = [
@@ -135,11 +149,16 @@ enum NativeParser {
         let verbs: Set<String> = ["find", "search", "locate", "where", "where's", "wheres", "look", "dhundo", "dhoondo", "dhundho", "kahan", "kaha"]
         guard words.contains(where: verbs.contains), !Set(words).isDisjoint(with: ["file", "files", "spotlight"]) else { return nil }
         let fillers: Set<String> = [
-            "is", "for", "the", "a", "my", "file", "files", "named", "called", "spotlight", "in", "on", "using", "up", "me",
+            "is", "are", "for", "the", "a", "my", "file", "files", "named", "called", "spotlight", "in", "on", "using", "up", "me",
             "hai", "mera", "meri", "wala", "wali", "ki", "ka",
         ]
+        // These say when, where or how big, which a search by name cannot answer.
+        let qualifiers: Set<String> = [
+            "recent", "latest", "last", "new", "old", "large", "big", "biggest", "duplicate", "downloaded", "desktop", "downloads",
+            "documents", "today", "yesterday",
+        ]
         let query = words.filter { !verbs.contains($0) && !fillers.contains($0) }
-        guard (1...3).contains(query.count) else { return nil }
+        guard (1...3).contains(query.count), !query.contains(where: qualifiers.contains) else { return nil }
         return .findFiles(query: query.joined(separator: " "))
     }
 
@@ -187,6 +206,8 @@ enum NativeParser {
         let saidFolder = target.count > 1 && target.last == "folder"
         if saidFolder { target.removeLast() }
         let name = target.joined(separator: " ")
+        // "Show desktop" is the macOS name for moving the windows aside.
+        if verb.first == "show", name == "desktop", !saidFolder { return nil }
         if let folder = folders[name], saidFolder || clearFolders.contains(name) { return .open(target: folder) }
         // "show" is only for folders: "show orbit" could mean many things.
         if verb.first == "show" || saidFolder { return nil }

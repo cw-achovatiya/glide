@@ -2,6 +2,17 @@
 
 The licence texts of the Swift packages Glide is built with are inside the app, in `Contents/Resources/Licenses`.
 
+## Speech models
+
+None of these is inside the app. Glide downloads one from Hugging Face when you choose it in Settings > Voice.
+
+| Model | Made by | Converted by | Licence |
+|---|---|---|---|
+| [Whisper Small](https://huggingface.co/openai/whisper-small) | OpenAI | [Argmax](https://huggingface.co/argmaxinc/whisperkit-coreml) | Apache 2.0, conversion MIT |
+| [Whisper Large v3 Turbo](https://huggingface.co/openai/whisper-large-v3-turbo) | OpenAI | [Argmax](https://huggingface.co/argmaxinc/whisperkit-coreml) | MIT |
+| [Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) | NVIDIA | [FluidInference](https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Kokoro 82M](https://huggingface.co/hexgrad/Kokoro-82M) | hexgrad | [FluidInference](https://huggingface.co/FluidInference/kokoro-82m-coreml) | Apache 2.0 |
+
 ## Freefall
 
 `ElementTable.swift` and `ElementReader.swift` follow Freefall's element list (https://github.com/walidboulanouar/freefall).

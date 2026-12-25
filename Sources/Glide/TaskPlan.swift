@@ -32,7 +32,9 @@ struct TaskPlan: Codable, Equatable {
 
     var current: Int? { steps.firstIndex { $0.state != .done } }
     var doneCount: Int { steps.filter { $0.state == .done }.count }
-    var label: String? { current.map { "Step \($0 + 1) of \(steps.count)" } }
+    var label: String? { place.map { "Step \($0)" } }
+    /// "3 of 8", for the bar, where room is short.
+    var place: String? { current.map { "\($0 + 1) of \(steps.count)" } }
 
     /// Sent with every message while the plan is open; kept short because it rides on every turn.
     func block(paused: Bool) -> String? {
@@ -115,8 +117,13 @@ final class Planner {
         let steps = raw.map { TaskPlan.clip($0, 200) }.filter { !$0.isEmpty }
         guard !goal.isEmpty else { throw GlideError("'goal' must be a short sentence") }
         let reply: String = try change { plan in
-            // An open plan, running or paused, only grows: steps are never dropped. New chat clears it.
-            if let open = plan, open.current != nil {
+            // Adding another job to a stopped plan would restart the stopped one, so a wholly different job the user has
+            // asked for since replaces it. Otherwise an open plan only grows: steps are never dropped. New chat clears it.
+            let replaced = plan.flatMap { open -> String? in
+                open.current != nil && !running && mayResume && steps.count >= 2 && open.goal != goal
+                    && !open.steps.contains { steps.contains($0.text) } ? open.goal : nil
+            }
+            if replaced == nil, let open = plan, open.current != nil {
                 let added = steps.filter { s in !open.steps.contains { $0.text == s } }
                 guard open.steps.count + added.count <= TaskPlan.maxSteps else {
                     throw GlideError("a plan has at most \(TaskPlan.maxSteps) steps; merge steps instead")
@@ -130,7 +137,8 @@ final class Planner {
             plan = TaskPlan(goal: goal, steps: steps.map { TaskPlan.Step(text: $0) }, since: now(), overheard: overheard ? true : nil)
             running = true
             mayResume = true
-            return "Plan saved: \(steps.count) steps. The user sees it as a checklist."
+            return (replaced.map { "This replaces the stopped plan “\(TaskPlan.clip($0, 160))”. " } ?? "")
+                + "Plan saved: \(steps.count) steps. The user sees it as a checklist."
         }
         return reply
     }
@@ -227,7 +235,7 @@ final class Planner {
                 running = false
                 return .ask(question)
             }
-            if reply.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("?") {
+            if reply.endsInQuestion {
                 running = false
                 return .finish
             }

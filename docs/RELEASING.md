@@ -27,6 +27,15 @@ Until then, installs of the new version download from GitHub. In-app updates alw
 
 To keep the newest zip in `~/Glide-latest` on your Mac (needs `gh` signed in), run `./scripts/fetch-latest.sh --schedule` once.
 
+## Signing with a Developer ID
+
+Optional. Without it the app is signed ad hoc, and people who download it by hand must allow it in System Settings > Privacy & Security. With it, `build.sh` uses two variables:
+
+- `GLIDE_SIGN_IDENTITY`: the name of a "Developer ID Application" certificate in the keychain, such as `Developer ID Application: Example Ltd (TEAM123456)`.
+- `GLIDE_NOTARY_PROFILE`: a profile saved with `xcrun notarytool store-credentials`. With it, Apple also notarises the zip and dmg of a packaged build. It needs `GLIDE_SIGN_IDENTITY`.
+
+The Release workflow does both when these secrets are set, and signs ad hoc when they are not: `DEVELOPER_ID_CERTIFICATE` (the .p12 file in base64), `DEVELOPER_ID_PASSWORD` (its password), `GLIDE_SIGN_IDENTITY`, `NOTARY_APPLE_ID`, `NOTARY_TEAM_ID` and `NOTARY_PASSWORD` (an app-specific password).
+
 ## The update key
 
 Make the key pair once:

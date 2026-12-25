@@ -5,6 +5,7 @@ import Network
 final class MCPServer {
     let token = (0..<32).map { _ in String(format: "%02x", UInt8.random(in: .min ... .max)) }.joined()
     private(set) var port: UInt16 = 0
+    private static let maxHeaders = 64 * 1024
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "glide.mcp")
     let tools: Tools
@@ -46,7 +47,10 @@ final class MCPServer {
 
     private func read(_ c: NWConnection, _ buffered: Data) {
         var buffer = buffered
-        if let end = buffer.range(of: Data("\r\n\r\n".utf8)) {
+        let end = buffer.range(of: Data("\r\n\r\n".utf8))
+        // Any local program can connect, so what it sends before showing the token is limited.
+        guard buffer.distance(from: buffer.startIndex, to: end?.lowerBound ?? buffer.endIndex) <= Self.maxHeaders else { c.cancel(); return }
+        if let end {
             let head = String(decoding: buffer[..<end.lowerBound], as: UTF8.self)
             let lines = head.components(separatedBy: "\r\n")
             var headers: [String: String] = [:]
@@ -54,16 +58,16 @@ final class MCPServer {
                 guard let colon = line.firstIndex(of: ":") else { continue }
                 headers[line[..<colon].lowercased()] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
             }
+            guard headers["authorization"] == "Bearer \(token)" else {
+                send(c, status: "401 Unauthorized", body: Data()) { c.cancel() }
+                return
+            }
             let length = Int(headers["content-length"] ?? "") ?? 0
             guard length >= 0, length < 16_000_000 else { c.cancel(); return }
             if buffer.distance(from: end.upperBound, to: buffer.endIndex) >= length {
                 let bodyEnd = buffer.index(end.upperBound, offsetBy: length)
                 let body = Data(buffer[end.upperBound..<bodyEnd])
                 let rest = Data(buffer[bodyEnd...])
-                guard headers["authorization"] == "Bearer \(token)" else {
-                    send(c, status: "401 Unauthorized", body: Data()) { c.cancel() }
-                    return
-                }
                 guard lines.first?.hasPrefix("POST ") == true else {
                     send(c, status: "405 Method Not Allowed", body: Data()) { self.read(c, rest) }
                     return
@@ -115,7 +119,7 @@ final class MCPServer {
         case "ping":
             response["result"] = [String: Any]()
         case "tools/list":
-            response["result"] = ["tools": Tools.definitions]
+            response["result"] = ["tools": tools.available]
         case "tools/call":
             let content = await tools.call(params["name"] as? String ?? "", params["arguments"] as? [String: Any] ?? [:], normalized: normalized)
             response["result"] = content

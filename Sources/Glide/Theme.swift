@@ -1,5 +1,78 @@
 import SwiftUI
 
+/// Glide's design system: every size and colour the windows share. Colours follow light and dark mode live.
+/// Text and status colours read at 4.5:1 or more on every surface here and on their own chip fill (ThemeTests).
+enum DS {
+    enum Space {
+        static let xxs: CGFloat = 2, xs: CGFloat = 4, s: CGFloat = 8, m: CGFloat = 12
+        static let l: CGFloat = 16, xl: CGFloat = 20, xxl: CGFloat = 24, xxxl: CGFloat = 32
+    }
+
+    /// Always with the `.continuous` corner style.
+    enum Radius {
+        static let control: CGFloat = 6, card: CGFloat = 10, tile: CGFloat = 14, panel: CGFloat = 20
+    }
+
+    enum Size {
+        static let control: CGFloat = 28, smallControl: CGFloat = 22, iconButton: CGFloat = 28
+        static let row: CGFloat = 40, sidebarRow: CGFloat = 30, sidebar: CGFloat = 208
+        /// Settings content stays this wide and centres in a wider window.
+        static let content: CGFloat = 560
+    }
+
+    enum Font {
+        static let title = SwiftUI.Font.system(size: 20, weight: .semibold)
+        static let heading = SwiftUI.Font.system(size: 13, weight: .semibold)
+        static let body = SwiftUI.Font.system(size: 13)
+        static let label = SwiftUI.Font.system(size: 12)
+        static let caption = SwiftUI.Font.system(size: 11)
+        static let micro = SwiftUI.Font.system(size: 10, weight: .medium)
+    }
+
+    static let window = dynamic(hex(0xF4F4F5), hex(0x1E1E20))
+    static let sidebar = dynamic(hex(0xEBEBED), hex(0x19191B))
+    static let card = dynamic(hex(0xFFFFFF), hex(0x2A2A2C))
+    /// Flat fill for tiles on a surface that is already a material, such as the menu panel.
+    static let tile = dynamic(black(0.05), white(0.08))
+    static let button = dynamic(hex(0xFFFFFF), hex(0x3A3A3D))
+
+    static let stroke = dynamic(black(0.08), white(0.08), contrast: 0.45)
+    static let controlStroke = dynamic(black(0.16), white(0.10), contrast: 0.60)
+    static let hover = dynamic(black(0.04), white(0.06))
+    static let selected = dynamic(black(0.08), white(0.10))
+
+    static let text = dynamic(hex(0x1C1C1E), hex(0xF2F2F4))
+    static let secondary = dynamic(hex(0x636369), hex(0xA8A8B0))
+    /// Only for text that is switched off: too faint for anything the user must read.
+    static let disabled = dynamic(hex(0x8A8A90), hex(0x7C7C84))
+
+    static let ok = dynamic(hex(0x15703B), hex(0x4CD68A))
+    static let warn = dynamic(hex(0x8F5300), hex(0xFFB340))
+    static let error = dynamic(hex(0xC0261C), hex(0xFF857D))
+    static let okFill = dynamic(hex(0x15703B, 0.08), hex(0x4CD68A, 0.12))
+    static let warnFill = dynamic(hex(0x8F5300, 0.08), hex(0xFFB340, 0.12))
+    static let errorFill = dynamic(hex(0xC0261C, 0.08), hex(0xFF857D, 0.12))
+    /// Behind white text, in both modes.
+    static let errorSolid = Color(nsColor: hex(0xC0261C))
+
+    /// `contrast` replaces the opacity while Increase Contrast is on.
+    static func dynamic(_ light: NSColor, _ dark: NSColor, contrast: CGFloat? = nil) -> Color {
+        Color(nsColor: NSColor(name: nil) {
+            let match = $0.bestMatch(from: [.aqua, .darkAqua, .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua])
+            let colour = match == .darkAqua || match == .accessibilityHighContrastDarkAqua ? dark : light
+            guard let contrast, match == .accessibilityHighContrastAqua || match == .accessibilityHighContrastDarkAqua else { return colour }
+            return colour.withAlphaComponent(contrast)
+        })
+    }
+
+    static func hex(_ rgb: UInt32, _ alpha: CGFloat = 1) -> NSColor {
+        NSColor(srgbRed: CGFloat(rgb >> 16 & 0xFF) / 255, green: CGFloat(rgb >> 8 & 0xFF) / 255, blue: CGFloat(rgb & 0xFF) / 255, alpha: alpha)
+    }
+
+    private static func black(_ alpha: CGFloat) -> NSColor { NSColor(srgbRed: 0, green: 0, blue: 0, alpha: alpha) }
+    private static func white(_ alpha: CGFloat) -> NSColor { NSColor(srgbRed: 1, green: 1, blue: 1, alpha: alpha) }
+}
+
 /// The colour of switches and highlights, picked in Settings > General. Graphite uses no colour at all.
 enum Theme: String, CaseIterable, Identifiable {
     case graphite, indigo, blue, teal, rose, amber
@@ -7,22 +80,47 @@ enum Theme: String, CaseIterable, Identifiable {
     static let key = "theme"
     static let standard = Theme.blue
     /// Status colour for "on" and "worked". The same in every theme.
-    static let on = Color(red: 0.24, green: 0.78, blue: 0.48)
+    static let on = DS.ok
+    static let warn = DS.warn
+    /// Text about something that failed.
+    static let bad = DS.error
 
     var id: String { rawValue }
     var name: String { rawValue.capitalized }
 
-    /// Nil for graphite, which draws in the system's text colour.
-    var accent: Color? {
+    /// The bright colour, for dark surfaces such as the bar and the pointer.
+    private var bright: NSColor? {
         switch self {
         case .graphite: return nil
-        case .indigo: return Color(red: 0.55, green: 0.49, blue: 0.96)
-        case .blue: return Color(red: 0.04, green: 0.52, blue: 1.00)
-        case .teal: return Color(red: 0.07, green: 0.66, blue: 0.70)
-        case .rose: return Color(red: 0.91, green: 0.36, blue: 0.56)
-        case .amber: return Color(red: 0.93, green: 0.56, blue: 0.13)
+        case .indigo: return NSColor(srgbRed: 0.55, green: 0.49, blue: 0.96, alpha: 1)
+        case .blue: return NSColor(srgbRed: 0.04, green: 0.52, blue: 1.00, alpha: 1)
+        case .teal: return NSColor(srgbRed: 0.07, green: 0.66, blue: 0.70, alpha: 1)
+        case .rose: return NSColor(srgbRed: 0.91, green: 0.36, blue: 0.56, alpha: 1)
+        case .amber: return NSColor(srgbRed: 0.93, green: 0.56, blue: 0.13, alpha: 1)
         }
     }
+
+    /// The deeper colour that white text reads on.
+    private var strong: NSColor? {
+        switch self {
+        case .graphite: return nil
+        case .indigo: return DS.hex(0x5B4FD6)
+        case .blue: return DS.hex(0x0A66D6)
+        case .teal: return DS.hex(0x0A7C82)
+        case .rose: return DS.hex(0xC23A6A)
+        case .amber: return DS.hex(0xA85A00)
+        }
+    }
+
+    /// For icons, rings and switches: deeper in light mode so it does not wash out.
+    /// Nil for graphite, which draws in the system's text colour.
+    var accent: Color? {
+        guard let bright, let strong else { return nil }
+        return DS.dynamic(strong, bright)
+    }
+
+    /// Behind text in `onInk`, in both modes.
+    var fill: Color { strong.map { Color(nsColor: $0) } ?? .primary }
 
     /// The saved theme, for AppKit code that cannot use @AppStorage.
     static var current: Theme { UserDefaults.standard.string(forKey: key).flatMap(Theme.init(rawValue:)) ?? standard }
@@ -32,35 +130,18 @@ enum Theme: String, CaseIterable, Identifiable {
     var deep: NSColor { shade(white: 0.40, mix: .black, by: 0.30) }
 
     private func shade(white: CGFloat, mix: NSColor, by fraction: CGFloat) -> NSColor {
-        guard let accent, let base = NSColor(accent).usingColorSpace(.sRGB) else { return NSColor(white: white, alpha: 1) }
+        guard let base = bright else { return NSColor(white: white, alpha: 1) }
         return base.blended(withFraction: fraction, of: mix) ?? base
     }
 
     var ink: Color { accent ?? .primary }
-    /// What reads on top of `ink`.
+    /// What reads on top of `fill`.
     var onInk: Color { accent == nil ? Color(nsColor: .windowBackgroundColor) : .white }
 }
 
 extension NSWindow {
-    /// Frosted window: a blur behind the content, or the plain window colour under Reduce Transparency.
-    func makeTranslucent(_ material: NSVisualEffectView.Material) {
-        guard let content = contentView else { return }
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
-            backgroundColor = .windowBackgroundColor
-            return
-        }
-        isOpaque = false
-        backgroundColor = .clear
-        // The blur is the window's own content view and the SwiftUI view sits on it, never the other way round.
-        let blur = NSVisualEffectView(frame: content.frame)
-        blur.material = material
-        blur.blendingMode = .behindWindow
-        blur.state = .followsWindowActiveState
-        contentView = blur
-        content.frame = blur.bounds
-        content.autoresizingMask = [.width, .height]
-        blur.addSubview(content)
-    }
+    /// Plain window in the design system's background colour, so text never depends on the wallpaper.
+    func makeSolid() { backgroundColor = NSColor(DS.window) }
 }
 
 /// How a pressed control answers the click, in one place so every custom button feels the same.
@@ -117,7 +198,7 @@ struct ThemedSwitch: ToggleStyle {
         LabeledContent {
             Track(isOn: configuration.$isOn)
                 .accessibilityRepresentation {
-                    Toggle(isOn: configuration.$isOn) { configuration.label }.toggleStyle(.switch)
+                    Toggle(isOn: configuration.$isOn) { configuration.label.environment(\.spokenLabel, true) }.toggleStyle(.switch)
                 }
         } label: {
             configuration.label
@@ -134,26 +215,32 @@ struct ThemedSwitch: ToggleStyle {
         var body: some View {
             let dark = scheme == .dark
             // On a white track a white knob would disappear.
-            let knob = isOn && theme.accent == nil && dark ? Color(white: 0.11) : !isOn && dark ? Color(white: 0.72) : .white
+            let knob = isOn && theme.accent == nil && dark ? Color(white: 0.11) : .white
+            // Not a `Capsule`, whose edge is drawn with small ticks where its ends meet the straight sides.
+            let shape = RoundedRectangle(cornerRadius: 11, style: .circular)
             // A button, so Tab and Space reach it like any other control.
             Button {
                 withAnimation(Motion.knob(reduceMotion: reduceMotion)) { isOn.toggle() }
             } label: {
-                Capsule()
-                    .fill(isOn ? theme.ink.opacity(theme.accent == nil && !dark ? 0.88 : 1) : Color.primary.opacity(0.15))
-                    .frame(width: 34, height: 20)
+                shape
+                    .fill(isOn ? theme.ink.opacity(theme.accent == nil && !dark ? 0.88 : 1) : Color.primary.opacity(dark ? 0.22 : 0.18))
+                    .opacity(enabled ? 1 : 0.4)
+                    // Without an edge a switched-off track disappears on a grey row.
+                    .overlay(shape.strokeBorder(DS.controlStroke).opacity(enabled ? 0 : 1))
+                    .frame(width: 38, height: 22)
                     .overlay {
-                        // The knob is 16 pt in a 34 pt track with 2 pt of room: it moves 14 pt, so 7 pt either side of centre.
+                        // The knob is 18 pt in a 38 pt track with 2 pt of room: it moves 16 pt, so 8 pt either side of centre.
                         Circle()
                             .fill(knob)
                             .shadow(color: .black.opacity(dark ? 0 : 0.18), radius: 1, y: 0.5)
-                            .frame(width: 16, height: 16)
-                            .offset(x: isOn ? 7 : -7)
+                            .frame(width: 18, height: 18)
+                            .opacity(enabled ? 1 : dark ? 0.4 : 0.85)
+                            .offset(x: isOn ? 8 : -8)
                     }
-                    .opacity(enabled ? 1 : 0.4)
-                    .contentShape(Capsule())
+                    .contentShape(shape)
             }
-            .buttonStyle(.plain)
+            // Not `.plain`, which fades a switched-off control a second time.
+            .buttonStyle(.press)
         }
     }
 }
@@ -182,8 +269,7 @@ struct ThemePicker: View {
                 }
             }
         } label: {
-            Text("Colour")
-            Text(theme == .graphite ? "Black and white" : theme.name)
+            SettingsLabel("Colour", detail: theme == .graphite ? "Black and white" : theme.name)
         }
     }
 }

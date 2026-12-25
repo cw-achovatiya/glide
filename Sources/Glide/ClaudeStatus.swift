@@ -1,55 +1,27 @@
 import AppKit
-import SwiftUI
 
 enum ClaudeStatus: Equatable {
-    case checking, ready, signedOut, missing, unknown, outdated
+    case ready, signedOut, unknown
 
     /// Only `loggedIn` is read; the rest of the reply is account details.
     static func parse(_ output: Data) -> ClaudeStatus {
-        struct Reply: Decodable { let loggedIn: Bool }
-        guard let reply = try? JSONDecoder().decode(Reply.self, from: output) else { return .unknown }
-        return reply.loggedIn ? .ready : .signedOut
+        guard let loggedIn = Providers.object(in: output)?["loggedIn"] as? Bool else { return .unknown }
+        return loggedIn ? .ready : .signedOut
     }
 
-    static func check() async -> ClaudeStatus {
-        await withCheckedContinuation { c in
-            DispatchQueue.global().async { c.resume(returning: run()) }
+    /// Which account pays, and the variable an API key came from. An exported key beats the user's Claude plan.
+    static func account(_ output: Data) -> (name: String?, keySource: String?) {
+        let reply = Providers.object(in: output) ?? [:]
+        switch reply["apiProvider"] as? String {
+        case "bedrock": return ("Amazon Bedrock", nil)
+        case "vertex": return ("Google Vertex", nil)
+        case "foundry": return ("Microsoft Foundry", nil)
+        default: break
         }
-    }
-
-    /// Another AI chosen in Settings > AI, or picked by Automatic because Claude isn't ready: Claude's state doesn't matter then.
-    static func otherProvider(_ status: ClaudeStatus, provider: String = Prefs.provider, lastChoice: Provider? = Providers.lastChoice) -> Provider? {
-        switch provider {
-        case "antigravity": return .antigravity
-        case "custom": return .custom
-        case "codex": return .codex
-        case "auto" where status != .ready && status != .checking && lastChoice == .antigravity: return .antigravity
-        default: return nil
+        if let source = reply["apiKeySource"] as? String, !source.isEmpty, source != "none" {
+            return ("an API key (\(source)), charged per use", source)
         }
-    }
-
-    private static func run() -> ClaudeStatus {
-        guard let claude = Providers.find("claude") else { return .missing }
-        if let version = output(claude, ["--version"]),
-           HealthCheck.versionAtLeast(String(decoding: version, as: UTF8.self), HealthCheck.minimumClaude) == false {
-            return .outdated
-        }
-        // Signed out exits with 1 but still prints the JSON, so the exit code is not checked.
-        guard let data = output(claude, ["auth", "status"]) else { return .unknown }
-        return parse(data)
-    }
-
-    private static func output(_ claude: String, _ arguments: [String]) -> Data? {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: claude)
-        p.arguments = arguments
-        p.environment = Providers.environment(for: claude)
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        p.standardInput = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return nil }
-        return Providers.output(of: p, out, within: 10)
+        return (reply["authMethod"] as? String == "claude.ai" ? "your Claude plan" : nil, nil)
     }
 }
 
@@ -59,74 +31,72 @@ enum ClaudeTerminal {
         if let page = URL(string: "https://claude.com/claude-code") { NSWorkspace.shared.open(page) }
     }
 
-    /// `[]` signs in, `["update"]` updates. A .command file opens in Terminal without Apple Events permission.
+    static func openAntigravityPage() {
+        if let page = URL(string: "https://antigravity.google/download") { NSWorkspace.shared.open(page) }
+    }
+
+    /// `[]` signs in, `["update"]` updates.
     static func run(_ arguments: [String]) {
+        arguments.isEmpty ? open("claude", ["auth", "login"], file: "sign-in.command") : open("claude", arguments, file: "update-claude.command")
+    }
+
+    static func script(_ command: String, _ arguments: [String]) -> String {
+        func quoted(_ words: [String]) -> String {
+            words.map { "'" + $0.replacingOccurrences(of: "'", with: "'\\''") + "'" }.joined(separator: " ")
+        }
+        guard arguments == ["update"] else {
+            return "#!/bin/sh\nclear\n\(quoted([command] + arguments)) && printf '\\nDone. You can go back to Glide.\\n'"
+                + " || printf '\\nThat did not finish. Close this window, go back to Glide and press the button again.\\n'\n"
+        }
+        // A copy from Homebrew or one IT looks after only prints what to do instead, and can still end as if it had worked.
+        return """
+        #!/bin/sh
+        clear
+        \(quoted([command] + arguments))
+        have=$(\(quoted([command, "--version"])) 2>/dev/null | awk '{ print $1; exit }')
+        if awk -v have="$have" -v need='\(HealthCheck.minimumClaude)' 'BEGIN {
+          split(have, h, "."); split(need, n, ".")
+          for (i = 1; i <= 3; i++) if (h[i] + 0 != n[i] + 0) exit !(h[i] + 0 > n[i] + 0)
+          exit 0
+        }'; then
+          printf '\\nDone. Claude Code is version %s. You can go back to Glide.\\n' "$have"
+        else
+          printf '\\nClaude Code was not updated (version %s). Glide needs \(HealthCheck.minimumClaude) or newer.\\n' "${have:-unknown}"
+          printf 'If there are steps above, follow them. Otherwise download it again from claude.com/claude-code\\n'
+        fi
+
+        """
+    }
+
+    /// Runs a command in a Terminal window. A .command file opens there without Apple Events permission.
+    static func open(_ command: String, _ arguments: [String], file name: String) {
         DispatchQueue.global(qos: .userInitiated).async {
-            let claude = Providers.find("claude") ?? "claude"
-            let line = ([claude] + arguments).map { "'" + $0.replacingOccurrences(of: "'", with: "'\\''") + "'" }.joined(separator: " ")
-            let file = Journal.home.appendingPathComponent(arguments.isEmpty ? "sign-in.command" : "update-claude.command")
+            let script = script(Providers.find(command) ?? command, arguments)
+            let file = Journal.home.appendingPathComponent(name)
             do {
                 try FileManager.default.createDirectory(at: Journal.home, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                try "#!/bin/sh\nclear\n\(line)\n".write(to: file, atomically: true, encoding: .utf8)
+                try script.write(to: file, atomically: true, encoding: .utf8)
                 try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
             } catch {
                 VoiceLog.add("Could not write \(file.lastPathComponent): \(error.localizedDescription)")
+                DispatchQueue.main.async { sayItDidNotOpen(command, arguments) }
                 return
             }
-            DispatchQueue.main.async { NSWorkspace.shared.open(file) }
-        }
-    }
-}
-
-struct ClaudeStatusRow: View {
-    @State private var status = ClaudeStatus.checking
-
-    private var advice: String {
-        switch status {
-        case .checking, .ready: return "So Glide can think, using your Claude account"
-        case .missing: return "Install Claude Code. It's free; you sign in with your Claude account."
-        case .signedOut: return "Sign in opens Terminal. Follow the steps there, then come back."
-        case .unknown: return "Glide couldn't check Claude. It tries again by itself."
-        case .outdated: return "Update now opens Terminal and updates it."
+            DispatchQueue.main.async {
+                if !NSWorkspace.shared.open(file) { sayItDidNotOpen(command, arguments) }
+            }
         }
     }
 
-    var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "sparkles")
-                .foregroundStyle(.teal)
-                .frame(width: 28, height: 28)
-                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.teal.opacity(0.14)))
-            if let other = ClaudeStatus.otherProvider(status) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(other == .custom ? "Custom endpoint" : other.name)
-                    Text("Glide thinks with this AI, as set in Settings > AI.").font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-            } else {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Claude Code")
-                    Text(advice).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                }
-                Spacer()
-                switch status {
-                case .checking: Text("Checking…").foregroundStyle(.secondary)
-                case .ready: Label("Signed in", systemImage: "checkmark.circle.fill").foregroundStyle(.teal)
-                case .missing: Button("Open download page", action: ClaudeTerminal.openDownloadPage)
-                case .signedOut: Button("Sign in") { ClaudeTerminal.run([]) }
-                case .unknown: Label("Couldn't check", systemImage: "questionmark.circle.fill").foregroundStyle(.orange)
-                case .outdated: Button("Update now") { ClaudeTerminal.run(["update"]) }
-                }
-            }
-        }
-        .frame(height: 50)
-        .task {
-            // Keeps looking until it is fine, so the row updates while the user installs or signs in.
-            while !Task.isCancelled {
-                status = await ClaudeStatus.check()
-                if status == .ready { return }
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
-            }
-        }
+    @MainActor private static func sayItDidNotOpen(_ command: String, _ arguments: [String]) {
+        let line = ([command] + arguments).joined(separator: " ")
+        let alert = NSAlert()
+        alert.messageText = "Glide couldn't open Terminal"
+        alert.informativeText = "Open the Terminal app yourself, paste this and press Return:\n\n\(line)"
+        alert.addButton(withTitle: "Copy command")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(line, forType: .string)
     }
 }

@@ -9,7 +9,9 @@ let package = Package(
         .package(url: "https://github.com/FluidInference/FluidAudio", exact: "0.18.7"),
     ],
     targets: [
+        .target(name: "ObjCExceptionCatcher"),
         .executableTarget(name: "Glide", dependencies: [
+            "ObjCExceptionCatcher",
             .product(name: "WhisperKit", package: "WhisperKit"),
             .product(name: "FluidAudio", package: "FluidAudio"),
         ], swiftSettings: [.swiftLanguageMode(.v5)]),

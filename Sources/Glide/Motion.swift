@@ -166,20 +166,29 @@ struct StateSymbol<Key: Hashable>: View {
     }
 }
 
-/// Two grey bars the size of a reply with a light band sweeping over them, shown while Glide thinks and nothing has arrived.
-/// The clock only ticks while `animating` is true and the view exists; under Reduce Motion the bars are still.
+extension View {
+    /// The outline around the steps of a task, and around the placeholder they replace.
+    func activityBox() -> some View {
+        padding(.horizontal, DS.Space.m)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(RoundedRectangle(cornerRadius: DS.Radius.tile, style: .continuous).strokeBorder(DS.stroke).allowsHitTesting(false))
+    }
+}
+
+/// The shape of one step, an icon and a short line, with a light band sweeping over it, shown while Glide thinks and
+/// nothing has arrived. The clock only ticks while `animating` is true and the view exists; under Reduce Motion it is still.
 struct ThinkingPlaceholder: View {
     let animating: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    private static let barHeight: CGFloat = 9
 
     private var bars: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            RoundedRectangle(cornerRadius: 4.5, style: .continuous).frame(height: Self.barHeight)
-            GeometryReader { g in
-                RoundedRectangle(cornerRadius: 4.5, style: .continuous).frame(width: g.size.width * 0.6, height: Self.barHeight)
+        // The hidden text gives it the height of a step's line.
+        Text(" ").font(DS.Font.caption).hidden().frame(width: 173, alignment: .leading).overlay {
+            HStack(spacing: 9) {
+                Circle().frame(width: 12, height: 12)
+                RoundedRectangle(cornerRadius: 4.5, style: .continuous).frame(height: 9)
             }
-            .frame(height: Self.barHeight)
         }
     }
 
@@ -198,10 +207,7 @@ struct ThinkingPlaceholder: View {
                     }
                 }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .activityBox()
         .accessibilityHidden(true)
     }
 }

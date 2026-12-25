@@ -48,6 +48,20 @@ struct TaskPlanTests {
         #expect(!p.isRunning)
     }
 
+    @Test func anotherJobReplacesAStoppedPlanInsteadOfRestartingIt() throws {
+        let p = try planner()
+        p.pause()
+        p.userSpoke("book a table for two")
+        // More steps for the stopped job are still added to it.
+        _ = try p.set(goal: "Do the job", steps: ["Step 2", "Step 4"])
+        #expect(p.snapshot?.steps.count == 4)
+        #expect(try p.set(goal: "Book a table", steps: ["Open the site", "Pick a time"]).contains("Do the job"))
+        #expect(p.snapshot?.goal == "Book a table")
+        _ = try p.done(evidence: "seen")
+        #expect(p.snapshot?.steps.map(\.text) == ["Open the site", "Pick a time"])
+        #expect(p.snapshot?.label == "Step 2 of 2")
+    }
+
     @Test func aStepDoneInFlightDuringAStopDoesNotRestartThePlan() throws {
         let p = try planner()
         p.pause()

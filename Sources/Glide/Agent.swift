@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 enum AgentEvent {
     case working(String)
@@ -8,6 +9,8 @@ enum AgentEvent {
     case tool(id: String, what: String, command: String?)
     /// `output` is the end of a shell command's output, only for calls that came with a command.
     case toolEnded(id: String, failed: Bool, output: String?)
+    /// A file the task has written, by its path.
+    case wroteFile(String)
     /// Thinking and reply text that streamed in since the last one, never saved.
     case live(thinking: String, text: String)
     /// The agent's own plan (Antigravity), sent whole each time it changes.
@@ -23,7 +26,8 @@ let systemPrompt = """
     You are Glide, an assistant that uses this Mac for its user. You see their screen through frames from a live \
     capture and you control the mouse and keyboard with your tools. Every request arrives with the current frame.
 
-    Do the task. A request to do something is never answered with instructions on how to do it, and you do not \
+    Do the task. A request to do something is never answered with instructions on how to do it (only for "show me how" you \
+    point with wait true, one step at a time, and let the user click), and you do not \
     announce or repeat the request before starting: your first output is the first tool call. Requests may be spoken, \
     so expect transcription mistakes and any language or mix of languages; act on what the person most likely means.
 
@@ -71,7 +75,8 @@ let systemPrompt = """
     Permission: when the user told you to do the step itself ("send it", "post this", "delete that file"), that is the \
     permission, so do it. Call confirm before paying or placing an order, and before any send, post or permanent delete \
     that the user did not explicitly ask for. Everything else (opening, closing tabs, navigating, typing drafts, \
-    settings the user asked for) needs no permission. Never type a password the user did not give you for this task.
+    settings the user asked for) needs no permission. Never type a password the user did not give you for this task. \
+    For a password, a code from their phone or a captcha, call handoff when you have it and wait; otherwise stop and ask them.
 
     Requests marked "(spoken)" or "(heard hands-free)" come from speech recognition, which garbles words, names \
     especially ("cloud" for Claude, "no shun" for Notion). An app or product name often comes out as ordinary words that \
@@ -109,7 +114,8 @@ let elementPrompt = """
     ones not on screen yet, rather than by x and y. After an act you may get only the list's changes instead of a frame; \
     check the step worked from those, and call look when you need to see. Act at once on the steps that are already clear; \
     do not wait to plan the whole task. Batch only as far ahead as you can predict, add expect to the steps whose result \
-    the next ones rely on, and when an act stops on a miss, replan from what it returned.
+    the next ones rely on, and when an act stops on a miss, replan from what it returned. Use the menu step for a menu \
+    command, select to change part of a text, and wait with until for something slow to appear.
     """
 
 /// Always in the prompt: how to carry a task of many steps or many items to the end.
@@ -131,19 +137,58 @@ let longTaskPrompt = """
     number asked for, when there is provably no more, or when the user says stop. Report found against asked.
     - A message from the user mid-task is a conversation: answer a question and keep going, apply a correction to the \
     plan and to what you already did.
-    - Work at a human pace on websites. On a captcha, login, usage limit or unusual-activity warning, stop and hand it \
-    to the user; do not retry or work around it.
+    - Work at a human pace on websites. On a captcha, login, usage limit or unusual-activity warning, hand it to the user (with \
+    handoff when you have it); do not retry or work around it.
     - When a long task is done, give the count, what was skipped and anything you could not verify.
     """
 
-/// Added to `longTaskPrompt` while Glide may use files.
-let taskFilePrompt = """
+/// Added to `longTaskPrompt` while Glide may use files, with the folders it may use.
+func taskFilePrompt(_ folders: [String]) -> String {
+    guard !folders.isEmpty else { return "" }
+    let names = folders.map { ($0 as NSString).abbreviatingWithTildeInPath }
+    let results = names.contains("~/Downloads") ? "~/Downloads" : names[0]
+    return """
 
-    - Read every file the user mentions first (Downloads, Documents and Desktop are open to you), and say how many \
-    entries you read from it. If you cannot read it, say so and ask for a CSV or for it to be opened on screen.
-    - Save each result as soon as you have verified it, with where you saw it, in a file in ~/Downloads (CSV for \
-    lists), and say where. Never hold results only in the conversation.
-    """
+        - Read every file the user mentions first (these folders are open to you: \(names.joined(separator: ", "))), and say how many \
+        entries you read from it. If you cannot read it, say so and ask for a CSV or for it to be opened on screen.
+        - Save each result as soon as you have verified it, with where you saw it, in a file in \(results) (CSV for \
+        lists), and say where. Never hold results only in the conversation.
+        """
+}
+
+/// The folders whose files Glide may read and save, once the user has allowed that.
+enum FileFolders {
+    /// A list of paths in the preferences. Without one it is `usual`.
+    static let key = "fileFolders"
+
+    static var usual: [String] { ["Downloads", "Documents", "Desktop"].map { "\(NSHomeDirectory())/\($0)" } }
+
+    static var chosen: [String] {
+        get { UserDefaults.standard.stringArray(forKey: key) ?? usual }
+        set { UserDefaults.standard.set(newValue, forKey: key) }
+    }
+
+    /// Looked at again on each use: a folder can have been replaced by a link to somewhere private.
+    static func open(_ folders: [String] = chosen, home: String = NSHomeDirectory()) -> [String] {
+        let usual = ["Downloads", "Documents", "Desktop"].map { "\(home)/\($0)" }
+        return folders.filter { usual.contains($0) || allowed($0, home: home) }
+    }
+
+    /// Only a folder inside the user's home folder, and never one that holds keys, settings or other apps' data:
+    /// Library and anything hidden, which is also where Glide, Claude and Codex keep theirs.
+    static func allowed(_ folder: String, home: String = NSHomeDirectory()) -> Bool {
+        var isFolder: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: folder, isDirectory: &isFolder), isFolder.boolValue,
+              let real = canonical(folder), let base = canonical(home), real.hasPrefix(base + "/") else { return false }
+        let inside = real.dropFirst(base.count + 1).split(separator: "/")
+        return inside.first?.lowercased() != "library" && !inside.contains { $0.hasPrefix(".") }
+    }
+
+    /// The path without links and with the letter case the disk has, so "~/library" is known for what it is.
+    private static func canonical(_ path: String) -> String? {
+        try? URL(fileURLWithPath: path).resolvingSymlinksInPath().resourceValues(forKeys: [.canonicalPathKey]).canonicalPath
+    }
+}
 
 /// One long-lived `claude` process. Requests go in as stream-json user messages, so the session stays warm
 /// and remembers the conversation; a message sent while it is working steers the running task.
@@ -164,16 +209,18 @@ final class Agent {
             && !(Prefs.provider == "auto" && Providers.lastChoice == .antigravity)
     }
     private var settings: [String] {
-        [tier ?? fixedModel ?? ModelTier.cliModel(Prefs.model, planOpen: planner.isOpen), Prefs.effort, fixedModel != nil ? "" : Prefs.tools,
-         systemPrompt + (Prefs.elementControl ? elementPrompt : "") + longTaskPrompt + (usesFiles ? taskFilePrompt : "")
+        let picked = fixedProvider?.rawValue ?? Prefs.provider
+        return [tier ?? fixedModel ?? ModelTier.cliModel(Prefs.model, planOpen: planner.isOpen), Prefs.effort, fixedModel != nil ? "" : Prefs.tools,
+         systemPrompt + (Prefs.elementControl ? elementPrompt : "") + longTaskPrompt + (usesFiles ? taskFilePrompt(FileFolders.open()) : "")
              + Prefs.promptAdditions,
-         fixedProvider?.rawValue ?? Prefs.provider, Prefs.customURL, Prefs.customModel, Providers.customToken, Prefs.codexModel]
-    }
-    private static var fileFolders: [String] {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        return ["Downloads", "Documents", "Desktop"].map { home.appendingPathComponent($0).path }
+         // The Keychain can ask the user for a password, so the key is read only when it is used.
+         picked, Prefs.customURL, Prefs.customModel, picked == Provider.custom.rawValue ? Providers.customToken : "", Prefs.codexModel,
+         // Last: the others are read by position.
+         Providers.connectionStamp]
     }
     private var provider = Provider.claude
+    /// What the process runs on, which stays when another account is chosen during a task.
+    private var connection = Connection.claudeCode
     private var stderr: StderrLog?  // kept so the log keeps reading after the process is let go
     private var meter = CostMeter()
     // The ACP session (agy): its id once created, prompts waiting for it, prompts not yet answered.
@@ -182,6 +229,9 @@ final class Agent {
     /// What agy said in its initialize reply; nil until then.
     private var takesImages: Bool?
     private var prompts: [Int] = []
+    /// agy's tool calls still running, and when it last wrote anything, in seconds the Mac was awake.
+    private var openCalls: Set<String> = []
+    private var heardAt: TimeInterval = 0
     private var nextID = 0
     private var reply = ""
     /// How much of `reply` agy wrote before a tool call and Glide already showed, and the last such message.
@@ -194,14 +244,25 @@ final class Agent {
     typealias CodexPrepare = (_ path: String, _ port: UInt16, _ env: [String: String], _ cancel: Codex.Cancel) throws -> [String]
     private let prepareCodex: CodexPrepare
     private let resolveProvider: (Provider?) throws -> (Provider, String)
-    /// Codex's start checks take up to a minute, so they run off `queue`. What waits for them is kept here and run on
-    /// `queue` with true when they finish, or false when they were cancelled; `codexChecked` is their outcome meanwhile.
-    private var codexCheck: Codex.Cancel?
-    private var codexWaiting: [(Bool) -> Void] = []
-    private var codexChecked: (path: String, outcome: Result<[String], Error>)?
-    private struct CodexChecking: Error {}
+    /// Finding a CLI that works, and Codex's own checks, take up to a minute, so they run off `queue`. What waits for them
+    /// is kept here and run on `queue` with true when they finish, or false when they were cancelled; `checked` is their
+    /// outcome meanwhile.
+    private var startCheck: Codex.Cancel?
+    private var startWaiting: [(Bool) -> Void] = []
+    private var checked: Result<Start, Error>?
+    private struct StillChecking: Error {}
+    private struct Start {
+        let provider: Provider
+        let connection: Connection
+        let command: String
+        let env: [String: String]
+        /// All of Codex's flags; for the other CLIs only the sign-in ones.
+        let arguments: [String]
+    }
     /// Shell calls of the running task, whose output the chat shows.
     private var shellCalls: Set<String> = []
+    /// The running task's file edits by call, until their result says they worked.
+    private var fileCalls: [String: String] = [:]
 
     private let desktop: Desktop
     private let server: MCPServer
@@ -216,6 +277,9 @@ final class Agent {
     /// Messages claude has been sent and not yet echoed back. It folds a message sent mid-task into the
     /// running turn, so results can't be counted against messages.
     private var unread = 0
+    /// Messages handed over and not yet written to the process, sent again or dropped: their frame is still being read.
+    private let onTheWay = OSAllocatedUnfairLock(initialState: 0)
+    private var messagesOnTheWay: Int { onTheWay.withLock { $0 } }
     private var resets = 0
     private var stopping = false
     private var stopReason: String?
@@ -236,17 +300,23 @@ final class Agent {
     private var asked = ""
     /// The pictures sent with `asked`, so a resend carries them too.
     private var askedPictures: [Attachment] = []
-    private var askedPointer: CGPoint?
+    private var askedAt = AskedAt()
+    /// The last task's files, when its session was replaced: the next request takes them along once.
+    private var carriedFiles: [Attachment] = []
     private var freshSession = true
     /// Exchanges the other session handled, which this session has not been told about yet.
     private var missedExchanges = false
     private var tasksEnded = 0
+    /// When the plan limit that Claude ran into ends, as Claude said it.
+    private var limitEnds: Date?
+    /// The warnings about a limit or Glide's tools already shown, by any session, so each is said once.
+    private static let limitsSaid = OSAllocatedUnfairLock(initialState: Set<String>())
     /// A second, warm session on the fast model for simple requests, made when first needed and let go when idle.
     /// `fastAsked` holds the messages of the quick task now running there, empty when none is.
     private var fast: Agent?
     private var fastAsked: [String] = []
     private var fastPictures: [Attachment] = []
-    private var fastPointer: CGPoint?
+    private var fastAskedAt = AskedAt()
     private var fastGeneration = 0
     private var fastEnded = 0
     private static let fastIdle: TimeInterval = 300
@@ -287,19 +357,23 @@ final class Agent {
         queue.async { self.startProcess() }
     }
 
-    /// Starts the process now, or once Codex's checks have finished. Runs on `queue`.
+    /// The chat on screen, after a restart or when an earlier one is opened again, so "make it shorter" still makes sense.
+    func remember(_ turns: [ChatLog.Turn]) {
+        queue.async { self.recap.seed(turns) }
+    }
+
+    /// Starts the process once the start checks have finished. Runs on `queue`.
     private func startProcess() {
         do {
             try ensureProcess()
-        } catch is CodexChecking {
-            codexWaiting.append { [weak self] finished in if finished { self?.startProcess() } }
+        } catch is StillChecking {
+            startWaiting.append { [weak self] finished in if finished { self?.startProcess() } }
         } catch {}
     }
 
-    /// `written` runs on the main thread once the message has reached the process. `pointer` is where the user had
-    /// the pointer when they began asking, in global points.
-    func send(_ text: String, attachments: [Attachment] = [], pointer: CGPoint? = nil, written: (() -> Void)? = nil) {
-        deliver(text, attachments: attachments, pointer: pointer, written: written, quick: true)
+    /// `written` runs on the main thread once the message has reached the process.
+    func send(_ text: String, attachments: [Attachment] = [], askedAt: AskedAt = AskedAt(), written: (() -> Void)? = nil) {
+        deliver(text, attachments: attachments, askedAt: askedAt, written: written, quick: true)
     }
 
     private static func image(_ data: Data) -> [String: Any] {
@@ -308,26 +382,30 @@ final class Agent {
 
     /// `since` is the generation the request belongs to, so a Stop before it is sent still cancels it.
     /// `continuing` is Glide's own message carrying an open plan on.
-    private func deliver(_ text: String, attachments: [Attachment] = [], pointer: CGPoint? = nil, written: (() -> Void)?, quick: Bool,
+    private func deliver(_ text: String, attachments: [Attachment] = [], askedAt: AskedAt = AskedAt(), written: (() -> Void)?, quick: Bool,
                          since: Int? = nil, session: Int? = nil, retrying: Bool = false, continuing: Bool = false) {
         let submitted = Date()
-        // Never waits for `queue`: the caller is often the main thread, and the queue can be busy finding the CLI.
+        onTheWay.withLock { $0 += 1 }
+        // Never waits for `queue`: the caller is often the main thread.
         queue.async {
             let started = since ?? self.generation, session = session ?? self.resets
-            if quick, let helper = self.fastAgent(for: text, attachments: attachments, pointer: pointer) {
-                return helper.send(text, attachments: attachments, pointer: pointer, written: written)
+            if quick, let helper = self.fastAgent(for: text, attachments: attachments, askedAt: askedAt) {
+                helper.send(text, attachments: attachments, askedAt: askedAt, written: written)
+                return self.onTheWay.withLock { $0 -= 1 }
             }
-            self.ask(text, attachments: attachments, pointer: pointer, written: written, submitted: submitted, started: started,
+            self.ask(text, attachments: attachments, askedAt: askedAt, written: written, submitted: submitted, started: started,
                      session: session, retrying: retrying, continuing: continuing)
         }
     }
 
-    private func ask(_ text: String, attachments: [Attachment], pointer: CGPoint?, written: (() -> Void)?, submitted: Date, started: Int,
+    private func ask(_ text: String, attachments: [Attachment], askedAt: AskedAt, written: (() -> Void)?, submitted: Date, started: Int,
                      session: Int, retrying: Bool, continuing: Bool) {
-        // `provider` is set only once the process starts, which is after this frame is taken.
-        let chosen = fixedProvider ?? Provider(rawValue: Prefs.provider) ?? Providers.lastChoice
+        // A guess while no process runs: starting one asks again, with the provider known.
+        let chosen = process != nil ? provider : fixedProvider ?? Provider(rawValue: Prefs.provider) ?? Providers.lastChoice ?? provider
         let normalized = chosen == .antigravity
-        let takesPDF = chosen != .antigravity && chosen != .codex
+        let takesPDF = !chosen.usesTurns
+        // The area was marked on an earlier screen, so only the picture of it goes along.
+        let carried = attachments.isEmpty && freshSession && !retrying ? carriedFiles.map { Attachment(file: $0.file, name: $0.name) } : []
         Task {
             var content: [[String: Any]] = []
             var note = ""
@@ -341,7 +419,7 @@ final class Agent {
                 bounds = desktop.frameBounds()
                 var frame = shot.frame
                 size = Pointing.pixelSize(of: frame)
-                if let pointer, Pointing.mentionsPlace(text), let bounds, let size,
+                if let pointer = askedAt.pointer, Pointing.mentionsPlace(text), let bounds, let size,
                    await Displays.current().first(where: { $0.info.bounds.contains(pointer) })?.allowed == true,
                    let spot = Pointing.framePoint(pointer, bounds: bounds, frame: size, normalized: false),
                    let ringed = Pointing.ring(on: frame, at: spot),
@@ -355,7 +433,9 @@ final class Agent {
             } catch {
                 note = "No frame available: \(error.localizedDescription)"
             }
-            let loaded = Attachments.load(attachments)
+            notes += await askedAt.notes(for: text)
+            let files = attachments + carried
+            let loaded = Attachments.load(files)
             let pictures = loaded.filter { $0.0.isPicture }
             if !pictures.isEmpty {
                 let first = content.count + 1
@@ -383,14 +463,17 @@ final class Agent {
                 }
                 content.append(block)
             }
-            if loaded.count < attachments.count { notes.append("\(attachments.count - loaded.count) attached file(s) could not be read.") }
+            if !carried.isEmpty { notes.append("The attached files came with the user's earlier request, not this one. Use them only if this request is about them.") }
+            if loaded.count < files.count { notes.append("\(files.count - loaded.count) attached file(s) could not be read.") }
             let frame = content
             let context = ([note] + notes).joined(separator: "\n")
             let tableLines = lines
             let sentPictures = pictures.count
-            // Run again, on `queue`, when it had to wait for Codex's checks.
+            // Run again, on `queue`, when it had to wait for the start checks.
             var spoke = retrying
             func attempt() {
+                var held = false
+                defer { if !held { self.onTheWay.withLock { $0 -= 1 } } }
                 // A new conversation drops the request without a word; there is no task left to end.
                 guard self.resets == session else { return }
                 guard self.generation == started else {
@@ -426,22 +509,26 @@ final class Agent {
                         self.budget.start()
                         self.steps = []
                         self.shellCalls = []
+                        self.fileCalls = [:]
                         self.retried = false
                     }
                     if !retrying {
                         self.asked = Self.asked(self.asked, adding: text, startsTask: startsTask)
                         self.askedPictures = (startsTask ? [] : self.askedPictures) + attachments
-                        if startsTask || pointer != nil { self.askedPointer = pointer }
+                        if startsTask || !askedAt.isEmpty { self.askedAt = askedAt }
+                        self.carriedFiles = []
                     }
                     self.pending += 1
                     if !self.provider.usesTurns { self.unread += 1 }
                     self.journal.request(text, pictures: attachments.map(\.file), submitted: submitted)
                     ActionLog.shared.sent(frames: frame.count, tableLines: tableLines)
-                } catch is CodexChecking {
+                } catch is StillChecking {
+                    held = true
                     // The checks take up to a minute, so the frame is read again: the model must not act on an old screen.
-                    self.codexWaiting.append { finished in
+                    // Only now is it known which AI runs, and so the scale it reads positions on.
+                    self.startWaiting.append { finished in
                         guard finished, self.resets == session, self.generation == started, (try? self.ensureProcess()) != nil else { return attempt() }
-                        self.ask(text, attachments: attachments, pointer: pointer, written: written, submitted: submitted, started: started,
+                        self.ask(text, attachments: attachments, askedAt: askedAt, written: written, submitted: submitted, started: started,
                                  session: session, retrying: retrying, continuing: continuing)
                     }
                 } catch {
@@ -456,12 +543,12 @@ final class Agent {
     }
 
     /// The helper session to send this request to when it goes to the fast model. Runs on `queue`.
-    private func fastAgent(for text: String, attachments: [Attachment], pointer: CGPoint?) -> Agent? {
+    private func fastAgent(for text: String, attachments: [Attachment], askedAt: AskedAt) -> Agent? {
         // A message during a quick task steers that task.
         if let fast, !fastAsked.isEmpty {
             fastAsked.append(text)
             fastPictures += attachments
-            if pointer != nil { fastPointer = pointer }
+            if !askedAt.isEmpty { fastAskedAt = askedAt }
             return fast
         }
         // The pictures would stay in the helper's session, and a follow-up about them goes to this one.
@@ -478,11 +565,12 @@ final class Agent {
                 guard let self else { return }
                 self.queue.async { self.fromFast(event) }
             }
+            helper.onNotice = { [weak self] in self?.onNotice?($0) }
             fast = helper
         }
         fastAsked = [text]
         fastPictures = attachments
-        fastPointer = pointer
+        fastAskedAt = askedAt
         fastGeneration = generation
         helper.share(recap)
         return helper
@@ -496,12 +584,21 @@ final class Agent {
         case .finished, .stopped, .failed: break
         default: return emit(event)
         }
+        let followUps = fast?.messagesOnTheWay ?? 0
+        if case .finished(let text) = event, followUps > 0, generation == fastGeneration, !ModelTier.gaveUp(text) {
+            // A follow-up was routed there while this answer was on its way here; its own answer ends the task.
+            recap.add(asked: fastAsked[0], answered: text)
+            missedExchanges = true
+            fastAsked = Array(fastAsked.suffix(followUps))
+            if !text.isEmpty { emit(.said(text)) }
+            return
+        }
         let asked = fastAsked
         let pictures = fastPictures
-        let pointer = fastPointer
+        let askedAt = fastAskedAt
         fastAsked = []
         fastPictures = []
-        fastPointer = nil
+        fastAskedAt = AskedAt()
         fastEnded += 1
         let ended = fastEnded
         queue.asyncAfter(deadline: .now() + Self.fastIdle) { [weak self] in
@@ -513,7 +610,7 @@ final class Agent {
         if case .finished(let text) = event, !stopped, !ModelTier.gaveUp(text) {
             recap.add(asked: asked[0], answered: text)
             missedExchanges = true
-            return emit(event)
+            return end(text)
         }
         guard !stopped else { return emit(event) }
         VoiceLog.add("Model: \(ModelTier.fast) did not finish, retrying on \(Prefs.model)")
@@ -521,8 +618,17 @@ final class Agent {
         Routines.shared.begin(asked[0])
         let retry = asked.joined(separator: "\n")
             + "\n\n(A quicker attempt at this stopped part way. Check the screen before repeating any step.)"
+        // The retry carries the follow-ups too, so the helper must not run one as well.
+        if asked.count > 1 {
+            server.cancelCalls()
+            fast?.release()
+            fast = nil
+        }
         let started = generation
-        DispatchQueue.main.async { self.deliver(retry, attachments: pictures, pointer: pointer, written: nil, quick: false, since: started) }
+        let session = resets
+        DispatchQueue.main.async {
+            self.deliver(retry, attachments: pictures, askedAt: askedAt, written: nil, quick: false, since: started, session: session)
+        }
     }
 
     /// The other session's recent exchanges, given to the next request this session gets.
@@ -551,9 +657,9 @@ final class Agent {
         if tier == nil { planner.pause() }
         queue.async {
             self.generation += 1
-            // A request still waiting for Codex's checks ends with them; a later one starts them again.
-            self.cancelCodexCheck()
-            if !self.fastAsked.isEmpty { self.fast?.stop(by: reason) }
+            // A request still waiting for the start checks ends with them; a later one starts them again.
+            self.cancelStartCheck()
+            self.fast?.stop(by: reason)
             guard self.pending > 0, let p = self.process else { return }
             // The first reason is the real one; later stops arrive while this one is still landing.
             if !self.stopping {
@@ -583,6 +689,7 @@ final class Agent {
             self.kill()
             if forgetting {
                 self.recap.clear()
+                self.carriedFiles = []
                 if self.tier == nil { self.planner.discard() }
             }
             self.startProcess()
@@ -594,22 +701,41 @@ final class Agent {
         queue.async { self.startFreshSession() }
     }
 
+    /// Ends the idle session while the assistant is off. A task being stopped ends by itself.
+    func rest() {
+        queue.async {
+            guard self.pending == 0 else { return }
+            self.kill()
+            self.fast?.rest()
+        }
+    }
+
     private func startFreshSession() {
         guard pending == 0, !freshSession else { return }
         contextTokens = 0
+        carriedFiles = askedPictures
         kill()
         startProcess()
     }
 
-    /// Waits for `queue`, which never waits for Codex's checks: `kill` cancels them.
+    /// Called on the main thread as Glide quits, so it waits 2 s at most, whatever `queue` is doing.
     func shutdown() {
-        queue.sync {
-            fast?.shutdown()
-            // So nothing still waiting for Codex's checks goes on to start it.
-            resets += 1
-            kill()
-            try? FileManager.default.removeItem(at: tokenFile)
+        let done = DispatchSemaphore(value: 0)
+        queue.async {
+            let p = self.process
+            // So nothing still waiting for the start checks goes on to start a process.
+            self.resets += 1
+            self.kill()
+            self.fast?.shutdown()
+            // The forced end `kill` has planned would come after Glide is gone.
+            if let p {
+                Self.wait(for: p, atMost: 0.5)
+                Self.forceEnd(p)
+            }
+            done.signal()
         }
+        _ = done.wait(timeout: .now() + 2)
+        try? FileManager.default.removeItem(at: tokenFile)
     }
 
     private var tokenFile: URL {
@@ -627,45 +753,60 @@ final class Agent {
         }
     }
 
-    /// Kills the command Codex's checks are running and lets what waited for them see it. Runs on `queue`.
-    private func cancelCodexCheck() {
-        guard let check = codexCheck else { return }
+    /// Ends the start checks, killing the command Codex's are running, and lets what waited for them see it. Runs on `queue`.
+    private func cancelStartCheck() {
+        guard let check = startCheck else { return }
         check.cancel()
-        codexCheck = nil
-        let waiting = codexWaiting
-        codexWaiting = []
+        startCheck = nil
+        let waiting = startWaiting
+        startWaiting = []
         queue.async { waiting.forEach { $0(false) } }
     }
 
-    /// Codex's checks, off `queue`. Their outcome reaches the requests that wait for them on `queue`. Runs on `queue`.
-    private func checkCodex(_ path: String, env: [String: String]) {
+    /// Finds the CLI and how to start it, off `queue`. The outcome reaches the requests that wait for it on `queue`. Runs on `queue`.
+    private func checkStart() {
         let check = Codex.Cancel()
-        codexCheck = check
-        let prepare = prepareCodex, port = server.port
+        startCheck = check
+        let resolve = resolveProvider, fixed = fixedProvider, prepare = prepareCodex, port = server.port, picked = Prefs.provider
+        let stamp = Providers.connectionStamp
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let outcome = Result { try prepare(path, port, env, check) }
+            let outcome = Result { () throws -> Start in
+                let (provider, command) = try resolve(fixed)
+                guard provider == .codex else {
+                    let connection = Providers.connection(provider), env = Providers.environment(for: command, provider: provider)
+                    // `resolve` saw that the key is saved, so a missing one here was refused by macOS.
+                    let refused = connection == .apiKey && env["ANTHROPIC_API_KEY"] == "none" || connection == .bedrock && env["AWS_BEARER_TOKEN_BEDROCK"] == "none"
+                    if refused { throw GlideError(FriendlyError.keychainRefused) }
+                    return Start(provider: provider, connection: connection, command: command, env: env, arguments: Providers.signInArguments(provider))
+                }
+                // Refuses, before anything starts, unless Codex's own tools are provably off.
+                let env = Codex.commandEnvironment(path: command)
+                let arguments = try Codex.cached(path: command, port: port, env: env) ?? prepare(command, port, env, check)
+                return Start(provider: provider, connection: .codex, command: command, env: env, arguments: arguments)
+            }
             self?.queue.async {
-                guard let self, self.codexCheck === check else { return }
-                self.codexCheck = nil
-                self.codexChecked = (path, outcome)
-                let waiting = self.codexWaiting
-                self.codexWaiting = []
+                guard let self, self.startCheck === check else { return }
+                // Another AI, account or key was picked in Settings meanwhile.
+                if fixed == nil, Prefs.provider != picked || Providers.connectionStamp != stamp { return self.checkStart() }
+                self.startCheck = nil
+                self.checked = outcome
+                let waiting = self.startWaiting
+                self.startWaiting = []
                 waiting.forEach { $0(true) }
-                self.codexChecked = nil
+                self.checked = nil
             }
         }
     }
 
-    /// The proven flags to start Codex with, or `CodexChecking` while the checks run off `queue`. Runs on `queue`.
-    private func codexArguments(_ path: String, env: [String: String]) throws -> [String] {
-        if let checked = codexChecked, checked.path == path { return try checked.outcome.get() }
-        if let kept = Codex.cached(path: path, port: server.port, env: env) { return kept }
-        if codexCheck == nil { checkCodex(path, env: env) }
-        throw CodexChecking()
+    /// How to start the CLI, or `StillChecking` while that is being found out off `queue`. Runs on `queue`.
+    private func readyStart() throws -> Start {
+        if let checked { return try checked.get() }
+        if startCheck == nil { checkStart() }
+        throw StillChecking()
     }
 
     private func kill() {
-        cancelCodexCheck()
+        cancelStartCheck()
         let p = process
         process = nil
         input = nil
@@ -675,6 +816,7 @@ final class Agent {
         waiting = []
         takesImages = nil
         prompts = []
+        openCalls = []
         reply = ""
         replySaid = 0
         lastSaid = ""
@@ -694,20 +836,46 @@ final class Agent {
             let children = Process()
             children.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
             children.arguments = ["-TERM", "-P", "\(p.processIdentifier)"]
-            try? children.run()
-            children.waitUntilExit()
+            if (try? children.run()) != nil { Self.wait(for: children, atMost: 1) }
             p.terminate()
-            // A Codex that ignores the polite stop must not stay behind.
-            if provider == .codex {
-                queue.asyncAfter(deadline: .now() + 3) { if p.isRunning { _ = Darwin.kill(p.processIdentifier, SIGKILL) } }
-            }
+            // A CLI that ignores the polite stop must not stay behind.
+            queue.asyncAfter(deadline: .now() + 3) { Self.forceEnd(p) }
         }
         if wasStopping { emit(.stopped(byAgent: byAgent)) }
+    }
+
+    private static func wait(for p: Process, atMost seconds: TimeInterval) {
+        let deadline = Date().addingTimeInterval(seconds)
+        while p.isRunning, Date() < deadline { usleep(5_000) }
+    }
+
+    /// Process runs each child in a group of its own, so this reaches what it started too.
+    private static func forceEnd(_ p: Process) {
+        guard p.isRunning else { return }
+        killpg(p.processIdentifier, SIGKILL)
+        Darwin.kill(p.processIdentifier, SIGKILL)
     }
 
     private func emit(_ event: AgentEvent) {
         let handler = onEvent
         DispatchQueue.main.async { handler?(event) }
+    }
+
+    /// Ends the running task on the app's side, unless another message for it is on its way: that one would then run with
+    /// nothing on screen to show or stop it, so this is said as a step and the message's own turn ends the task.
+    private func end(_ text: String, failed: Bool = false) {
+        // What the fast session could not do goes to the selected model, with the message.
+        let mayGoOn = tier == nil || !(failed || ModelTier.gaveUp(text))
+        let goesOn = mayGoOn && messagesOnTheWay > 0
+        let handler = onEvent
+        DispatchQueue.main.async {
+            // Looked at again here, where the app sends: a message can be handed over while this is on its way.
+            if goesOn || (mayGoOn && self.messagesOnTheWay > 0) {
+                if !text.isEmpty { handler?(.said(text)) }
+            } else {
+                handler?(failed ? .failed(text) : .finished(text))
+            }
+        }
     }
 
     /// `pictures` is how many of the message's images the user attached, as opposed to the screen frame.
@@ -739,6 +907,7 @@ final class Agent {
                 if !images, pictures > 0 { emit(.working("Antigravity can't see pictures, so it got only your words")) }
                 nextID += 1
                 prompts.append(nextID)
+                heardAt = ProcessInfo.processInfo.systemUptime
                 object = ACP.request(nextID, "session/prompt", ["sessionId": session, "prompt": ACP.prompt(content, images: images)])
             }
         }
@@ -755,13 +924,22 @@ final class Agent {
         writer.async { try? input.write(contentsOf: data) }
     }
 
+    static func privateFolderRules(_ folder: URL) -> String {
+        let rule = "/" + folder.path + "/**"
+        return "--disallowedTools=Read(\(rule)),Edit(\(rule))"
+    }
+
     private func ensureProcess() throws {
-        if let p = process, p.isRunning { return }
-        let (provider, command) = try resolveProvider(fixedProvider)
+        if let p = process {
+            if p.isRunning { return }
+            // It ended and its termination handler has not run yet; its counters must not reach the next process.
+            if pending > 0 { server.cancelCalls() }
+            kill()
+        }
+        let start = try readyStart()
+        let provider = start.provider, command = start.command
         self.provider = provider
-        // Refuses, before anything starts, unless Codex's own tools are provably off.
-        let codexEnv = provider == .codex ? Codex.commandEnvironment(path: command) : [:]
-        let codexArguments = provider == .codex ? try codexArguments(command, env: codexEnv) : []
+        connection = start.connection
         let fm = FileManager.default
         try fm.createDirectory(at: workdir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         Self.removeStaleTokenFiles(in: workdir)
@@ -780,6 +958,7 @@ final class Agent {
             throw GlideError(code == ENOSPC || free < 1_000_000 ? "Your disk is full. Free some space, then try again." : "Glide could not save a file in \(workdir.path): \(why)")
         }
         let current = settings
+        if provider == .custom, current[7].isEmpty, Providers.hasKey(.custom) { throw GlideError(FriendlyError.keychainRefused) }
         let prompt = workdir.appendingPathComponent(tier == nil ? "system-prompt.txt" : "system-prompt-\(tier!).txt")
         // Read at launch and left out of `settings`: a note saved mid-conversation must not restart the session.
         let learned = fixedModel == nil && Prefs.selfImprove ? Playbook().text : ""
@@ -787,25 +966,29 @@ final class Agent {
         try (current[3] + notes).write(to: prompt, atomically: true, encoding: .utf8)
         try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: prompt.path)
 
+        // Bedrock has no web search, and claude would offer the model a tool that always fails.
+        let searches = connection.hasWebSearch
         let p = Process()
         p.executableURL = URL(fileURLWithPath: command)
-        p.arguments = provider == .codex ? codexArguments : provider == .antigravity ? ACP.arguments : [
+        p.arguments = provider == .codex ? start.arguments : provider == .antigravity ? ACP.arguments : [
             "-p", "--input-format=stream-json", "--output-format=stream-json", "--verbose", "--replay-user-messages",
             "--include-partial-messages",
             "--setting-sources=", "--disable-slash-commands", "--no-chrome", "--no-session-persistence",
             "--strict-mcp-config", "--mcp-config=\(config.path)",
-            "--tools=\(current[2])",
-            "--allowedTools=\(Prefs.web ? "mcp__glide,WebSearch" : "mcp__glide")",
+            "--tools=\(Self.tools(current[2], searches: searches))",
+            "--allowedTools=\(Prefs.web && searches ? "mcp__glide,WebSearch" : "mcp__glide")",
             "--permission-mode=auto", "--permission-prompts=none",
             "--effort=\(current[1])", "--model=\(provider == .custom ? current[6] : current[0])", "--system-prompt-file=\(prompt.path)",
         ]
-        p.arguments! += Providers.signInArguments(provider)
-        if !provider.usesTurns, usesFiles { p.arguments! += Self.fileFolders.flatMap { ["--add-dir", $0] } }
+        if provider != .codex { p.arguments! += start.arguments }
+        if !provider.usesTurns, usesFiles { p.arguments! += FileFolders.open().flatMap { ["--add-dir", $0] } }
+        // claude may read and edit its current folder unasked, and Glide's holds past chats and the tool server's token.
+        if !provider.usesTurns { p.arguments!.append(Self.privateFolderRules(workdir)) }
         p.currentDirectoryURL = provider == .antigravity ? URL(fileURLWithPath: ACP.workspace) : provider == .codex ? URL(fileURLWithPath: codexWorkspace) : workdir
-        var env = provider == .codex
-            ? codexEnv.merging(["GLIDE_MCP_TOKEN": server.token]) { $1 }
-            : Providers.environment(for: command, provider: provider)
-        if provider != .codex {
+        var env = start.env
+        if provider == .codex {
+            env["GLIDE_MCP_TOKEN"] = server.token
+        } else {
             env["MCP_TOOL_TIMEOUT"] = "600000"
             env["ENABLE_TOOL_SEARCH"] = "false"
         }
@@ -821,9 +1004,9 @@ final class Agent {
         p.standardError = log.pipe
         outPipe.fileHandleForReading.readabilityHandler = { [weak self, weak p] handle in
             let data = handle.availableData
-            guard let self else { return }
-            if data.isEmpty {
-                handle.readabilityHandler = nil
+            // Also when the agent is gone: at the end of the output the handler would be called without a pause.
+            guard let self, !data.isEmpty else {
+                if data.isEmpty { handle.readabilityHandler = nil }
                 return
             }
             self.queue.async {
@@ -836,21 +1019,25 @@ final class Agent {
                 guard let self, self.process === dead else { return }
                 let busy = self.pending > 0
                 let wasStopping = self.stopping
+                // Its tool call would keep acting, beside the session that takes over.
+                if busy { self.server.cancelCalls() }
                 self.kill()
                 if busy && !wasStopping {
                     Providers.forget()
                     if self.provider == .codex { Codex.forget() }
-                    let reason = log.reason.isEmpty ? "" : " It said: \(log.reason)"
                     // An old CLI, a sign-in or a limit has a plain answer; anything else keeps the CLI's own words.
-                    if !self.provider.usesTurns, let known = FriendlyError.known(log.reason) { return self.emit(.failed(known)) }
+                    if !self.provider.usesTurns, let known = Self.known(log.reason, for: self.connection) { return self.end(known, failed: true) }
                     if self.retry(because: "the process stopped") { return }
-                    self.emit(.failed(self.provider == .custom
-                        ? "The custom model stopped unexpectedly. Check its address, model name and key in Settings > AI.\(reason)"
-                        : "\(self.provider.name) stopped unexpectedly. Check that `\(self.provider.command)` is signed in\(self.provider == .antigravity ? " and has quota left" : ""), then try again.\(reason)"))
+                    VoiceLog.add("Agent: \(self.provider.command) ended by itself: \(log.reason)")
+                    self.end(Self.stoppedMessage(self.connection), failed: true)
                 }
             }
         }
-        try p.run()
+        do { try p.run() } catch {
+            Providers.forget()
+            VoiceLog.add("Agent: \(command) could not be started: \(VoiceLog.describe(error))")
+            throw GlideError("\(provider.name) could not be opened. Check it in Settings > AI, then try again.")
+        }
         process = p
         meter = CostMeter()
         launchedWith = current
@@ -872,10 +1059,13 @@ final class Agent {
                 + "\n\nGive every x, y, to_x, to_y, width and height for Glide's tools on a 0-1000 scale of the frame's width and height, not in pixels."
             // agy drops a session/new that arrives before initialize is answered.
             newSession = ACP.request(2, "session/new", ACP.newSession(cwd: ACP.workspace, port: server.port, token: server.token, prompt: text))
+            heardAt = ProcessInfo.processInfo.systemUptime
+            acpWatch(p)
         }
     }
 
     private func consume(_ data: Data) {
+        heardAt = ProcessInfo.processInfo.systemUptime
         buffer.append(data)
         // An attached file is echoed back as one very long line; rescanning it for every chunk would stall the queue.
         guard data.contains(0x0A) else { return }
@@ -909,7 +1099,7 @@ final class Agent {
             case .fail(let why):
                 Codex.forget()
                 server.cancelCalls()
-                if pending > 0 { emit(.failed(why)) }
+                if pending > 0 { end(why, failed: true) }
                 stopping = false
                 kill()
                 return
@@ -945,15 +1135,36 @@ final class Agent {
             guard let self, self.codex === link else { return }
             if link.stalled() {
                 Codex.forget()
-                self.server.cancelCalls()
-                let why = link.thread == nil ? "did not finish starting" : "stopped answering"
-                if self.pending > 0 { self.emit(.failed("\(Codex.name) \(why), so I stopped. Try again.")) }
-                self.stopping = false
-                self.kill()
-                return
+                return self.endStalled(starting: link.thread == nil)
             }
             self.codexWatch(link)
         }
+    }
+
+    /// The same watch for agy, whose silence nothing else notices.
+    private func acpWatch(_ p: Process) {
+        queue.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self, self.process === p else { return }
+            if Self.acpStalled(quiet: ProcessInfo.processInfo.systemUptime - self.heardAt, starting: self.session == nil,
+                               busy: !self.prompts.isEmpty, calling: !self.openCalls.isEmpty) {
+                Providers.forget()
+                return self.endStalled(starting: self.session == nil)
+            }
+            self.acpWatch(p)
+        }
+    }
+
+    static func acpStalled(quiet: TimeInterval, starting: Bool, busy: Bool, calling: Bool) -> Bool {
+        starting ? quiet > CodexLink.handshake : busy && !calling && quiet > CodexLink.silence
+    }
+
+    private func endStalled(starting: Bool) {
+        if pending > 0 {
+            server.cancelCalls()
+            end("\(provider.name) \(starting ? "did not finish starting" : "stopped answering"), so I stopped. Try again.", failed: true)
+        }
+        stopping = false
+        kill()
     }
 
     /// agy streams one reply for the whole turn; what it wrote before a tool call becomes a said step, as with claude.
@@ -984,7 +1195,15 @@ final class Agent {
                 reply += text
                 if !text.isEmpty { stream(.text(text)) }
             } else if let event = ACP.event(update) {
-                if update["sessionUpdate"] as? String == "tool_call" { sayReplySoFar() }
+                let call = update["toolCallId"] as? String ?? ""
+                switch update["sessionUpdate"] as? String {
+                case "tool_call":
+                    openCalls.insert(call)
+                    sayReplySoFar()
+                // `ACP.event` gives only the updates that end a call.
+                case "tool_call_update": openCalls.remove(call)
+                default: break
+                }
                 handle(event)
             }
         } else if let id = message["id"] as? Int, message["method"] == nil {
@@ -994,7 +1213,11 @@ final class Agent {
             } else if id <= 2 {
                 guard let created = (message["result"] as? [String: Any])?["sessionId"] as? String else {
                     let why = (message["error"] as? [String: Any])?["message"] as? String ?? "no session"
-                    if pending > 0 { emit(.failed("Antigravity could not start: \(why). Check that `agy` is signed in.")) }
+                    Providers.forget()
+                    VoiceLog.add("Agent: agy could not start: \(Redact.clean(why))")
+                    if pending > 0 {
+                        end(Self.known(why, for: .antigravity) ?? "Antigravity could not start. Check in Settings > AI that it is signed in, then try again.", failed: true)
+                    }
                     stopping = false
                     kill()
                     return
@@ -1007,6 +1230,7 @@ final class Agent {
                 for prompt in queued { try? write(prompt.object, pictures: prompt.pictures) }
             } else if prompts.contains(id) {
                 prompts.removeAll { $0 == id }
+                openCalls = []
                 let unsaid = String(reply.dropFirst(replySaid)).trimmingCharacters(in: .whitespacesAndNewlines)
                 // Like claude's result: the last message, not the ones already shown between tool calls.
                 let event = ACP.result(message, text: unsaid.isEmpty ? lastSaid : unsaid)
@@ -1062,6 +1286,7 @@ final class Agent {
                 // The running process keeps the tools it started with, whatever Settings say now.
                 let command = name == "Bash" && launchedWith.count > 2 && launchedWith[2].contains("Bash") ? input["command"] as? String : nil
                 if command != nil { shellCalls.insert(id) }
+                if ["Write", "Edit"].contains(name), let path = input["file_path"] as? String { fileCalls[id] = path }
                 emit(.tool(id: id, what: what, command: command))
             }
         case "stream_event":
@@ -1077,13 +1302,27 @@ final class Agent {
                 if failed { journal.toolError(id: id, content: block["content"]) }
                 guard own else { continue }
                 emit(.toolEnded(id: id, failed: failed, output: shellCalls.contains(id) ? Activity.output(block["content"]) : nil))
+                if let path = fileCalls.removeValue(forKey: id), !failed { emit(.wroteFile(path)) }
             }
         case "system":
             switch event["subtype"] as? String {
             case "api_retry": emit(.retrying(Activity.retryLine(event)))
             case "plan": emit(.plan(event["entries"] as? [String] ?? []))
+            case "init":
+                // A notice, not the end of the task: a question can still be answered without the tools.
+                guard let problem = Self.toolProblem(event), let notice = onNotice,
+                      Self.limitsSaid.withLock({ $0.insert(problem).inserted }) else { return }
+                DispatchQueue.main.async { notice(problem) }
             default: break
             }
+        case "rate_limit_event":
+            // A key or a server of the user's own has no plan with a limit to warn about.
+            guard [.claudeCode, .terminalSetup].contains(connection),
+                  let limit = PlanLimit(event: event), limit.isPlan else { return }
+            limitEnds = limit.status == .rejected ? limit.resets : nil
+            guard limit.status == .warning, let notice = onNotice,
+                  Self.limitsSaid.withLock({ $0.insert("\(limit.type) \(limit.resets)").inserted }) else { return }
+            DispatchQueue.main.async { notice(limit.notice) }
         case "result":
             // Its text arrived whole; pieces still waiting would show it twice.
             live = LiveBatch()
@@ -1094,6 +1333,11 @@ final class Agent {
                 if fixedModel == nil { Usage.record("task", tokens, model: Usage.model(of: event), cost: cost, unpriced: provider != .claude) }
                 journal.spent(tokens)
             }
+            // After a stop claude would still run a message it has not read yet, as a turn nobody sees. `kill` says it stopped.
+            if stopping, unread > 0, !provider.usesTurns {
+                kill()
+                return startProcess()
+            }
             // A message claude has not read yet starts another turn, so the task is not over.
             if pending > 0, !stopping, !provider.usesTurns { return }
             if stopping || pending == 0 {
@@ -1101,6 +1345,7 @@ final class Agent {
             }
             let failed = event["is_error"] as? Bool == true
             let wasStopping = stopping
+            var lookAgain = false
             if stopping {
                 let byAgent = stopByAgent
                 stopping = false
@@ -1112,16 +1357,24 @@ final class Agent {
             } else if failed, FriendlyError.transient(text), retry(because: "a passing error") {
                 return
             } else if failed {
-                let known = provider == .antigravity ? nil : FriendlyError.known(text)
+                if FriendlyError.staysInSession(text) {
+                    kill()
+                    if retry(because: "the conversation could not go on") { return }
+                }
+                let known = Self.known(text, for: connection, resets: limitEnds.flatMap { $0 > Date() ? PlanLimit.when($0) : nil })
                 // Automatic must look again rather than keep a signed-out or limited provider for 10 minutes.
-                if known != nil { Providers.forget() }
-                emit(.failed(text.isEmpty ? "Claude could not finish (\(event["subtype"] as? String ?? "unknown"))." : known ?? text))
+                lookAgain = known != nil || provider == .antigravity
+                if lookAgain { Providers.forget(after: known, on: connection) }
+                if text.isEmpty { VoiceLog.add("Agent: \(provider.command) failed without a reason: \(event["subtype"] as? String ?? "unknown")") }
+                end(known ?? FriendlyError.unknown(text, for: connection), failed: true)
             } else if tier == nil, pending == 0, planner.isRunning {
                 return planTurnEnded(text)
             } else {
-                emit(.finished(text))
+                end(text)
             }
             if pending == 0 { taskEnded(text, unfinished: wasStopping || failed) }
+            // The process still running would keep the next request on the provider that just failed.
+            if lookAgain, fixedProvider == nil, Prefs.provider == "auto" { startFreshSession() }
         default:
             break
         }
@@ -1129,7 +1382,7 @@ final class Agent {
 
     /// Keeps what a fresh session needs and decides when to replace this one. Runs on `queue`.
     private func taskEnded(_ text: String, unfinished: Bool) {
-        let asking = text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("?")
+        let asking = text.endsInQuestion
         recap.add(asked: asked, answered: text, unfinishedSteps: unfinished || asking ? steps : nil)
         tasksEnded += 1
         if tier == nil { planner.closeIfFinished() }
@@ -1172,6 +1425,12 @@ final class Agent {
             emit(.stopped(byAgent: false))
             return taskEnded("Stopped.", unfinished: true)
         }
+        // The user's message goes first; it carries the plan, and its own end decides what follows.
+        guard messagesOnTheWay == 0 else {
+            resending = false
+            end(text)
+            return taskEnded(text, unfinished: true)
+        }
         var unchanged = false
         if let step = planner.snapshot?.current, !planner.progressedThisTurn, let frame {
             if let last = planStall, last.step == step { unchanged = Self.sameScreen(last.frame, frame) }
@@ -1181,7 +1440,7 @@ final class Agent {
         case .carryOn:
             guard let plan = planner.snapshot else {
                 resending = false
-                emit(.finished(text))
+                end(text)
                 return taskEnded(text, unfinished: false)
             }
             emit(.working("Carrying on: \(plan.label ?? "next step")"))
@@ -1201,12 +1460,12 @@ final class Agent {
             }
         case .finish:
             resending = false
-            emit(.finished(text))
+            end(text)
             taskEnded(text, unfinished: false)
         case .ask(let question):
             resending = false
             let reply = text.isEmpty ? question : text + "\n\n" + question
-            emit(.finished(reply))
+            end(reply)
             taskEnded(reply, unfinished: true)
         }
     }
@@ -1237,10 +1496,46 @@ final class Agent {
         emit(.working("Reconnecting"))
         let text = asked + "\n\n(From Glide: the connection dropped part way through this. Check the screen first and do not repeat any step that already took effect.)"
         let started = generation
+        let session = resets
         let pictures = askedPictures
-        let pointer = askedPointer
-        DispatchQueue.main.async { self.deliver(text, attachments: pictures, pointer: pointer, written: nil, quick: false, since: started, retrying: true) }
+        let askedAt = askedAt
+        DispatchQueue.main.async {
+            self.deliver(text, attachments: pictures, askedAt: askedAt, written: nil, quick: false, since: started, session: session, retrying: true)
+        }
         return true
+    }
+
+    /// The plain sentence for a known failure of a session on `connection`, whatever is chosen in Settings by now.
+    static func known(_ text: String, for connection: Connection, resets: String? = nil) -> String? {
+        FriendlyError.known(text, for: connection, keySource: ConnectionMemory.shared[connection]?.keySource, resets: resets)
+    }
+
+    /// Said when the command ended on its own and nothing it wrote is a known failure.
+    static func stoppedMessage(_ connection: Connection) -> String {
+        let check = switch connection {
+        case .custom: "Check its address, model name and key in Settings > AI."
+        case .apiKey: "Check your API key in Settings > AI, then try again."
+        case .bedrock: "Check your Amazon Bedrock setup in Settings > AI, then try again."
+        case .antigravity: "Check in Settings > AI that it is signed in and has not reached its limit, then try again."
+        case .claudeCode, .terminalSetup, .codex: "Check in Settings > AI that it is signed in, then try again."
+        }
+        return "\(connection.provider.name) stopped unexpectedly. \(check)"
+    }
+
+    /// What claude's start message says is wrong with Glide's tools, or nil. A server that a company policy blocks is
+    /// left out of the list, and one that is still connecting is no problem.
+    static func toolProblem(_ event: [String: Any]) -> String? {
+        guard let servers = event["mcp_servers"] as? [[String: Any]] else { return nil }
+        guard let glide = servers.first(where: { $0["name"] as? String == "glide" }) else { return FriendlyError.toolsBlocked }
+        switch glide["status"] as? String {
+        case "disabled": return FriendlyError.toolsBlocked
+        case "failed": return FriendlyError.toolsFailed
+        default: return nil
+        }
+    }
+
+    static func tools(_ list: String, searches: Bool) -> String {
+        searches ? list : list.split(separator: ",").filter { $0 != "WebSearch" }.joined(separator: ",")
     }
 
     /// The running task's text: a follow-up sent while it works joins it, so a resend after a failure repeats both.
@@ -1263,8 +1558,11 @@ final class Agent {
             case "drag": return "Dragging"
             case "wait": return "Waiting for the screen"
             case "window": return "Arranging the window"
+            case "menu": return "Choosing a menu command"
+            case "select": return "Selecting text"
             default: return "Clicking"
             }
+        case "mcp__glide__handoff": return "Waiting for you"
         case "mcp__glide__look", "mcp__glide__zoom": return "Looking"
         case "mcp__glide__show", "mcp__glide__point": return "Showing you"
         case "mcp__glide__confirm": return "Waiting for your OK"

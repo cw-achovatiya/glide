@@ -25,6 +25,8 @@ struct NeverTouchTests {
         #expect(NeverTouch.blocksOpening("Notes", app: "Bank", in: list))
         // `open -a Bank` drops the app it is given.
         #expect(NeverTouch.blocksOpening("Bank", app: "TextEdit", in: list))
+        // Added on a Mac in German, where Calculator.app is shown as Rechner.
+        #expect(NeverTouch.blocks(name: "Calculator", in: ["com.apple.calculator": "Rechner"]))
     }
 
     @Test func macOSScreenshotKeysAreKnown() {
@@ -72,7 +74,23 @@ struct NeverTouchTests {
 
     @Test func theModelIsToldWhatToLeaveAloneOnlyWhenThereIsSomething() {
         #expect(NeverTouch.promptNote([:]).isEmpty)
-        let note = NeverTouch.promptNote(list)
+        let note = NeverTouch.promptNote(list, installed: { _ in true })
         #expect(note.contains("1Password 7") && note.contains("Bank"))
+        // The user's own entry is always named; a password manager Glide listed only when it is on this Mac.
+        let absent = NeverTouch.promptNote(list, installed: { _ in false })
+        #expect(!absent.contains("1Password 7") && absent.contains("Bank"))
+    }
+
+    @Test func passwordManagersAreListedOnceAndStayOffWhenRemoved() {
+        let defaults = TestSetup.defaults()
+        let list = { defaults.dictionary(forKey: "neverTouch") as? [String: String] ?? [:] }
+        defaults.set(["com.example.Bank": "Bank", "COM.bitwarden.desktop": "My vault"], forKey: "neverTouch")
+        NeverTouch.addPasswordManagers(to: defaults)
+        #expect(list()["com.example.Bank"] == "Bank")
+        #expect(list()["COM.bitwarden.desktop"] == "My vault" && list()["com.bitwarden.desktop"] == nil)
+        #expect(NeverTouch.blocks(bundle: "com.apple.Passwords", in: list()))
+        defaults.set(["com.example.Bank": "Bank"], forKey: "neverTouch")
+        NeverTouch.addPasswordManagers(to: defaults)
+        #expect(list() == ["com.example.Bank": "Bank"])
     }
 }

@@ -88,6 +88,12 @@ struct CodeAppGateTests {
         }
         try await gate(ActionTarget(app: "com.microsoft.VSCode", role: "AXMenuItem", names: ["Copy"]), pasted: nil).check(click, ask: { _ in asked += 1; return true })
         #expect(asked == 2)
+        // In another language: known by its word, or by its shortcut whatever the word.
+        for name in ["Einsetzen", "Coller", "粘贴", "ペースト"] { #expect(TypedRules.isPaste([name]), "\(name)") }
+        #expect(!TypedRules.isPaste(["Kopieren"]))
+        let unknown = ActionTarget(app: "com.apple.Terminal", role: "AXMenuItem", names: ["Liitä"], pastes: true)
+        try await gate(unknown, pasted: "ls && whoami").check(click, ask: { _ in asked += 1; return true })
+        #expect(asked == 3)
     }
 
     @Test(arguments: ["r", "space", "shift+\\", "cmd+v", "ctrl+y"])
@@ -151,10 +157,11 @@ struct CodeAppGateTests {
     @Test func aLongChainScanStaysFastAtTheCodeAppCap() {
         for text in [String(repeating: "git ", count: 500), String(repeating: "git reset ", count: 200), String(repeating: "curl ", count: 400),
                      String(repeating: "git push ", count: 222), String(repeating: "node ", count: 400), String(repeating: "sed ", count: 500)] {
-            let start = Date()
-            _ = TypedRules.verdict(text, on: terminal)
-            _ = TypedRules.chainsCommands(text)
-            #expect(Date().timeIntervalSince(start) < 2, "\(text.prefix(12))")
+            let took = TestSetup.work {
+                _ = TypedRules.verdict(text, on: terminal)
+                _ = TypedRules.chainsCommands(text)
+            }
+            #expect(took < 2, "\(text.prefix(12))")
         }
     }
 
@@ -190,7 +197,7 @@ struct CodeAppGateTests {
         let send = ActionTarget(app: "com.apple.mail", role: "AXButton", names: ["Send"])
         let delete = ActionTarget(app: "com.apple.mail", role: "AXButton", names: ["Delete forever"])
         var asked: [String] = []
-        let ask: (String) async -> Bool = { asked.append($0); return true }
+        let ask: (String) async -> ConfirmAnswer = { asked.append($0); return true }
         let g = gate(delete, request: "look around")
         g.userApproved("Send the reply to Rahul")
         try await g.check(click, ask: ask)
@@ -219,6 +226,26 @@ struct CodeAppGateTests {
         #expect(WebAddress.runsProgram("/bin/ls"))
     }
 
+    /// Files copied from a USB stick or a shared folder often have every permission set.
+    @Test func aDocumentMarkedExecutableIsStillADocument() throws {
+        let folder = TestSetup.workdir()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        for (name, runs) in [("report.pdf", false), ("tool", true)] {
+            let path = folder.appendingPathComponent(name).path
+            FileManager.default.createFile(atPath: path, contents: Data(), attributes: [.posixPermissions: 0o777])
+            #expect(WebAddress.runsProgram(path) == runs, "\(name)")
+        }
+    }
+
+    @Test(arguments: [
+        ("Python Launcher", true), ("Visual Studio Code", true), ("PyCharm", true), ("Zed", true), ("MacVim", true), ("org.vim.MacVim", true),
+        ("com.qvacua.VimR", true), ("VimR", true),
+        ("com.latenightsw.ScriptDebugger8", true), ("com.descript.beachcube", false), ("com.vimeo.mac", false), ("TextEdit", false),
+    ])
+    func appsThatRunCodeAreKnownByNameOrBundleID(app: String, runs: Bool) {
+        #expect(TypedRules.namedAppRunsCode(app) == runs)
+    }
+
     @Test(arguments: ["/tmp/x.command", "/tmp/x.sh", "~/Downloads/x.app", "/tmp/a.workflow", "/tmp/b.scpt", "file:///tmp/a.sh",
                       "/Applications/../tmp/Evil.app"])
     func openingAFileThatRunsAProgramAsksEvenInUltraFree(target: String) async throws {
@@ -238,6 +265,6 @@ struct CodeAppGateTests {
         _ = try NSRegularExpression(pattern: TypedRules.shell, options: [.caseInsensitive])
         _ = try NSRegularExpression(pattern: TypedRules.chaining)
         _ = try NSRegularExpression(pattern: TypedRules.codeApps, options: [.caseInsensitive])
-        for (_, pattern) in RiskRules.labels { _ = try NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) }
+        for (_, pattern) in RiskRules.labels + RiskRules.linkLabels { _ = try NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) }
     }
 }

@@ -19,15 +19,96 @@ struct RiskRulesTests {
         ("Place\u{00A0}order", .pay), ("Buy\u{00A0}now", .pay), ("Empty\u{00A0}the\u{00A0}trash", .delete), ("Place  order", .pay),
         ("Place\u{202F}your\u{2009}order", .pay), ("\u{00A0}Post now\n", .post),
         ("Place order · $12.99", .pay), ("Buy now – $9.99", .pay), ("Complete purchase (2 items)", .pay), ("Place order $12.99", .pay),
+        ("Pay ₹8,499 with HDFC Bank card ending 1234", .pay), ("Send message to Rahul Sharma and 3 others", .send), ("Place bid", .pay),
+        ("Transfer funds", .pay), ("Donate", .pay), ("Withdraw funds", .pay), ("Start free trial", .pay),
+        ("Move to Trash", .delete), ("Move to Bin", .delete), ("Don\u{2019}t Save", .delete), ("Discard draft", .delete),
+        ("Uninstall Zoom", .delete), ("Cancel subscription", .delete),
+        ("Pagar 20 €", .pay), ("Enviar (⌘Enter)", .send), ("Publicar", .post), ("Eliminar", .delete),
+        ("Payer maintenant", .pay), ("Envoyer", .send), ("Publier", .post), ("Supprimer définitivement", .delete),
+        ("Jetzt kaufen", .pay), ("Senden", .send), ("Löschen", .delete), ("Lo\u{0308}schen", .delete), ("Nicht sichern", .delete),
+        ("Paga ora", .pay), ("Invia", .send), ("Elimina", .delete), ("Excluir", .delete), ("Apagar", .delete),
+        ("भुगतान करें", .pay), ("भेजें", .send), ("Bhejo", .send), ("हटाएं", .delete), ("Hatao", .delete),
+        ("支付 ¥99.00", .pay), ("发送", .send), ("发布", .post), ("删除", .delete), ("移到废纸篓", .delete),
+        ("今すぐ購入", .pay), ("送信", .send), ("削除する", .delete), ("결제하기", .pay), ("보내기", .send), ("삭제", .delete),
+        ("ادفع الآن", .pay), ("إرسال", .send), ("حذف نهائيًا", .delete), ("Оплатить", .pay), ("ОТПРАВИТЬ", .send), ("Удалить навсегда", .delete),
     ])
     func riskyButtons(name: String, risk: Risk) {
         #expect(RiskRules.risk(of: click, on: element(name)) == risk)
     }
 
     @Test(arguments: ["Reply", "Search", "Compose", "Payment history", "Posts", "Sender", "Deleted items", "Cancel", "",
-                      "Order history", "Purchase history", "Buy now later", "Place orders here"])
+                      "Order history", "Purchase history", "Buy now later", "Place orders here",
+                      "Send to Back", "Send Backward", "Sort order", "Subscribe", "Unsubscribe", "Checkout", "Add to cart", "Remove", "Submit",
+                      "OK", "Yes", "Continue", "Save", "Trash", "Cancel", "Cancel download", "Move to folder", "Donation history",
+                      "Enviados", "Historial de pagos", "Papelera", "Borrar", "Envoyés", "Gesendet", "Bestellungen", "Posta in arrivo",
+                      "भेजे गए", "已发送", "支付记录", "订单", "送信済み", "ゴミ箱", "보낸 편지함", "휴지통", "المهملات", "Отправленные", "Корзина"])
     func ordinaryButtons(name: String) {
         #expect(RiskRules.risk(of: click, on: element(name)) == nil)
+    }
+
+    @Test(arguments: [
+        ("Betalen", Risk.pay), ("Zapłać", .pay), ("Satın al", .pay), ("Bayar sekarang", .pay), ("Đặt hàng", .pay), ("Köp nu", .pay),
+        ("Verzenden", .send), ("Wyślij", .send), ("Gönder", .send), ("Kirim", .send), ("Gửi", .send), ("Skicka", .send),
+        ("Opublikuj", .post), ("Đăng bài", .post), ("Verwijder", .delete), ("Usuń", .delete), ("Sil", .delete), ("Hapus", .delete), ("Xóa", .delete), ("Radera", .delete),
+    ])
+    func riskyButtonsInMoreLanguages(name: String, risk: Risk) {
+        #expect(RiskRules.risk(of: click, on: element(name)) == risk)
+    }
+
+    @Test(arguments: ["Verzonden", "Betalingen", "Wysłane", "Kosz", "Silinenler", "Terkirim", "Đăng nhập", "Thanh toán", "Papperskorgen"])
+    func ordinaryButtonsInMoreLanguages(name: String) {
+        #expect(RiskRules.risk(of: click, on: element(name)) == nil)
+    }
+
+    @Test(arguments: [
+        ("Nachricht eingeben", Risk.send), ("Escribe un mensaje", .send), ("输入消息", .send), ("メッセージを入力", .send), ("Bir mesaj yazın", .send),
+        ("Typ een bericht", .send), ("Kartennummer", .pay), ("Número de tarjeta", .pay), ("カード番号", .pay),
+        // A channel named after the word for search is still a message box.
+        ("Nachricht an #suche", .send), ("Envoyer un message à #recherche", .send),
+        ("Nachrichten durchsuchen", nil), ("メッセージを検索", nil), ("Bericht", nil), ("Nachname", nil),
+        // A sign-in code and a due date are no card details.
+        ("Código de seguridad", nil), ("Fecha de vencimiento", nil),
+    ] as [(String, Risk?)])
+    func returnInAFieldNamedInAnotherLanguage(name: String, risk: Risk?) {
+        #expect(RiskRules.risk(of: key("return"), on: element(name, role: "AXTextField")) == risk)
+    }
+
+    @Test func aSearchFieldOfAChatAppInAnotherLanguageDoesNotSend() {
+        #expect(RiskRules.risk(of: key("return"), on: element("Suche", role: "AXTextField", app: "net.whatsapp.WhatsApp")) == nil)
+        #expect(RiskRules.risk(of: key("return"), on: element("#suche", role: "AXTextArea", app: "com.tinyspeck.slackmacgap")) == .send)
+    }
+
+    @Test func aLongLinkIsAHeadlineNotAPayment() async throws {
+        let link = element("Pay attention to these five warning signs", role: "AXLink")
+        #expect(RiskRules.risk(of: click, on: link) == nil)
+        #expect(RiskRules.risk(of: click, on: element("Pay ₹8,499", role: "AXLink")) == .pay)
+        // These links only open a page.
+        for name in ["Donate", "Start free trial", "Uninstall instructions"] {
+            #expect(RiskRules.risk(of: click, on: element(name, role: "AXLink")) == nil, "\(name)")
+        }
+        // Clicked from the element list, Glide passes the same words as the label.
+        let gate = SafetyGate(probe: { _ in link }, askBeforeSending: { false }, ultraFree: { false }, unrestricted: { false })
+        try await gate.check(click, label: link.names[0], ask: { _ in Issue.record("asked"); return false })
+    }
+
+    @Test func returnPressesTheDefaultButtonOfADialog() async throws {
+        let dialog = ActionTarget(app: "com.example.shop", role: "AXTextField", names: ["Notes"], defaultButton: "Delete")
+        #expect(RiskRules.risk(of: key("return"), on: dialog) == .delete)
+        #expect(RiskRules.risk(of: key("return"), on: ActionTarget(app: "com.example.shop", defaultButton: "Place Order")) == .pay)
+        #expect(RiskRules.risk(of: key("return"), on: ActionTarget(app: "com.example.shop", role: "AXTextField", defaultButton: "Save")) == nil)
+        let text = ActionTarget(app: "com.example.shop", role: "AXTextArea", defaultButton: "Delete")
+        #expect(RiskRules.risk(of: key("return"), on: text) == nil)
+
+        var asked: [String] = []
+        let gate = SafetyGate(probe: { _ in dialog }, askBeforeSending: { false }, ultraFree: { false }, unrestricted: { false })
+        gate.begin(request: "tidy up")
+        try await gate.check(key("return"), ask: { asked.append($0); return true })
+        #expect(asked == ["Delete this (“Delete”)?"])
+    }
+
+    @Test(arguments: ["Card number", "CVC", "Expiry (MM/YY)", "Security code"])
+    func returnInACardFieldPays(name: String) {
+        #expect(RiskRules.risk(of: key("return"), on: element(name, role: "AXTextField")) == .pay)
     }
 
     @Test func textThatMentionsSendingIsNotAButton() {
@@ -95,7 +176,41 @@ struct RiskRulesTests {
         ("reply to Rahul, I want to read it before it goes", []),
         ("(heard hands-free) tell Neha the build is done and send it", []),
         ("pay the electricity bill", []),
+        ("delete the draft email to Raj", [.delete]), ("send the draft to Raj", [.send]), ("send Mat the invoice", [.send]),
+        ("send it without the attachment", [.send]), ("delete the old draft and don't send it", [.delete]),
+        ("(spoken) draft a reply I can send to Raj", []), ("write a draft to send Raj", []), ("write it without pressing send", []),
+        ("Neha ko abhi mat bhejo, send later", []), ("tidy my files but don't delete anything", []),
+        ("delete the old file but show me before you do", []),
+        ("send it to Sam but not without asking me first", []), ("send nothing without my ok", []), ("send nothing to Sam", []),
+        ("get the reply to Sam ready to send, but leave it in draft", []), ("send Sam the report, keep it in draft for now", []),
+        ("send the one in my drafts to Raj", [.send]), ("write what I'll send Sam and leave it in my drafts", []),
+        ("Send me a draft reply to Ana's email", []), ("I want a draft reply to Ana's email that I can send later", []),
+        ("send me the draft", []), ("write to Ana so I can send the draft later", []), ("send the report as a draft", []),
+        ("send Raj the final draft", [.send]), ("post my draft", [.post]),
+        ("delete the duplicates without deleting the originals", []), ("delete the duplicates but don't remove the originals", []),
+        ("delete the old logs, but never without asking me", []), ("delete the old logs, don't ask me", [.delete]),
+        ("envía el informe a Ana", [.send]), ("no lo envíes todavía", []), ("envía el informe, pero antes enséñamelo", []),
+        ("escribe un correo para enviar a Ana", []), ("schicke Jan die Rechnung", [.send]), ("schreib Jan, aber nicht senden", []),
+        ("envoie la facture à Paul", [.send]), ("n'envoie pas la facture", []), ("supprime ce fichier", [.delete]),
+        ("把报告发送给小李", [.send]), ("先不要发送", []), ("レポートを送って", [.send]), ("удали этот файл", [.delete]), ("не удали лишнего", []),
+        ("stuur Jan de factuur", [.send]), ("stuur het nog niet", []), ("wyślij raport do Ani", [.send]), ("raporu Ayşe'ye gönder", [.send]),
+        ("raporu gönderme", []), ("viết thư để gửi sau", []), ("hapus file ini", [.delete]), ("dosyayı sil", [.delete]),
+        // French without its apostrophe, not Turkish for "delete".
+        ("ouvre le mail sil te plait", []),
     ]
+
+    /// Ultra free mode and Unrestricted mode skip the send question unless the words held it back.
+    @Test(arguments: ["no lo envíes todavía", "ne pas envoyer", "schreib es, aber nicht senden", "non inviare", "não envie", "先不要发送", "送信しないで",
+                      "보내지 마", "stuur het niet", "henüz gönderme", "jangan kirim dulu", "đừng gửi", "skicka inte", "не отправляй", "لا ترسل", "अभी मत भेजो",
+                      "Reply to Ana in Gmail, only a draft", "Write a reply to Ana, just a draft", "write the reply to Ana but only draft it"])
+    func holdingBackASendIsHeardHoweverItIsSaid(request: String) {
+        #expect(RiskRules.forbidsSending(request))
+    }
+
+    @Test(arguments: ["there is no mandatory field, send it", "send it, no attachment", "post it in the no-code channel"])
+    func anEnglishNoAboutSomethingElseStillSends(request: String) {
+        #expect(!RiskRules.forbidsSending(request))
+    }
 
     @Test(arguments: requests)
     func whatARequestAllows(request: String, allowed: Set<Risk>) {
@@ -124,11 +239,11 @@ private final class FakeDesktop: Desktop {
 
 private final class FakePresenter: Presenter {
     var asked: [String] = []
-    var answer = false
+    var answer = ConfirmAnswer.no
     var whileAsking: () -> Void = {}
     func show(_ text: String) async {}
     func highlight(x: Double, y: Double, width: Double, height: Double, label: String) async {}
-    func confirm(_ summary: String) async -> Bool {
+    func confirm(_ summary: String) async -> ConfirmAnswer {
         asked.append(summary)
         whileAsking()
         return answer
@@ -185,12 +300,51 @@ struct GatedToolsTests {
     }
     private let press: [String: Any] = ["do": "click", "x": 10, "y": 10]
 
+    /// A typed space is a real key press, and presses the button that has the focus.
+    @Test(arguments: [" ", "thank you", "\n"])
+    func typingCannotPressARiskyButton(text: String) async {
+        gate.begin(request: "send it")
+        let result = await act([["do": "type", "text": text, "as": "keys"]])
+        #expect(desktop.performed.isEmpty)
+        #expect(result["isError"] as? Bool == true)
+        screen.target = element("Message", role: "AXTextArea")
+        _ = await act([["do": "type", "text": text, "as": "keys"]])
+        #expect(desktop.performed.compactMap { if case let .type(typed) = $0 { typed } else { nil } } == [text])
+    }
+
     @Test func declinedSendNeverRuns() async {
         gate.begin(request: "reply to Rahul")
         let result = await act([press])
         #expect(presenter.asked.count == 1)
         #expect(desktop.performed.isEmpty)
         #expect(result["isError"] as? Bool == true)
+    }
+
+    /// "The user declined" for a card nobody answered would make the model give up on what they still want.
+    @Test(arguments: [(ConfirmAnswer.no, "declined"), (.noAnswer, "did not answer"), (.replaced, "new directions")])
+    func onlyAYesRunsAStepAndTheModelHearsWhy(answer: ConfirmAnswer, why: String) async {
+        gate.begin(request: "reply to Rahul")
+        presenter.answer = answer
+        for result in [await act([press]), await tools.call("confirm", ["summary": "Send the reply"])] {
+            let text = (result["content"] as? [[String: Any]])?.compactMap { $0["text"] as? String }.joined() ?? ""
+            #expect(text.contains(why))
+        }
+        #expect(desktop.performed.isEmpty)
+    }
+
+    /// Pressing and letting go on one button is a click, so a drag may not do what a click may not.
+    @Test func aDragCannotAnswerAPermissionBox() async {
+        gate.begin(request: "move it")
+        screen.target = ActionTarget(app: "com.apple.UserNotificationCenter", role: "", names: [])
+        let result = await act([["do": "drag", "x": 100, "y": 100, "to_x": 125, "to_y": 100]])
+        let said = (result["content"] as? [[String: Any]])?.compactMap { $0["text"] as? String }.joined() ?? ""
+        #expect(said.contains(SystemPrompt.refusal))
+        #expect(desktop.performed.isEmpty)
+    }
+
+    @Test func claudeMayNotOpenGlidesOwnFolder() {
+        let rules = Agent.privateFolderRules(URL(fileURLWithPath: "/Users/someone/.glide"))
+        #expect(rules == "--disallowedTools=Read(//Users/someone/.glide/**),Edit(//Users/someone/.glide/**)")
     }
 
     @Test func aStepInANeverTouchAppStopsBeforeTheGateReadsTheScreen() async {
@@ -219,7 +373,33 @@ struct GatedToolsTests {
         #expect(desktop.performed.count == 1)
     }
 
-    @Test func aSendThatRanIsNeverRepeatedByThePlanOnItsOwn() async throws {
+    @Test func addingToARunningTaskKeepsTheUsersOrderToSend() async {
+        gate.begin(request: "send Raj the invoice")
+        gate.begin(request: "also attach the PDF", joining: true)
+        _ = await act([press])
+        #expect(presenter.asked.isEmpty)
+        #expect(desktop.performed.count == 1)
+
+        gate.begin(request: "send Raj the invoice")
+        gate.begin(request: "wait, don't send it yet", joining: true)
+        _ = await act([press])
+        gate.begin(request: "send Raj the invoice")
+        gate.begin(request: "(heard hands-free) to Bob as well", joining: true)
+        _ = await act([press])
+        #expect(presenter.asked.count == 2)
+    }
+
+    @Test(arguments: ["but without deleting the PDFs", "leave the PDFs alone", "only the ones from last year"])
+    func addingALimitToARunningTaskMakesDeleteAsk(limit: String) async {
+        screen.target = element("Delete")
+        gate.begin(request: "delete the old files in Downloads")
+        gate.begin(request: limit, joining: true)
+        _ = await act([press])
+        #expect(presenter.asked.count == 1)
+        #expect(desktop.performed.isEmpty)
+    }
+
+    @Test func aSendThatRanIsNeverRepeatedByThePlanOnItsOwn()async throws {
         _ = try tools.planner.set(goal: "Email three people", steps: ["Email Ana", "Email Raj", "Email Li"])
         tools.planner.turnStarted()
         gate.begin(request: "send it")

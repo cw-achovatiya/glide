@@ -130,6 +130,28 @@ final class SpeechAudio {
         return said.isEmpty || ["thank you", "thanks for watching", "you", "bye"].contains(said)
     }
 
+    /// Lines Whisper learned from subtitles and writes on near-silent audio, spelled as `EchoFilter.words` gives them.
+    private static let credits = Set([
+        "thanks for watching", "thank you for watching", "thank you so much for watching", "please subscribe",
+        "please subscribe to my channel", "please like and subscribe", "like and subscribe", "don't forget to like and subscribe",
+        "subtitles by the amara.org community", "subtitles by amara.org",
+        "untertitel der amara.org-community", "untertitel von stephanie geiges", "untertitel im auftrag des zdf für funk, 2017",
+        "vielen dank fürs zuschauen",
+        "sous-titres réalisés par la communauté d'amara.org", "sous-titres réalisés para la communauté d'amara.org",
+        "merci d'avoir regardé cette vidéo",
+        "subtítulos realizados por la comunidad de amara.org", "subtítulos por la comunidad de amara.org", "gracias por ver el video",
+        "वीडियो देखने के लिए धन्यवाद", "देखने के लिए धन्यवाद", "कृपया सब्सक्राइब करें", "चैनल को सब्सक्राइब करें",
+    ].map { EchoFilter.words($0).joined(separator: " ") })
+
+    /// Text a model makes up when there is no speech: a subtitle credit, one word over and over, or only tags such as
+    /// "(coughing)". True only when that is all there is, so brackets in real dictation stay.
+    static func isInvented(_ text: String) -> Bool {
+        let said = EchoFilter.words(text)
+        if credits.contains(said.joined(separator: " ")) || (said.count >= 4 && Set(said).count == 1) { return true }
+        let rest = text.replacingOccurrences(of: #"\([^)]*\)|\*[^*]*\*"#, with: "", options: .regularExpression)
+        return !rest.contains { $0.isLetter || $0.isNumber }
+    }
+
     /// Whisper given the word list as a prompt sometimes writes the list back out of silence: nothing but listed
     /// words, at least two of them. One listed word on its own is kept, since a name can be all someone says.
     static func repeatsPrompt(_ text: String, words list: [String]) -> Bool {

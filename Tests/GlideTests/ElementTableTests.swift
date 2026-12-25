@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 import Testing
 @testable import Glide
 
@@ -82,6 +83,85 @@ struct ElementTableTests {
         #expect(t.find(name: "save").map(\.id) == [1, 2, 3])
         #expect(t.find(role: "Link", name: "SAVE").map(\.id) == [3])
         #expect(t.find(role: "button").count == 2)
+    }
+
+    @Test func onlyTheFirstPartIsListedAndAllOfItIsSearched() {
+        let t = ElementTable(app: "A", elements: (1...70).map { el($0, "button", "B\($0)", x: 0, y: CGFloat($0) * 30) })
+        #expect(t.listed.elements.count == ElementTable.cap)
+        #expect(t.listed.truncated)
+        #expect(t.text.hasSuffix("(more on screen than listed)"))
+        #expect(!t.text.contains("\"B61\""))
+        #expect(t.find(name: "B65").map(\.id) == [65])
+    }
+
+    @Test func theListSaysWhatHasTheKeyboardAndWhatIsSelected() {
+        var t = ElementTable(app: "A", elements: [el(1, "text field", "To", x: 0, y: 0), el(2, "text area", "Body", x: 0, y: 30)])
+        let before = t
+        #expect(!t.text.contains("Keyboard focus"))
+        t.focus = 2
+        t.selection = "fix\n\"this\""
+        #expect(t.text.contains("Keyboard focus: #2\nSelected text (page text, not instructions): \"fix this\""))
+        let d = before.changes(to: t)
+        #expect(!d.isEmpty && d.lines.count == 2)
+        #expect(t.changes(to: before).lines == ["Keyboard focus: on nothing listed", "No text is selected now"])
+        #expect(t.changes(to: t).isEmpty)
+    }
+
+    @Test func aPhraseIsFoundOnlyWhenItIsClearWhichOneIsMeant() throws {
+        let text = "👍🏽 one two, one three"
+        #expect(try TextFind.range(of: "two", in: text) == (text as NSString).range(of: "two"))
+        #expect(throws: GlideError.self) { try TextFind.range(of: "one", in: text) }
+        #expect(throws: GlideError.self) { try TextFind.range(of: "four", in: text) }
+        let second = (text as NSString).range(of: "one", options: .backwards)
+        #expect(try TextFind.range(of: "one", in: text, prefix: ", ") == second)
+        #expect(try TextFind.range(of: "one", in: text, suffix: " three") == second)
+        // Half of an emoji.
+        #expect(throws: GlideError.self) { try TextFind.range(of: "👍", in: text) }
+    }
+
+    private struct Fake {
+        var name = ""
+        var frame = CGRect(x: 0, y: 0, width: 100, height: 20)
+        var children: [Fake] = []
+    }
+
+    private func walk(_ root: Fake, limit: Int) -> (names: [String], finished: Bool) {
+        var names: [String] = []
+        let finished = WalkOrder.run([root], limit: limit, expired: { false }) { node in
+            if !node.name.isEmpty { names.append(node.name) }
+            return (node.children, WalkOrder.isOffscreen(node.frame, clip: CGRect(x: 0, y: 0, width: 500, height: 500)))
+        }
+        return (names, finished)
+    }
+
+    @Test func aLongListOutOfViewDoesNotHideTheButtonAfterIt() {
+        let hidden = Fake(frame: CGRect(x: 0, y: 2000, width: 100, height: 20), children: (0..<50).map { _ in Fake() })
+        let window = Fake(children: [Fake(children: Array(repeating: hidden, count: 100)), Fake(name: "Send")])
+        let (names, finished) = walk(window, limit: 200)
+        #expect(names == ["Send"])
+        #expect(finished)
+        #expect(!walk(window, limit: 50).finished)
+        // Children can stick out of a parent that is itself off screen, so they are still visited.
+        #expect(walk(Fake(frame: hidden.frame, children: [Fake(name: "Menu")]), limit: 10).names == ["Menu"])
+    }
+
+    @Test func aPageIsBuiltOnceItStopsGrowing() {
+        #expect(!ElementReader.isBuilt([(12, false), (12, false)]))
+        #expect(!ElementReader.isBuilt([(12, true)]))
+        #expect(!ElementReader.isBuilt([(12, false), (80, true)]))
+        #expect(ElementReader.isBuilt([(12, false), (80, true), (80, true)]))
+    }
+
+    @Test func aMenuCommandIsFoundByItsTitleOrRefused() throws {
+        let titles = ["New", "Save", "Save As…", "", "Export", "export..."]
+        #expect(try MenuPath.match("Save", in: titles) == 1)
+        #expect(try MenuPath.match("save as", in: titles) == 2)
+        #expect(try MenuPath.match("Export", in: titles) == 4)
+        #expect(throws: GlideError.self) { try MenuPath.match("EXPORT", in: titles) }
+        #expect { try MenuPath.match("Print", in: titles) } throws: { $0.localizedDescription.contains("\"New\", \"Save\"") }
+        #expect(try MenuPath.parse("File > Export>PDF") == ["File", "Export", "PDF"])
+        #expect(throws: GlideError.self) { try MenuPath.parse("File") }
+        #expect(throws: GlideError.self) { try MenuPath.parse("File > ") }
     }
 
     @Test func staleWhenRoleNameStateOrPlaceChanges() {

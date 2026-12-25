@@ -5,7 +5,68 @@ import ImageIO
 protocol Presenter: AnyObject {
     func show(_ text: String) async
     func highlight(x: Double, y: Double, width: Double, height: Double, label: String) async
-    func confirm(_ summary: String) async -> Bool
+    func confirm(_ summary: String) async -> ConfirmAnswer
+    /// The same mark, left up for `seconds` or until `clearHighlight`, while Glide waits for the user to click it.
+    func highlight(x: Double, y: Double, width: Double, height: Double, label: String, seconds: Double) async
+    func clearHighlight() async
+    /// Whether `handOver` can show its card. Without it the model is not offered the tool.
+    var canHandOver: Bool { get }
+    /// A card that says what the user has to do themselves, with Done and Stop. Nothing but its own buttons may answer
+    /// it: Done says the user is ready, never that a step is allowed.
+    func handOver(_ what: String, seconds: Double) async -> HandOver
+}
+
+enum HandOver { case done, stopped, noAnswer }
+
+extension Presenter {
+    func highlight(x: Double, y: Double, width: Double, height: Double, label: String, seconds: Double) async {
+        await highlight(x: x, y: y, width: width, height: height, label: label)
+    }
+    func clearHighlight() async {}
+    var canHandOver: Bool { false }
+    func handOver(_ what: String, seconds: Double) async -> HandOver { .noAnswer }
+}
+
+/// Notices a step the model keeps doing though nothing comes of it.
+struct RepeatWatch {
+    private var calls: [(steps: String, at: Date)] = []
+
+    /// How many times `steps` has now been tried to no effect, once that is worth saying: three in a row, or two of
+    /// each when two take turns. `still`: nothing visible changed.
+    mutating func note(_ steps: String, still: Bool, now: Date = Date()) -> Int? {
+        guard still else {
+            calls = []
+            return nil
+        }
+        guard !steps.isEmpty else { return nil }
+        calls = Array((calls.filter { now.timeIntervalSince($0.at) < 120 } + [(steps, now)]).suffix(20))
+        let last = calls.map(\.steps)
+        let run = last.reversed().prefix { $0 == steps }.count
+        if run >= 3 { return run }
+        let four = Array(last.suffix(4))
+        return four.count == 4 && four[0] == four[2] && four[1] == four[3] && four[0] != four[1] ? 2 : nil
+    }
+}
+
+/// How a confirmation card ended. Only `yes` lets the step run.
+enum ConfirmAnswer: CaseIterable, ExpressibleByBooleanLiteral {
+    case yes, no, noAnswer
+    /// The user said something else instead, which reaches the model as its next message.
+    case replaced
+
+    init(booleanLiteral value: Bool) { self = value ? .yes : .no }
+
+    /// What the model is told instead of the step's result. `yes` has nothing to refuse.
+    var refusal: String {
+        switch self {
+        case .yes: return ""
+        case .no: return "The user declined. Do not do it, by this or any other route. Leave things as they are and say what is left."
+        case .noAnswer: return "The user did not answer, so nothing was done. Do not do it by any other route. End by asking them."
+        case .replaced: return "The user sent new directions instead of answering, so nothing was done. Follow them."
+        }
+    }
+
+    static func isRefusal(_ message: String) -> Bool { allCases.contains { $0 != .yes && $0.refusal == message } }
 }
 
 final class Tools {
@@ -26,10 +87,23 @@ final class Tools {
     /// What the model last knew of the screen: the element list, screen text read by OCR when the list was thin
     /// (clickable by id too), and the note and frame they came with. Ids are resolved against this.
     private var seen: (table: ElementTable, text: [UIElement], context: String, frame: Data)?
+    /// The frame that went with the last result: what the model's x and y were chosen on.
+    private var aimed: Data?
+    /// Where a click was last refused because the screen had changed there, and how often in a row.
+    private var changedSpot: (point: CGPoint, times: Int)?
+    /// What the last zoom showed, in frame pixels, and the size of the picture it came as.
+    private var zoomed: (region: CGRect, image: CGSize)?
+    private var repeats = RepeatWatch()
     private let elementControl: () -> Bool
+    private let watchClick: (CGRect) async -> ClickWatch.End
+
+    private static let clickWait = 45.0
+    private static let handOverWait = 300.0
 
     init(desktop: Desktop, presenter: Presenter, playbook: Playbook = Playbook(), gate: SafetyGate = SafetyGate(), patience: Patience = Patience(), hold: Hold = Hold(), planner: Planner = Planner(), liveSystem: Bool = false,
-         elementControl: @escaping () -> Bool = { Prefs.elementControl }, tasks: SavedTasks = .shared) {
+         elementControl: @escaping () -> Bool = { Prefs.elementControl }, tasks: SavedTasks = .shared,
+         watchClick: @escaping (CGRect) async -> ClickWatch.End = { await ClickWatch().wait(for: $0, seconds: Tools.clickWait) }) {
+        self.watchClick = watchClick
         self.tasks = tasks
         self.elementControl = elementControl
         self.hold = hold
@@ -39,22 +113,27 @@ final class Tools {
         self.playbook = playbook
         self.gate = gate
         self.patience = patience
-        if liveSystem { native = LiveSystem(desktop: self.desktop, gate: gate, ask: { [weak self] in await self?.ask($0) ?? false }) }
+        if liveSystem { native = LiveSystem(desktop: self.desktop, gate: gate, ask: { [weak self] in await self?.ask($0) ?? .no }) }
     }
 
-    private func ask(_ summary: String) async -> Bool {
+    private func ask(_ summary: String) async -> ConfirmAnswer {
         await present(ConfirmText.clean(summary))
     }
 
     /// `card`: its lines are already readable one by one, and keep their breaks.
-    private func present(_ card: String) async -> Bool {
+    private func present(_ card: String) async -> ConfirmAnswer {
+        await waitingForUser { await presenter.confirm(card) }
+    }
+
+    /// No step runs, the time does not count, and the user's own clicks do not stop the task while `body` waits for them.
+    private func waitingForUser<T>(_ body: () async -> T) async -> T {
         lock.withLock { confirming = true }
         patience.pause()
         defer {
             lock.withLock { confirming = false }
             patience.resume()
         }
-        return await gate.asking { await presenter.confirm(card) }
+        return await gate.asking(body)
     }
 
     private static func object(_ properties: [String: Any], _ required: [String]) -> [String: Any] {
@@ -67,7 +146,12 @@ final class Tools {
     private static let elementHelp = """
          With the element list: {"do":"press","id":12}, or {"do":"press","role":"button","name":"Subscribe"} for something \
         not listed yet (looked up when the step runs, so earlier steps in the call may bring it up); \
-        {"do":"type","id":7,"text":""} clicks the field and types, replacing what a one-line field holds and adding at the end of a text area;{"do":"focus","id":7} clicks a text field. \
+        {"do":"type","id":7,"text":""} clicks the field and types, replacing what a one-line field holds (an empty text clears it) and adding at the end of a text area; \
+        {"do":"focus","id":7} clicks a text field; \
+        {"do":"select","id":7,"text":"exact words","prefix":"","suffix":""} selects those words in a field, so the next type replaces them; prefix and suffix are the text right around them, \
+        needed only when they are there more than once, and "caret":"before|after" puts the cursor there instead. \
+        {"do":"menu","path":"File > Export > PDF"} runs a menu command of the app in front without opening the menu. \
+        {"do":"wait","until":{"exists":{"role":"","name":""},"gone":12,"title_has":""},"timeout":10} waits until that holds, 15 seconds at most. \
         They click the element's centre; an id is refused if its element changed or is covered. Prefer them to x and y. \
         Any step can add "expect":{"title_has":"","app":"","exists":{"role":"","name":""},"gone":12,"value":{"id":7,"equals":""}} \
         (any of these keys): it is checked once the screen settles, and the call stops there if it does not hold. \
@@ -93,10 +177,14 @@ final class Tools {
                 (always use this to change a window's state, never shortcuts or title-bar buttons; it handles full screen, \
                 checks the result and retries; windowed = leave full screen, restored = bring back a minimised window), \
                 {"do":"window","to":"display","display":2,"app":"optional"} (moves the window to that display). \
-                x and y are pixels in the latest full frame. To resize anything, drag its border: aim at the border, \
+                x and y are pixels in the latest full frame. For a small target, zoom first and add "in_zoom":true to a click, move, drag \
+                or scroll: its x and y are then pixels of the zoomed picture. To resize anything, drag its border: aim at the border, \
                 the exact edge is found for you and the drag is checked. Then measure the result in the returned frame and, \
                 if it is off, drag the border again from where it is now by the remaining amount. \
-                In type, a newline is inserted as Shift+Return; use a key action to press a bare return.
+                In type, a newline is inserted as Shift+Return; use a key action to press a bare return. \
+                To move between fields use separate type and key tab steps. Text over 30 characters, \
+                or with accents or emoji, is pasted; only if the frame shows the page ignored that, or it tests typing, add "as":"keys" \
+                to the type action to send every character as a key press.
                 """ + (Prefs.elementControl ? elementHelp : ""),
             "inputSchema": object([
                 "actions": ["type": "array", "items": ["type": "object"]] as [String: Any],
@@ -110,7 +198,7 @@ final class Tools {
         ],
         [
             "name": "zoom",
-            "description": "See a region of the screen at full resolution, for small text or dense UI. Coordinates are in the latest full frame. Do not click using coordinates from the zoomed image.",
+            "description": "See a region of the screen at full resolution, for small text or dense UI. Coordinates are in the latest full frame. To click something in the zoomed picture, use its coordinates there with \"in_zoom\":true in the next act.",
             "inputSchema": object(["x": number, "y": number, "width": number, "height": number], ["x", "y", "width", "height"]),
         ],
         [
@@ -120,8 +208,13 @@ final class Tools {
         ],
         [
             "name": "point",
-            "description": "Draw a temporary highlight around something on the user's screen, with a short label. For showing the user where something is.",
-            "inputSchema": object(["x": number, "y": number, "width": number, "height": number, "label": string], ["x", "y", "width", "height"]),
+            "description": "Draw a temporary highlight around something on the user's screen, with a short label. For showing the user where something is. With wait true it stays until the user clicks there themselves, then returns the new screen: use that for \"show me how\", one step at a time, and do not click for them.",
+            "inputSchema": object(["x": number, "y": number, "width": number, "height": number, "label": string, "wait": ["type": "boolean"]], ["x", "y", "width", "height"]),
+        ],
+        [
+            "name": "handoff",
+            "description": "Ask the user to do one step only they can do, such as a password, a code from their phone or a captcha, and wait for them to say it is done. what: one short sentence. Returns the screen as it is then. It allows nothing: sending, paying and deleting still need their own yes.",
+            "inputSchema": object(["what": string], ["what"]),
         ],
         [
             "name": "system",
@@ -131,13 +224,14 @@ final class Tools {
                 {"do":"settings","target":"\(SettingsPanes.names.joined(separator: "|"))"} (no target opens System Settings), \
                 {"do":"find","query":"words in the file name"} (Spotlight; up to 8 recently used matches with their folders), \
                 {"do":"volume","value":0-100} or {"do":"volume","change":-10}, {"do":"mute","value":true|false}, \
+                {"do":"media","value":"play_pause|next|previous"}, \
                 {"do":"dark_mode","value":true|false} (no value switches), {"do":"lock"}, {"do":"sleep_display"}, \
                 {"do":"screenshot","selection":false}, {"do":"trash"} (opens the Trash folder, never empties it). \
                 It never deletes, quits or shuts down anything. It returns text, not a frame: call look if you need to see the result.
                 """,
             "inputSchema": object([
                 "do": string, "target": string, "query": string, "change": number, "selection": ["type": "boolean"],
-                "value": ["description": "A number for volume; true or false for mute and dark_mode."],
+                "value": ["description": "A number for volume; true or false for mute and dark_mode; a word for media."],
             ], ["do"]),
         ],
         [
@@ -163,7 +257,7 @@ final class Tools {
         ],
         [
             "name": "plan_set",
-            "description": "For a job of 3 or more steps only: the goal and its steps, each a short line saying what is true once it is done. Glide keeps the plan, shows it to the user and sends it with every message. At most 40 steps; calling it again adds steps, never removes any.",
+            "description": "For a job of 3 or more steps only: the goal and its steps, each a short line, up to about 8 words, saying what is true once it is done. The user reads them, so write \"you\" for the user. Glide keeps the plan, shows it to the user and sends it with every message. At most 40 steps; calling it again adds steps, never removes any.",
             "inputSchema": object(["goal": string, "steps": ["type": "array", "items": string] as [String: Any]], ["goal", "steps"]),
         ],
         [
@@ -177,6 +271,11 @@ final class Tools {
             "inputSchema": object(["why": string], ["why"]),
         ],
     ] }
+
+    /// `definitions` without what cannot be done here.
+    var available: [[String: Any]] {
+        presenter.canHandOver ? Self.definitions : Self.definitions.filter { $0["name"] as? String != "handoff" }
+    }
 
     private static func text(_ s: String) -> [String: Any] { ["type": "text", "text": s] }
     private static func image(_ d: Data) -> [String: Any] {
@@ -199,15 +298,17 @@ final class Tools {
     /// Element positions are written in frame pixels; a client on the 0-1000 scale must read them on that scale too.
     static func normalized(_ text: String, to size: CGSize) -> String {
         // Window titles and element names are page text; a longer run of digits there would overflow Int.
-        text.replacing(#/@(\d{1,6}),(\d{1,6})/#) { m in
-            "@\(Int((Double(m.1)! * 1000 / size.width).rounded())),\(Int((Double(m.2)! * 1000 / size.height).rounded()))"
+        // \d would also match digits of other scripts, which Double cannot read.
+        text.replacing(#/@([0-9]{1,6}),([0-9]{1,6})/#) { m -> String in
+            guard let x = Double(m.1), let y = Double(m.2), size.width > 0, size.height > 0 else { return String(m.0) }
+            return "@\(Int((x * 1000 / size.width).rounded())),\(Int((y * 1000 / size.height).rounded()))"
         }.replacingOccurrences(of: "in screenshot pixels", with: "on the 0-1000 scale of the screenshot")
     }
 
     private func respond(_ name: String, _ args: [String: Any], normalized: Bool) async -> [String: Any] {
         if name == "act", let say = args["say"] as? String, !say.trimmingCharacters(in: .whitespaces).isEmpty { patience.stepped() }
         do {
-            let content = try await run(name, normalized ? Self.scaled(args, to: try await frameSize()) : args)
+            let content = try await run(name, normalized ? Self.scaled(args, to: try await frameSize(), zoom: lock.withLock { zoomed?.image }) : args)
             Self.countFrames(content)
             return ["content": content + nudge(for: name)]
         } catch let failed as FailedWithScreen {
@@ -237,20 +338,29 @@ final class Tools {
 
     private func frameSize() async throws -> CGSize {
         if let size = lock.withLock({ size }) { return size }
-        let frame = try await desktop.frame()
-        guard let source = CGImageSourceCreateWithData(frame as CFData, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let w = props[kCGImagePropertyPixelWidth] as? Double, let h = props[kCGImagePropertyPixelHeight] as? Double
-        else { throw GlideError("could not measure the screen") }
-        let measured = CGSize(width: w, height: h)
+        if let bounds = desktop.frameBounds(), !bounds.isEmpty {
+            let scale = frameScale(for: bounds.size)
+            return CGSize(width: bounds.width * scale, height: bounds.height * scale)
+        }
+        guard let measured = Self.pixelSize(try await desktop.capture()) else { throw GlideError("could not measure the screen") }
         lock.withLock { size = measured }
         return measured
     }
 
-    /// Gemini gives positions on a 0-1000 scale of the frame; Glide's actions take frame pixels.
-    static func scaled(_ args: [String: Any], to size: CGSize) -> [String: Any] {
+    private static func pixelSize(_ image: Data) -> CGSize? {
+        guard let source = CGImageSourceCreateWithData(image as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Double, let h = props[kCGImagePropertyPixelHeight] as? Double
+        else { return nil }
+        return CGSize(width: w, height: h)
+    }
+
+    /// Gemini gives positions on a 0-1000 scale of the frame; Glide's actions take frame pixels. `zoom`: the size of
+    /// the zoomed picture, which positions marked `in_zoom` are on instead.
+    static func scaled(_ args: [String: Any], to frame: CGSize, zoom: CGSize? = nil) -> [String: Any] {
         func scale(_ d: [String: Any]) -> [String: Any] {
             var d = d
+            let size = d["in_zoom"] as? Bool == true ? zoom ?? frame : frame
             for (key, edge) in [("x", size.width), ("to_x", size.width), ("width", size.width),
                                 ("y", size.height), ("to_y", size.height), ("height", size.height)] {
                 if let v = (d[key] as? NSNumber)?.doubleValue { d[key] = (v * edge / 1000).rounded() }
@@ -260,6 +370,34 @@ final class Tools {
         var out = scale(args)
         if let actions = args["actions"] as? [[String: Any]] { out["actions"] = actions.map(scale) }
         return out
+    }
+
+    private static let pointed: Set<String> = ["click", "move", "drag", "scroll"]
+
+    /// A step whose positions are on the zoomed picture, with them moved to the frame.
+    static func unzoomed(_ a: [String: Any], from zoomed: (region: CGRect, image: CGSize)?) throws -> [String: Any] {
+        guard a["in_zoom"] as? Bool == true else { return a }
+        guard let verb = a["do"] as? String, pointed.contains(verb) else { throw GlideError("in_zoom is only for click, move, drag and scroll") }
+        guard let (region, image) = zoomed, image.width > 0, image.height > 0 else {
+            throw GlideError("there is no zoomed picture to take that position from; zoom again, or use the frame's own x and y")
+        }
+        var out = a
+        for (key, from, length, edge) in [("x", region.minX, region.width, image.width), ("to_x", region.minX, region.width, image.width),
+                                          ("y", region.minY, region.height, image.height), ("to_y", region.minY, region.height, image.height)] {
+            guard let v = (a[key] as? NSNumber)?.doubleValue else { continue }
+            guard v >= 0, v <= edge else { throw GlideError("'\(key)' is outside the zoomed picture, which is \(Int(image.width))x\(Int(image.height))") }
+            out[key] = from + v * length / edge
+        }
+        return out
+    }
+
+    /// A position off the picture is a mistake; moved to the nearest edge it would click the menu bar or the Dock.
+    static func requireInside(_ a: [String: Any], frame: CGSize) throws {
+        guard let verb = a["do"] as? String, pointed.contains(verb) else { return }
+        for (key, edge) in [("x", frame.width), ("to_x", frame.width), ("y", frame.height), ("to_y", frame.height)] {
+            guard let v = (a[key] as? NSNumber)?.doubleValue, v < -4 || v > edge + 4 else { continue }
+            throw GlideError("'\(key)' is outside the frame, which is \(Int(frame.width))x\(Int(frame.height)) pixels")
+        }
     }
 
     /// Text instead of a picture, only when the new frame is byte for byte the one the model saw a moment ago.
@@ -288,7 +426,12 @@ final class Tools {
 
         // Either can put another display, of another size, in the frame.
         defer {
-            if name == "act" || name == "look" { lock.withLock { size = nil } }
+            if name == "act" || name == "look" {
+                lock.withLock {
+                    size = nil
+                    zoomed = nil
+                }
+            }
         }
         switch name {
         case "act":
@@ -312,7 +455,7 @@ final class Tools {
                                    dx: a["dx"] == nil ? 0 : try num("dx", in: a), dy: a["dy"] == nil ? 0 : try num("dy", in: a))
                 case "type": return .type(Self.typed(try str("text", in: a)))
                 case "key":
-                    let keys = try str("keys", in: a)
+                    let keys = Keys.canonical(try str("keys", in: a))
                     _ = try Keys.parse(keys)
                     return .key(keys, times: (a["times"] as? NSNumber)?.intValue ?? 1)
                 case "open": return .open(try str("target", in: a), app: a["app"] as? String)
@@ -328,39 +471,58 @@ final class Tools {
                 }
             }
             let elements = elementControl()
+            let frameSize = desktop.frameBounds() == nil ? nil : try await self.frameSize()
+            let zoomed = lock.withLock { self.zoomed }
             // Parse all first, so a typo in step 3 does not leave steps 1 and 2 done.
-            let steps = try raw.map { a -> Step in
+            let steps = try raw.enumerated().map { i, given -> Step in
+                let a: [String: Any]
+                do {
+                    a = try Self.unzoomed(given, from: zoomed)
+                    if let frameSize { try Self.requireInside(a, frame: frameSize) }
+                } catch let e as GlideError {
+                    throw GlideError("nothing was done: in step \(i + 1) \(e.message)")
+                }
                 let expect = elements ? try Self.expectation(a["expect"]) : nil
                 let verb = try str("do", in: a)
+                if elements, verb == "menu" { return Step(move: .menu(try MenuPath.parse(try str("path", in: a))), expect: expect) }
+                if elements, verb == "wait", let until = try Self.expectation(a["until"], named: "until") {
+                    return Step(move: .until(until, seconds: min(max(a["timeout"] == nil ? 10 : try num("timeout", in: a), 0), 15)), expect: expect)
+                }
+                let byKeys = verb == "type" && a["as"] as? String == "keys"
                 if elements, let target = try Self.target(in: a) {
                     switch verb {
                     case "press": return Step(move: .element(.press, target), expect: expect)
                     case "focus": return Step(move: .element(.focus, target), expect: expect)
-                    case "type": return Step(move: .element(.type(Self.typed(try str("text", in: a))), target), expect: expect)
+                    case "type": return Step(move: .element(.type(Self.typed(try str("text", in: a))), target), expect: expect, byKeys: byKeys)
+                    case "select":
+                        let words = try str("text", in: a)
+                        guard !words.isEmpty else { throw GlideError("'text' must be the words to select") }
+                        let caret = a["caret"] as? String ?? ""
+                        guard ["", "before", "after"].contains(caret) else { throw GlideError("'caret' must be before or after") }
+                        return Step(move: .select(target, Phrase(text: words, prefix: a["prefix"] as? String ?? "", suffix: a["suffix"] as? String ?? "", caret: caret)), expect: expect)
                     default: throw GlideError("'\(verb)' does not take an id or name; give x and y")
                     }
                 }
-                if elements, verb == "press" || verb == "focus" { throw GlideError("'\(verb)' needs an id, or a name") }
-                return Step(move: .action(try action(a)), expect: expect)
+                if elements, ["press", "focus", "select"].contains(verb) { throw GlideError("'\(verb)' needs an id, or a name") }
+                return Step(move: .action(try action(a)), expect: expect, byKeys: byKeys)
             }
             if hold.on {
                 try await hold.wait()
                 throw GlideError("nothing was done: the user was using the Mac and has just handed it back. The screen may have changed. Call look first.")
             }
             var failure: String?
+            var notes: [String] = []
             do {
                 try await gate.acting {
                     for (i, step) in steps.enumerated() {
                         if hold.on { throw GlideError("steps 1-\(i) ran, then the user started using the Mac, so the rest did not run. Call look: it returns when they hand the Mac back.") }
                         if lock.withLock({ confirming }) { throw GlideError("waiting for the user to answer a confirmation; no actions until then") }
                         do {
-                            let (moves, label) = try await actions(for: step.move)
-                            for (j, action) in moves.enumerated() {
-                                if j > 0 { try await Task.sleep(nanoseconds: 120_000_000) }
-                                // Before the gate, which reads the control under a click.
-                                if let why = await desktop.refusal(for: action) { throw GlideError(why) }
-                                if try await gate.check(action, label: label, ask: ask) != nil { planner.riskTaken() }
-                                try await desktop.perform(action)
+                            let doubt = ActionOption.Doubt()
+                            let note = try await ActionOption.$doubt.withValue(doubt) { try await carryOut(step, isFirst: i == 0) }
+                            if let note { notes.append("Step \(i + 1): \(note)") }
+                            if doubt.raised {
+                                notes.append("Step \(i + 1): the app did not confirm this press. Check on the screen that it worked before you call it done or press again.")
                             }
                         } catch let e as GlideError {
                             throw GlideError("steps 1-\(i) ran, step \(i + 1) failed: \(e.message)")
@@ -378,20 +540,40 @@ final class Tools {
                 failure = e.message
             }
             await desktop.settle()
-            // A frame taken now would make the user's own app the one Glide types into.
-            try await hold.wait()
-            let context = await desktop.context()
-            let frame = try await desktop.frame()
-            guard let table = elements ? await desktop.elements() : nil else {
-                if let failure { throw GlideError(failure) }
-                if let quiet = unchanged(frame) {
-                    return [Self.text(context + "\n" + quiet)]
-                }
-                return [Self.text(context), Self.image(frame)]
+            let context: String, frame: Data
+            do {
+                // A frame taken now would make the user's own app the one Glide types into.
+                try await hold.wait()
+                context = await desktop.context()
+                frame = try await desktop.frame()
+            } catch let e as CancellationError {
+                throw e
+            } catch {
+                // Without this the model would take the steps for not done, and send or delete once more.
+                throw GlideError("\(failure ?? "All \(steps.count) steps ran"), but the screen could not be read: \(error.localizedDescription) Do not repeat them; call look first.")
             }
+            let (lastFrame, lastTable) = lock.withLock { (aimed, seen?.table) }
+            let table = elements ? await desktop.elements() : nil
+            if failure == nil {
+                let still = lastFrame.map { !Self.pixelsMoved(from: $0, to: frame) } ?? false
+                    && table.map { lastTable?.changes(to: $0.listed).isEmpty ?? false } ?? true
+                if let times = lock.withLock({ repeats.note(steps.compactMap(\.signature).joined(separator: ", "), still: still) }) {
+                    notes.append("This has been tried \(times) times with no visible effect. Choose another way, or ask the user.")
+                }
+            }
+            let extra = notes.isEmpty ? [] : [Self.text(notes.joined(separator: "\n"))]
+            guard let table else {
+                if let failure { throw GlideError(failure) }
+                lock.withLock { aimed = frame }
+                if let quiet = unchanged(frame) {
+                    return [Self.text(context + "\n" + quiet)] + extra
+                }
+                return [Self.text(context), Self.image(frame)] + extra
+            }
+            lock.withLock { aimed = frame }
             let content = await result(context: context, frame: frame, table: table, forceFrame: failure != nil)
-            guard let failure else { return content }
-            throw FailedWithScreen(content: [Self.text(failure)] + content)
+            guard let failure else { return content + extra }
+            throw FailedWithScreen(content: [Self.text(failure)] + content + extra)
         case "look":
             lock.withLock { shown = nil }
             try await hold.wait()
@@ -403,31 +585,58 @@ final class Tools {
             return [Self.text(shot.note), Self.image(shot.frame)]
         case "zoom":
             try await hold.wait()
-            return [Self.image(try await desktop.zoom(x: try num("x", in: args), y: try num("y", in: args),
-                                                      width: try num("width", in: args), height: try num("height", in: args)))]
+            let asked = CGRect(x: try num("x", in: args), y: try num("y", in: args), width: try num("width", in: args), height: try num("height", in: args))
+            let picture = try await desktop.zoom(x: asked.minX, y: asked.minY, width: asked.width, height: asked.height)
+            // The picture holds only the part of the region that is on the screen.
+            let region = (try? await frameSize()).map { asked.intersection(CGRect(origin: .zero, size: $0)) }
+            lock.withLock { zoomed = region.flatMap { r in r.isEmpty ? nil : Self.pixelSize(picture).map { (r, $0) } } }
+            return [Self.image(picture)]
         case "system":
             let action = try NativeAction.fromTool(args)
             guard let native else { throw GlideError("the system tool is not available here; use the screen") }
             if lock.withLock({ confirming }) { throw GlideError("waiting for the user to answer a confirmation; no actions until then") }
             try await hold.wait()
-            if case let .open(target) = action { try await gate.check(.open(target, app: nil), ask: ask) }
-            let result = await gate.acting { await NativeExecutor(system: native).run(action) }
+            var approved = false
+            if case let .open(target) = action {
+                let open = Action.open(target, app: nil)
+                try await gate.check(open, ask: ask)
+                approved = approvedToRun(open)
+            }
+            let result = await ActionOption.$programApproved.withValue(approved) {
+                await gate.acting { await NativeExecutor(system: native).run(action) }
+            }
             guard result.ok else { throw GlideError(result.text + " Do it on the screen instead.") }
             return [Self.text(result.text)]
         case "show":
             await presenter.show(try str("text", in: args))
             return [Self.text("Shown.")]
+        case "point" where args["wait"] as? Bool == true:
+            return try await guide(CGRect(x: try num("x", in: args), y: try num("y", in: args), width: try num("width", in: args), height: try num("height", in: args)),
+                                   label: args["label"] as? String ?? "")
+        case "handoff":
+            let what = try str("what", in: args).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !what.isEmpty else { throw GlideError("'what' must say what the user has to do") }
+            guard presenter.canHandOver else { throw GlideError("the hand-over card is not available here; end your turn and tell the user what to do") }
+            if lock.withLock({ confirming }) { throw GlideError("waiting for the user to answer a confirmation; no actions until then") }
+            let answer = await waitingForUser { await presenter.handOver(ConfirmText.clean(String(what.prefix(200))), seconds: Self.handOverWait) }
+            try Task.checkCancellation()
+            Routines.shared.spoil()
+            switch answer {
+            case .stopped: return [Self.text("The user stopped here. Do nothing more and end your turn.")]
+            case .noAnswer: return [Self.text("The user has not finished. End your turn now with one short line saying what is left for them to do.")]
+            case .done: return try await fresh("The user says it is done. Check that on the screen.")
+            }
         case "point":
             await presenter.highlight(x: try num("x", in: args), y: try num("y", in: args), width: try num("width", in: args),
                                       height: try num("height", in: args), label: args["label"] as? String ?? "")
             return [Self.text("Highlighted.")]
         case "confirm":
             let summary = try str("summary", in: args)
-            var ok = gate.approvesItself(summary)
-            if !ok { ok = await ask(summary) }
+            let answer = gate.approvesItself(summary) ? .yes : await ask(summary)
             try Task.checkCancellation()
-            if ok { gate.userApproved(summary) }
-            return [Self.text(ok ? "Approved. Go ahead with exactly that step." : "The user declined. Do not do it. Leave things as they are and say what is left.")]
+            guard answer == .yes else { return [Self.text(answer.refusal)] }
+            gate.userApproved(summary)
+            return [Self.text("Approved. Go ahead with exactly that step.")]
         case "save_task":
             let task = try SavedTask.proposed(args)
             // Refused before asking: a yes must not be followed by "not saved".
@@ -435,13 +644,16 @@ final class Tools {
             let card = task.card("Save this task as “\(task.name)”? Nothing runs now.")
             // A yes must cover only what the card can show.
             guard card.count <= SavedTask.cardLimit else { throw GlideError("This draft is too long to check on a card. Make it shorter, or ask the user to add it in Settings.") }
-            let ok = await present(card)
+            let answer = await present(card)
             try Task.checkCancellation()
-            guard ok else { return [Self.text("The user declined. The task was not saved.")] }
+            guard answer == .yes else { return [Self.text("The task was not saved. " + answer.refusal)] }
             if let problem = await MainActor.run(body: { tasks.save(name: task.name, steps: task.steps) }) { throw GlideError(problem) }
+            // A replay of the request's screen steps would leave this out.
+            Routines.shared.spoil()
             return [Self.text("Saved. The user can say \"run \(task.name)\", pick it from the menu bar, or change it in Settings.")]
         case "remember":
             playbook.add(try str("note", in: args))
+            Routines.shared.spoil()
             return [Self.text("Remembered.")]
         case "plan_set":
             guard let steps = args["steps"] as? [String] else { throw GlideError("'steps' must be an array of strings") }
@@ -461,6 +673,164 @@ final class Tools {
         }
     }
 
+    /// Marks a control and waits for the user to click it themselves.
+    private func guide(_ box: CGRect, label: String) async throws -> [[String: Any]] {
+        if lock.withLock({ confirming }) { throw GlideError("waiting for the user to answer a confirmation; no actions until then") }
+        guard let screen = desktop.frameBounds(), !screen.isEmpty else { throw GlideError("waiting for a click is not possible here; point without wait") }
+        if let why = await desktop.refusal(for: .move(x: box.midX, y: box.midY)) { throw GlideError(why) }
+        let k = screen.width / (try await frameSize()).width
+        let target = CGRect(x: screen.minX + box.minX * k, y: screen.minY + box.minY * k, width: box.width * k, height: box.height * k)
+        await presenter.highlight(x: box.minX, y: box.minY, width: box.width, height: box.height, label: label, seconds: Self.clickWait)
+        let end = await waitingForUser { await watchClick(target) }
+        await presenter.clearHighlight()
+        try Task.checkCancellation()
+        Routines.shared.spoil()
+        switch end {
+        case .cancelled: throw CancellationError()
+        case .clicked: return try await fresh("The user clicked it.")
+        case .moved: return try await fresh("The user went to another app or window before clicking it.")
+        case .timedOut: return [Self.text("The user did not click it within \(Int(Self.clickWait)) seconds. End your turn and tell them in one short sentence what to click.")]
+        }
+    }
+
+    /// The screen once it settles, after something the user did themselves.
+    private func fresh(_ what: String) async throws -> [[String: Any]] {
+        await desktop.settle()
+        try await hold.wait()
+        lock.withLock { shown = nil }
+        let shot = try await screen()
+        return [Self.text(what + "\n" + shot.note), Self.image(shot.frame)]
+    }
+
+    // MARK: Steps
+
+    /// Runs one step of an `act`, and returns what the model should hear about it besides the screen.
+    private func carryOut(_ step: Step, isFirst: Bool) async throws -> String? {
+        switch step.move {
+        case .menu(let path):
+            try await desktop.menu(path) { titles, spot in
+                if try await gate.check(spot, label: Self.riskiest(titles), ask: ask) != nil { planner.riskTaken() }
+            }
+            return nil
+        case let .select(target, phrase):
+            try await select(phrase, in: target)
+            return nil
+        case let .until(condition, seconds):
+            if let miss = try await stillUnmet(condition, after: seconds) { throw GlideError("after \(Int(seconds)) seconds \(miss)") }
+            return nil
+        case .action, .element:
+            break
+        }
+        let (moves, label, field) = try await actions(for: step.move)
+        for (j, action) in moves.enumerated() {
+            if j > 0 { try await Task.sleep(nanoseconds: 120_000_000) }
+            if j == 1, let field, await !desktop.focusLanded(x: field.center.x, y: field.center.y) {
+                throw GlideError("the field did not take the keyboard, so nothing was typed. Click it another way, or look again.")
+            }
+            // Before the gate, which reads the control under a click.
+            if let why = await desktop.refusal(for: action) { throw GlideError(why) }
+            // Later steps follow changes the model itself has made.
+            if isFirst, case .action = step.move { try await requireSameScreen(under: action) }
+            // The gate judges a paste by the clipboard, which may still hold text Glide has just pasted.
+            if case .key(let combo, _) = action, TypedRules.isPaste(combo: combo) { await Clipboard.settled() }
+            if try await gate.check(action, label: label, ask: ask) != nil { planner.riskTaken() }
+            try await ActionOption.$byKeys.withValue(step.byKeys) {
+                try await ActionOption.$programApproved.withValue(approvedToRun(action)) {
+                    try await desktop.perform(action)
+                }
+            }
+        }
+        guard let field, case .type(let text)? = moves.last else { return nil }
+        return try await readBack(text, in: field)
+    }
+
+    /// The title that decides what the safety gate asks: the command's own, or a menu on the way to it that is riskier.
+    /// Moving to the Trash is deleting, whatever words the menu has for it.
+    static func riskiest(_ titles: [String]) -> String {
+        let command = titles.last ?? ""
+        let click = Action.click(x: 0, y: 0, button: "left", count: 1, modifiers: [])
+        if let risky = titles.reversed().first(where: { RiskRules.risk(of: click, on: ActionTarget(role: "AXButton", names: [$0])) != nil }) { return risky }
+        let toTrash = command.range(of: #"\b(to|in)\b.*\b(trash|bin)\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+        return toTrash ? "Delete: \(command)" : command
+    }
+
+    private func select(_ phrase: Phrase, in target: Target) async throws {
+        let e = try await locate(target)
+        guard Self.textEntry.contains(e.role), e.role != "password field" else { throw GlideError("#\(e.id) is a \(e.role); text can only be selected in a text field") }
+        if let why = await desktop.refusal(for: .click(x: e.center.x, y: e.center.y, button: "left", count: 1, modifiers: [])) { throw GlideError(why) }
+        guard let value = await desktop.fieldValue(of: e.id) else { throw GlideError("the text of #\(e.id) cannot be read; drag over the words instead") }
+        guard value.utf16.count <= 200_000 else { throw GlideError("the text of #\(e.id) is too long to select in; drag over the words instead") }
+        var range = try TextFind.range(of: phrase.text, in: value, prefix: phrase.prefix, suffix: phrase.suffix)
+        if phrase.caret == "before" { range.length = 0 }
+        if phrase.caret == "after" { range = NSRange(location: range.upperBound, length: 0) }
+        try await desktop.select(range, in: e.id)
+    }
+
+    /// Nil once `condition` holds; otherwise what is still missing after `seconds`.
+    private func stillUnmet(_ condition: Expectation, after seconds: Double) async throws -> String? {
+        let deadline = Date().addingTimeInterval(seconds)
+        while true {
+            try Task.checkCancellation()
+            if hold.on { throw GlideError("the user started using the Mac while Glide waited. Call look: it returns when they hand the Mac back.") }
+            guard let miss = await missing(condition) else { return nil }
+            if Date() >= deadline { return miss }
+            try await Task.sleep(nanoseconds: 250_000_000)
+        }
+    }
+
+    /// Whether the field holds what was typed into it. Throws when it clearly holds something else, so that nothing
+    /// is sent or saved on top of that.
+    private func readBack(_ text: String, in field: UIElement) async throws -> String? {
+        // A terminal's text area is its whole screen.
+        guard field.role != "password field", !TypedRules.runsCode(Self.front(in: await desktop.context()).app) else { return nil }
+        let deadline = Date().addingTimeInterval(0.6)
+        while true {
+            guard let value = await desktop.fieldValue(of: field.id) else { return "typed, but the field could not be read back" }
+            if Self.holds(value, text) { return "typed, confirmed" }
+            if Date() >= deadline {
+                // Some fields never report their text.
+                guard value.contains(where: { !$0.isWhitespace }) else { return "typed, but the field could not be read back" }
+                throw GlideError("after typing, the field holds \"\(ElementTable.clean(value, limit: 80))\", which is not what was typed. Correct it before going on.")
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+    }
+
+    /// Fields add spaces, dashes and capitals of their own, so only letters and numbers have to match.
+    static func holds(_ value: String, _ text: String) -> Bool {
+        func plain(_ s: String) -> String { String(s.lowercased().filter { $0.isLetter || $0.isNumber }) }
+        let wanted = plain(text)
+        guard wanted.isEmpty else { return plain(value).contains(wanted) }
+        return value.filter { !$0.isWhitespace }.contains(text.filter { !$0.isWhitespace })
+    }
+
+    /// Refuses a click or drag by position when something else has come up at that spot since the model chose it.
+    /// Twice at most, so a spot that keeps moving can still be clicked.
+    private func requireSameScreen(under action: Action) async throws {
+        let points: [CGPoint]
+        switch action {
+        case let .click(x, y, _, _, _): points = [CGPoint(x: x, y: y)]
+        case let .drag(x, y, toX, toY): points = [CGPoint(x: x, y: y), CGPoint(x: toX, y: toY)]
+        default: return
+        }
+        guard let before = lock.withLock({ aimed }), let now = try? await desktop.capture(), now != before,
+              let old = try? Raster(jpeg: before), let new = try? Raster(jpeg: now),
+              let spot = points.first(where: { new.changedShare(from: old, around: $0) > 0.25 })
+        else {
+            lock.withLock { changedSpot = nil }
+            return
+        }
+        let refused = lock.withLock { () -> Bool in
+            let times = changedSpot.map { hypot($0.point.x - spot.x, $0.point.y - spot.y) < 8 ? $0.times : 0 } ?? 0
+            changedSpot = times < 2 ? (spot, times + 1) : nil
+            return times < 2
+        }
+        if refused {
+            throw GlideError("the screen changed under \(Int(spot.x)),\(Int(spot.y)) since you last saw it, so nothing was done there. "
+                + (elementControl() ? "Use the frame returned now." : "Call look first."))
+        }
+    }
+
     // MARK: Element control
 
     private enum Target {
@@ -476,6 +846,17 @@ final class Tools {
     private enum Move {
         case action(Action)
         case element(Aim, Target)
+        case select(Target, Phrase)
+        case menu([String])
+        case until(Expectation, seconds: Double)
+    }
+
+    private struct Phrase {
+        let text: String
+        let prefix: String
+        let suffix: String
+        /// "before" or "after" to put the cursor there; empty to select.
+        let caret: String
     }
 
     private struct Expectation {
@@ -489,11 +870,27 @@ final class Tools {
     private struct Step {
         let move: Move
         let expect: Expectation?
+        var byKeys = false
+
+        /// What the step does, for telling when it is done over and over. Nil for steps that are fine to repeat.
+        var signature: String? {
+            switch move {
+            case let .action(.click(x, y, button, count, _)): return "\(button) \(count) \(Int((x / 10).rounded())),\(Int((y / 10).rounded()))"
+            case let .action(.key(combo, times)): return "\(combo.lowercased()) \(times)"
+            case let .action(.type(text)), let .element(.type(text), _): return "type \(text)"
+            case let .element(_, .id(id)): return "press \(id)"
+            case let .element(_, .named(role, name)): return "press \(role ?? "") \(name)"
+            case .menu(let path): return "menu \(path)"
+            default: return nil
+            }
+        }
     }
 
     /// Long enough for a page or menu brought up by the previous step, short enough that a wrong name fails fast.
     private static let findWait: TimeInterval = 2
     private static let expectWait: TimeInterval = 1.5
+    /// How long either waits while the screen is still changing, as when a page loads over a slow connection.
+    private static let slowWait: TimeInterval = 6
     /// OCR boxes shift by a few pixels between reads of the same screen.
     private static let textTolerance: CGFloat = 8
     private static let textEntry: Set<String> = ["text field", "text area", "search field", "combo box", "password field"]
@@ -513,11 +910,11 @@ final class Tools {
         return .named(role: d["role"] as? String, name: name)
     }
 
-    private static func expectation(_ raw: Any?) throws -> Expectation? {
+    private static func expectation(_ raw: Any?, named label: String = "expect") throws -> Expectation? {
         guard let raw else { return nil }
         let keys: Set<String> = ["title_has", "app", "exists", "gone", "value"]
         guard let d = raw as? [String: Any], !d.isEmpty, Set(d.keys).isSubset(of: keys) else {
-            throw GlideError("'expect' must be an object with any of: \(keys.sorted().joined(separator: ", "))")
+            throw GlideError("'\(label)' must be an object with any of: \(keys.sorted().joined(separator: ", "))")
         }
         var e = Expectation()
         for (key, path) in [("title_has", \Expectation.titleHas), ("app", \Expectation.app)] where d[key] != nil {
@@ -541,11 +938,29 @@ final class Tools {
         return e
     }
 
-    /// The actions for one step, and the element's name for the safety gate to read as a button label.
-    private func actions(for move: Move) async throws -> (actions: [Action], label: String?) {
+    /// True once the gate has let `action` through and it opens something the gate knew to be a program.
+    /// Anything else that turns out to be one is still refused where it is opened.
+    private func approvedToRun(_ action: Action) -> Bool {
+        guard case let .open(target, _) = action else { return false }
+        return gate.asksNothing || WebAddress.runsProgram(target)
+    }
+
+    /// What the model was shown at a point, for a click there that Accessibility may say nothing about.
+    private func listedName(x: Double, y: Double) -> String? {
+        guard let seen = lock.withLock({ seen }) else { return nil }
+        let here = (seen.table.elements + seen.text).filter {
+            $0.rect.contains(CGPoint(x: x, y: y)) && !$0.name.isEmpty && !Self.textEntry.contains($0.role)
+        }
+        return here.min { $0.rect.width * $0.rect.height < $1.rect.width * $1.rect.height }?.name
+    }
+
+    /// The actions for one step, the element's name for the safety gate to read as a button label, and the field the
+    /// step types into.
+    private func actions(for move: Move) async throws -> (actions: [Action], label: String?, field: UIElement?) {
         guard case let .element(aim, target) = move else {
-            if case let .action(action) = move { return ([action], nil) }
-            return ([], nil)
+            guard case let .action(action) = move else { return ([], nil, nil) }
+            if case let .click(x, y, _, _, _) = action { return ([action], listedName(x: x, y: y), nil) }
+            return ([action], nil, nil)
         }
         let e = try await locate(target)
         guard e.enabled else { throw GlideError("#\(e.id) \(e.role) \"\(ElementTable.clean(e.name, limit: 60))\" is disabled") }
@@ -553,16 +968,20 @@ final class Tools {
         // A field's name is its placeholder ("Send a message"), not something a click on it does.
         let label = Self.textEntry.contains(e.role) ? nil : e.name
         switch aim {
-        case .press: return ([click], label)
+        case .press: return ([click], label, nil)
         case .focus:
             guard Self.textEntry.contains(e.role) else { throw GlideError("#\(e.id) is a \(e.role); focus only clicks text fields, use press") }
-            return ([click], label)
+            return ([click], label, nil)
         case .type(let text):
             if e.role == "password field", !gate.asksNothing { throw GlideError(TypedRules.passwordRefusal) }
             // A click lands the caret mid-text: a one-line field is replaced, a text area is added to at its end.
-            guard Self.textEntry.contains(e.role) else { return ([click, .type(text)], label) }
+            guard Self.textEntry.contains(e.role) else { return ([click, .type(text)], label, nil) }
+            if text.isEmpty {
+                guard e.role != "text area" else { throw GlideError("an empty text would clear the whole of #\(e.id). Select what should go, then press delete.") }
+                return ([click, .key("cmd+a", times: 1), .key("delete", times: 1)], label, e)
+            }
             let caret = e.role == "text area" ? "cmd+down" : "cmd+a"
-            return ([click, .key(caret, times: 1), .type(text)], label)
+            return ([click, .key(caret, times: 1), .type(text)], label, e)
         }
     }
 
@@ -589,8 +1008,9 @@ final class Tools {
     }
 
     private func find(role: String?, name: String) async throws -> UIElement {
-        let deadline = Date().addingTimeInterval(Self.findWait)
+        let began = Date()
         var thin = false
+        var lastFrame: Data?
         while true {
             guard let table = await desktop.elements() else { throw GlideError("elements cannot be found by name here; use x and y") }
             thin = table.isThin
@@ -603,16 +1023,27 @@ final class Tools {
                 if let reason = await desktop.blocker(of: e.id, listed: e) { throw GlideError("\"\(name)\" was not used because \(reason)") }
                 return e
             }
-            if Date() >= deadline { break }
+            guard await worthWaiting(since: began, atLeast: Self.findWait, last: &lastFrame) else { break }
             try await Task.sleep(nanoseconds: 250_000_000)
         }
         if thin, role == nil || role == "text", let e = await readOnScreen(name) { return e }
-        throw GlideError("nothing named \"\(name)\"\(role.map { " (\($0))" } ?? "") was on screen within \(Int(Self.findWait)) seconds")
+        throw GlideError("nothing named \"\(name)\"\(role.map { " (\($0))" } ?? "") was on screen within \(Int(Date().timeIntervalSince(began))) seconds")
+    }
+
+    /// False once `atLeast` seconds have passed and the screen has stopped changing, or `slowWait` has.
+    /// `last`: the picture of the check before, kept by the caller.
+    private func worthWaiting(since began: Date, atLeast: TimeInterval, last: inout Data?) async -> Bool {
+        let waited = Date().timeIntervalSince(began)
+        if waited < atLeast { return true }
+        guard waited < Self.slowWait, let now = try? await desktop.capture() else { return false }
+        defer { last = now }
+        guard let before = last else { return true }
+        return before != now && Self.pixelsMoved(from: before, to: now)
     }
 
     /// One line of screen text matching `name`, read from the current frame; nil when none or several match.
     private func readOnScreen(_ name: String) async -> UIElement? {
-        guard let frame = try? await desktop.frame() else { return nil }
+        guard let frame = try? await desktop.capture() else { return nil }
         let lines = await ScreenText.elements(in: frame, firstID: 0)
         let exact = lines.filter { $0.name.caseInsensitiveCompare(name) == .orderedSame }
         let found = exact.isEmpty ? lines.filter { $0.name.localizedCaseInsensitiveContains(name) } : exact
@@ -621,7 +1052,7 @@ final class Tools {
 
     /// Screen text has no Accessibility handle to re-read, so the frame is read again and the same words must be in the same place.
     private func stillReadable(_ e: UIElement) async throws {
-        let now = await ScreenText.elements(in: try await desktop.frame(), firstID: 0)
+        let now = await ScreenText.elements(in: try await desktop.capture(), firstID: 0)
         let there = now.contains {
             $0.name == e.name && abs($0.rect.midX - e.rect.midX) <= Self.textTolerance && abs($0.rect.midY - e.rect.midY) <= Self.textTolerance
         }
@@ -631,10 +1062,11 @@ final class Tools {
     /// Nil once `e` holds, checked after the screen settles and again for a short while; otherwise what is there instead.
     private func unmet(_ e: Expectation) async -> String? {
         await desktop.settle()
-        let deadline = Date().addingTimeInterval(Self.expectWait)
+        let began = Date()
+        var lastFrame: Data?
         while true {
             guard let miss = await missing(e) else { return nil }
-            if Date() >= deadline || Task.isCancelled { return miss }
+            guard !Task.isCancelled, !hold.on, await worthWaiting(since: began, atLeast: Self.expectWait, last: &lastFrame) else { return miss }
             try? await Task.sleep(nanoseconds: 250_000_000)
         }
     }
@@ -652,13 +1084,18 @@ final class Tools {
         if let (role, name) = e.exists, table.find(role: role, name: name).isEmpty {
             return "no \(role ?? "element") named \"\(name)\" is on screen"
         }
-        if let id = e.gone, let still = table.element(id: id) {
-            return "\(still.line) is still there"
+        if let id = e.gone {
+            if let same = still(id, in: table) { return "\(same.line) is still there" }
+            // A list that was cut short may have missed it, so it is read again by its own handle.
+            if table.truncated, let shown = lock.withLock({ seen })?.table, shown.app == table.app, let was = shown.element(id: id),
+               await desktop.blocker(of: id, listed: was) == nil {
+                return "\(was.line) is still there"
+            }
         }
         if let (target, equals) = e.value {
             let element: UIElement?
             switch target {
-            case .id(let id): element = table.element(id: id)
+            case .id(let id): element = still(id, in: table)
             case let .named(role, name): element = table.find(role: role, name: name).first
             }
             guard let element else { return "the element whose value was expected is not on screen" }
@@ -666,6 +1103,13 @@ final class Tools {
             if value != equals { return "\(element.role) \"\(ElementTable.clean(element.name, limit: 60))\" holds \"\(ElementTable.clean(value, limit: 60))\", not \"\(equals)\"" }
         }
         return nil
+    }
+
+    /// The element the model knows as `id`, if `table` still has it. Ids start again from 1 in another app.
+    private func still(_ id: Int, in table: ElementTable) -> UIElement? {
+        guard let now = table.element(id: id) else { return nil }
+        guard let shown = lock.withLock({ seen })?.table, let was = shown.element(id: id) else { return now }
+        return shown.app == table.app && was.role == now.role && was.name == now.name ? now : nil
     }
 
     /// The app and window title from the note `Desktop.context()` writes.
@@ -683,14 +1127,16 @@ final class Tools {
     func screen(normalized: Bool = false) async throws -> (frame: Data, note: String, lines: Int) {
         let context = await desktop.context()
         let frame = try await desktop.frame()
+        lock.withLock { aimed = frame }
         guard elementControl(), let table = await desktop.elements() else {
             lock.withLock { seen = nil }
             return (frame, context, 0)
         }
         let (list, read) = await listing(table, frame: frame)
-        lock.withLock { seen = (table, read, context, frame) }
+        let shown = table.listed
+        lock.withLock { seen = (shown, read, context, frame) }
         let note = context + "\n" + list
-        return (frame, normalized ? Self.normalized(note, to: try await frameSize()) : note, table.elements.count + read.count)
+        return (frame, normalized ? Self.normalized(note, to: try await frameSize()) : note, shown.elements.count + read.count)
     }
 
     /// The whole list, plus OCR text lines when it is too thin to act from.
@@ -705,7 +1151,8 @@ final class Tools {
     /// After `act`: the list's changes alone when they say enough, otherwise the frame and the whole list.
     /// The frame goes when the app or window changed, the list is thin or changed a lot, a step failed, or
     /// nothing readable changed while the pixels did (a canvas, a video, a picture).
-    private func result(context: String, frame: Data, table: ElementTable, forceFrame: Bool) async -> [[String: Any]] {
+    private func result(context: String, frame: Data, table whole: ElementTable, forceFrame: Bool) async -> [[String: Any]] {
+        let table = whole.listed
         let before = lock.withLock { seen }
         let quiet = unchanged(frame)
         let changes = before.flatMap { $0.table.app == table.app && $0.context == context ? $0.table.changes(to: table) : nil }
@@ -725,7 +1172,7 @@ final class Tools {
             let body = lines.isEmpty ? "Nothing readable changed in the element list." : "Element list changes since the last result:\n" + lines.joined(separator: "\n")
             return [Self.text(context + "\n" + body)]
         }
-        let (list, read) = await listing(table, frame: frame)
+        let (list, read) = await listing(whole, frame: frame)
         lock.withLock { seen = (table, read, context, frame) }
         ActionLog.shared.sent(frames: 0, tableLines: table.elements.count + read.count)
         return [Self.text(context + "\n" + list), Self.image(frame)]

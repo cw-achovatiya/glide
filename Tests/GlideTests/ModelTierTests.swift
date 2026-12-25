@@ -52,7 +52,8 @@ struct ModelTierTests {
 
     @Test(arguments: [
         ("I couldn't find a Save button on this page.", true), ("I can’t see that window.", true),
-        ("I was unable to open it.", true), ("Done.", false), ("Opened Gmail.", false), ("Which one, the tab or the agent?", false),
+        ("I was unable to open it.", true), ("Unable to open it.", true), ("Sorry, I couldn't do that. The page is blank.", true),
+        ("Sam is unable to attend Friday.", false), ("Replied to 3 mails. I couldn't find any others.", false), ("Done.", false), ("Opened Gmail.", false), ("Which one, the tab or the agent?", false),
     ])
     func aReplyThatGaveUpIsNoticed(reply: String, gaveUp: Bool) {
         #expect(ModelTier.gaveUp(reply) == gaveUp)

@@ -4,9 +4,10 @@ import ApplicationServices
 /// Glide's own pointer: an overlay that shows where Glide is working. It is only drawing and never takes input.
 @MainActor
 final class GlidePointer {
-    private static let size = NSSize(width: 300, height: 120)
+    /// Room for the chip on either side of the tip.
+    private static let size = NSSize(width: 600, height: 120)
     /// Where the arrow's tip sits inside the window, measured from its bottom-left corner.
-    private static let tip = NSPoint(x: 48, y: 72)
+    private static let tip = NSPoint(x: 300, y: 72)
 
     private var window: NSPanel?
     private let arrow = CALayer()
@@ -28,6 +29,24 @@ final class GlidePointer {
             w.animator().setFrame(NSRect(origin: origin, size: Self.size), display: true)
         }, completionHandler: nil)
         try? await Task.sleep(nanoseconds: UInt64(duration * 1e9))
+        placeChip(width: chip.frame.width, windowAt: origin)
+    }
+
+    /// Where the chip goes, relative to the tip: right of and below it, or the other side where `screen` ends.
+    static func chipOffset(width: CGFloat, tip: NSPoint, screen: NSRect?) -> CGPoint {
+        guard let screen else { return CGPoint(x: 9, y: -37) }
+        return CGPoint(x: tip.x + 9 + width > screen.maxX ? -9 - width : 9, y: tip.y - 37 < screen.minY ? 8 : -37)
+    }
+
+    private func placeChip(width: CGFloat, windowAt origin: NSPoint) {
+        guard width > 0 else { return }
+        let tip = NSPoint(x: origin.x + Self.tip.x, y: origin.y + Self.tip.y)
+        let screen = NSScreen.screens.first { $0.frame.contains(tip) } ?? window?.screen
+        let offset = Self.chipOffset(width: width, tip: tip, screen: screen?.frame)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        chip.frame = CGRect(x: Self.tip.x + offset.x, y: Self.tip.y + offset.y, width: width, height: 24)
+        CATransaction.commit()
     }
 
     func ripple() {
@@ -73,7 +92,7 @@ final class GlidePointer {
         // Sharp on the screen the pointer is on, Retina or not.
         label.contentsScale = window?.screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
         label.string = NSAttributedString(string: short, attributes: [.font: font, .foregroundColor: NSColor.white])
-        chip.frame = CGRect(x: Self.tip.x + 9, y: Self.tip.y - 37, width: width, height: 24)
+        placeChip(width: width, windowAt: window?.frame.origin ?? .zero)
         label.frame = CGRect(x: 10, y: 4, width: width - 20, height: 15)
         CATransaction.commit()
     }
@@ -182,8 +201,83 @@ final class GlidePointer {
     /// Theme colours for the arrow and the chip.
     static func recolor(arrow: CALayer, chip: CALayer) {
         (arrow.sublayers?.first as? CAGradientLayer)?.colors = [light.cgColor, deep.cgColor]
+        // Graphite's tip is almost white, so on a white page a white outline would hide where it points.
+        (arrow.sublayers?.last as? CAShapeLayer)?.strokeColor = (Theme.current.accent == nil ? NSColor(white: 0.15, alpha: 1) : .white).cgColor
         arrow.shadowColor = deep.cgColor
         chip.backgroundColor = (deep.blended(withFraction: 0.3, of: .black) ?? deep).withAlphaComponent(0.94).cgColor
+    }
+}
+
+/// Waits for the user to click one spot themselves, while Glide shows them where it is.
+@MainActor
+final class ClickWatch {
+    enum End { case clicked, moved, timedOut, cancelled }
+
+    /// How far outside the marked box a click still counts.
+    nonisolated static let slack: CGFloat = 8
+
+    private var done: CheckedContinuation<End, Never>?
+    private var monitor: Any?
+    private var observers: [(center: NotificationCenter, token: NSObjectProtocol)] = []
+    private var timer: Timer?
+    private var target = CGRect.null
+    private let apps: NotificationCenter
+    private let system: NotificationCenter
+
+    init(apps: NotificationCenter = NSWorkspace.shared.notificationCenter, system: NotificationCenter = DistributedNotificationCenter.default()) {
+        self.apps = apps
+        self.system = system
+    }
+
+    var isWatching: Bool { done != nil || monitor != nil || timer != nil || !observers.isEmpty }
+
+    /// `target` is in global points (top-left origin). Ends on a click there, another app, a locked screen, the time or a stop.
+    func wait(for target: CGRect, seconds: Double) async -> End {
+        self.target = target
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { c in
+                done = c
+                begin(seconds)
+            }
+        } onCancel: {
+            Task { @MainActor in self.finish(.cancelled) }
+        }
+    }
+
+    private func begin(_ seconds: Double) {
+        monitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+            guard let point = event.cgEvent?.location else { return }
+            MainActor.assumeIsolated { self?.clicked(at: point) }
+        }
+        // The click itself can bring its app forward, so it gets a moment to be seen first.
+        observe(apps, NSWorkspace.didActivateApplicationNotification, after: 0.3)
+        observe(apps, NSWorkspace.sessionDidResignActiveNotification, after: 0)
+        observe(system, Notification.Name("com.apple.screenIsLocked"), after: 0)
+        timer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.finish(.timedOut) }
+        }
+    }
+
+    private func observe(_ center: NotificationCenter, _ name: Notification.Name, after delay: Double) {
+        observers.append((center, center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated { self?.finish(.moved) } }
+        }))
+    }
+
+    func clicked(at point: CGPoint) {
+        if target.insetBy(dx: -Self.slack, dy: -Self.slack).contains(point) { finish(.clicked) }
+    }
+
+    /// The first end counts; everything that was watching stops with it.
+    func finish(_ end: End) {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+        observers.forEach { $0.center.removeObserver($0.token) }
+        observers = []
+        timer?.invalidate()
+        timer = nil
+        done?.resume(returning: end)
+        done = nil
     }
 }
 
@@ -207,9 +301,7 @@ enum SilentPress {
                (actions as? [String])?.contains(kAXPressAction) == true {
                 // A real click brings its app forward, so this does too.
                 AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-                let result = AXUIElementPerformAction(e, kAXPressAction as CFString)
-                // cannotComplete is a timeout: the press was delivered and the app is busy with it.
-                return result == .success || result == .cannotComplete
+                return took(AXUIElementPerformAction(e, kAXPressAction as CFString))
             }
             var parent: CFTypeRef?
             guard AXUIElementCopyAttributeValue(e, kAXParentAttribute as CFString, &parent) == .success,
@@ -218,6 +310,19 @@ enum SilentPress {
             element = (p as! AXUIElement)
         }
         return false
+    }
+
+    /// False only where the answer proves that nothing ran. Apps also answer with an error, or too late, for a press
+    /// they did act on, and pressing again would then undo it or do it twice.
+    static func delivered(_ result: AXError) -> Bool {
+        ![.actionUnsupported, .notImplemented, .illegalArgument, .invalidUIElement, .apiDisabled].contains(result)
+    }
+
+    /// `delivered`, and it notes a press the app never said it took, so that it is not reported as done unchecked.
+    static func took(_ result: AXError) -> Bool {
+        let delivered = delivered(result)
+        if delivered, result != .success { ActionOption.doubt?.raised = true }
+        return delivered
     }
 
     /// The app owning the ordinary window at a point, or nil when a menu, popover or system surface is on top.
@@ -232,7 +337,7 @@ enum SilentPress {
             let layer = info[kCGWindowLayer as String] as? Int ?? 0
             if layer == 0 { return pid }
             let name = info[kCGWindowOwnerName as String] as? String ?? ""
-            if name != "Dock" && name != "Window Server" { return nil }
+            guard PassThroughWindow.isOne(owner: pid, name: name) else { return nil }
         }
         return nil
     }

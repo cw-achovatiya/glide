@@ -87,6 +87,8 @@ enum Codex {
         ["app-server", "--strict-config"] + disableArguments(disabled) + [
             "-c", "web_search=\"disabled\"", "-c", "model_provider=\"openai\"", "-c", "approval_policy=\"never\"",
             "-c", "sandbox_mode=\"read-only\"", "-c", "project_doc_max_bytes=0",
+            // The user's own program, which Codex would run after every turn.
+            "-c", "notify=[]",
             "-c", "mcp_servers.glide.url=\"http://127.0.0.1:\(port)/mcp\"",
             "-c", "mcp_servers.glide.bearer_token_env_var=\"GLIDE_MCP_TOKEN\"",
             "-c", "mcp_servers.glide.default_tools_approval_mode=\"approve\"",
@@ -98,8 +100,9 @@ enum Codex {
 
     /// No API keys and nothing else Codex does not need. The token for Glide's server is the only secret added.
     static func environment(path: String, token: String, parent: [String: String], loginPath: String) -> [String: String] {
-        let keep: Set<String> = ["HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "CODEX_HOME", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
-                                 "https_proxy", "http_proxy", "no_proxy", "ALL_PROXY", "all_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR"]
+        let keep: Set<String> = ["HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "CODEX_HOME",
+                                 "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "ALL_PROXY", "all_proxy",
+                                 "SSL_CERT_FILE", "SSL_CERT_DIR", "CODEX_CA_CERTIFICATE"]
         var env = parent.filter { keep.contains($0.key) }
         let real = URL(fileURLWithPath: path).resolvingSymlinksInPath().deletingLastPathComponent().path
         env["PATH"] = [(path as NSString).deletingLastPathComponent, real, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", loginPath]
@@ -112,7 +115,8 @@ enum Codex {
     /// A CODEX_HOME set only in a shell profile must reach the checks too, or they would prove a different config.
     static func commandEnvironment(path: String, login: [String: String] = Providers.loginEnvironment,
                                    parent: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
-        environment(path: path, token: "", parent: login.merging(parent) { $1 }, loginPath: login["PATH"] ?? "")
+        let env = environment(path: path, token: "", parent: login.merging(parent) { $1 }, loginPath: login["PATH"] ?? "")
+        return Providers.withProxy(env.merging(Providers.textEncoding(for: env)) { $1 })
     }
 
     // MARK: Sign-in
@@ -153,7 +157,7 @@ enum Codex {
         }
 
         /// The command now running, or nil once it ended. False, and the command killed, when already cancelled.
-        fileprivate func track(_ p: Process?) -> Bool {
+        func track(_ p: Process?) -> Bool {
             let go = lock.withLock { () -> Bool in
                 if !cancelled { running = p }
                 return !cancelled
@@ -218,6 +222,8 @@ enum Codex {
     /// After a start that failed, so the next one checks everything again, the sign-in too.
     static func forget() { lock.withLock { proven = [:] } }
 
+    private static let otherWay = "Update Codex, or pick another AI in Settings > AI."
+
     /// The flags to start Codex with, after proving that its tools are off. Runs commands for up to a minute: never on
     /// the main thread or Agent's queue. The proof is kept for ten minutes, and dropped when the binary, the environment
     /// or Codex's config file changes. Every command gets `env`, the environment the app-server gets too.
@@ -229,35 +235,47 @@ enum Codex {
             Codex.run(path, arguments, within: seconds, env: env, cancel: cancel)?.text
         }
         guard let version = run(["--version"]), !version.isEmpty else {
-            throw Refusal("Codex did not answer, so Glide did not start it.")
+            throw Refusal("Codex did not answer, so Glide did not start it. \(otherWay)")
         }
         switch signedIn(path, env, cancel) {
         case .chatgpt: break
-        case .apiKey: throw Refusal("Codex is signed in with an API key, which is charged per use. Run `codex login` and choose ChatGPT.")
-        case .signedOut: throw Refusal("Codex is not signed in. Run `codex login` in Terminal and choose ChatGPT.")
-        case .unknown: throw Refusal("Glide could not tell if Codex is signed in. Run `codex login status` in Terminal.")
+        case .apiKey: throw Refusal(FriendlyError.codexPaidKey)
+        case .signedOut: throw Refusal(FriendlyError.codexSignedOut)
+        case .unknown: throw Refusal("Glide could not tell if Codex is signed in, so it did not start it. Check it in Settings > AI, then try again.")
         }
 
-        guard let before = run(["features", "list"]) else { throw Refusal("Glide could not read Codex's features, so it did not start it.") }
+        // The user gets the plain sentence; which step failed goes to the log.
+        func refuse(_ sentence: String, _ detail: String) -> Refusal {
+            if cancel?.isCancelled != true { VoiceLog.add("Codex not started: \(detail)") }
+            return Refusal("\(sentence) \(otherWay)")
+        }
+        let unread = "Glide could not check which tools Codex has, so it did not start it."
+        guard let before = run(["features", "list"]) else { throw refuse(unread, "features list did not answer") }
         let requested = featuresToDisable(parseFeatures(before))
-        guard parseFeatures(before)["shell_tool"] != nil else { throw Refusal("This version of Codex is not supported. Update Codex and try again.") }
+        guard parseFeatures(before)["shell_tool"] != nil else { throw refuse("Glide does not work with this version of Codex.", "no shell_tool in \(version)") }
         let flags = disableArguments(requested)
-        guard let after = run(flags + ["features", "list"]) else { throw Refusal("Glide could not read Codex's features, so it did not start it.") }
+        guard let after = run(flags + ["features", "list"]) else { throw refuse(unread, "features list with flags did not answer") }
         let on = offenders(listed: parseFeatures(after), requested: requested)
         guard on.isEmpty else {
-            throw Refusal("Glide could not switch off Codex's own tools (\(on.joined(separator: ", "))), so it did not start it.")
+            throw refuse("Glide could not switch off Codex's own tools, so it did not start it.", "still on: \(on.joined(separator: ", "))")
         }
-        guard let listed = run(flags + ["mcp", "list", "--json"], within: 20), let others = servers(listed), others["glide"] == nil else {
-            throw Refusal("Glide could not read or switch off the MCP servers in Codex (or one is named glide), so it did not start it.")
+        guard let listed = run(flags + ["mcp", "list", "--json"], within: 20), let others = servers(listed) else {
+            throw refuse(unread, "mcp list did not answer, or a server's name can't be switched off")
+        }
+        guard others["glide"] == nil else {
+            throw Refusal("Codex already has a tool server named \"glide\", which Glide needs for itself. Remove or rename it in Codex's settings, then try again.")
         }
         // One that is off already is left alone: Codex rejects an override for a server it only knows from a plugin.
         let arguments = arguments(disabled: requested, otherServers: others.filter(\.value).map(\.key), port: port)
         // The same flags again: only Glide's server may be on, whatever the user's own Codex settings say.
         let listFlags = arguments.filter { $0 != "app-server" && $0 != "--strict-config" }
         guard let check = run(listFlags + ["mcp", "list", "--json"], within: 20), let now = servers(check), onlyGlide(now)
-        else { throw Refusal("Glide could not switch off the other MCP servers in Codex, so it did not start it.") }
+        else { throw refuse("Glide could not switch off the other tools added to Codex, so it did not start it.", "another MCP server stayed on") }
         guard cancel?.isCancelled != true else { throw Refusal("Stopped.") }
-        lock.withLock { proven[key] = (arguments, Date()) }
+        lock.withLock {
+            proven = proven.filter { Date().timeIntervalSince($0.value.at) < 600 }
+            proven[key] = (arguments, Date())
+        }
         return arguments
     }
 
@@ -280,6 +298,42 @@ enum Codex {
             guard block["type"] as? String == "text", let text = block["text"] as? String else { return nil }
             return ["type": "text", "text": text, "text_elements": [Any]()]
         }
+    }
+
+    /// The words inside an error. OpenAI's answers can arrive as JSON written into the message, a few levels deep.
+    static func readable(_ raw: String, depth: Int = 0) -> String {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard depth < 4, text.hasPrefix("{"), let json = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] else { return text }
+        let inner = (json["error"] as? [String: Any])?["message"] ?? json["error"] ?? json["message"] ?? json["detail"]
+        guard let inner = inner as? String, !inner.isEmpty else { return text }
+        return readable(inner, depth: depth + 1)
+    }
+
+    /// The message of an `error` object, in plain words where Glide knows them.
+    static func failure(_ error: [String: Any]) -> String {
+        let said = readable(error["message"] as? String ?? "request failed")
+        return FriendlyError.known(said, for: .codex) ?? "\(name): \(said.prefix(160))"
+    }
+
+    /// A page of a `model/list` reply, and where the next one starts. Nil for an error.
+    static func models(in reply: [String: Any]) -> (models: [KeyCheck.Model], next: String?)? {
+        guard let result = reply["result"] as? [String: Any], let rows = result["data"] as? [[String: Any]] else { return nil }
+        let models = rows.compactMap { row -> KeyCheck.Model? in
+            guard row["hidden"] as? Bool != true, let id = row["model"] as? String ?? row["id"] as? String, !id.isEmpty else { return nil }
+            return KeyCheck.Model(id: id, name: row["displayName"] as? String ?? id)
+        }
+        return (models, result["nextCursor"] as? String)
+    }
+
+    /// The models of the user's ChatGPT plan, kept for the menu in Settings. Nil when Codex could not say; what was kept
+    /// stays. Uses none of the plan. Runs Codex's checks first, for up to a minute: never on the main thread.
+    static func listModels(cancel: Cancel = Cancel()) -> [KeyCheck.Model]? {
+        guard let path = Providers.find("codex"),
+              let chat = try? CodexChat(path: path, instructions: "", log: StderrLog("codex-models"), stop: cancel) else { return nil }
+        defer { chat.terminate() }
+        guard let models = chat.models(within: 15), !models.isEmpty else { return nil }
+        ConnectionMemory.shared.save(models: models, for: .codex)
+        return models
     }
 
     /// The reply to a turn as a claude result event.
@@ -340,8 +394,8 @@ final class CodexChat {
         if p.isRunning { Darwin.kill(p.processIdentifier, SIGKILL) }
     }
 
-    /// The reply as a claude result event, or nil when Codex ended or took longer than `seconds`.
-    func ask(_ text: String, within seconds: Double) -> [String: Any]? {
+    /// Ends the session when `work` takes longer than `seconds`, which ends every read in it.
+    private func limited<T>(_ seconds: Double, _ work: () -> T) -> T {
         let expired = OSAllocatedUnfairLock(initialState: false)
         let timeout = DispatchWorkItem { [process] in
             expired.withLock { $0 = true }
@@ -352,6 +406,44 @@ final class CodexChat {
             timeout.cancel()
             timedOut = expired.withLock { $0 }
         }
+        return work()
+    }
+
+    /// The models Codex offers, or nil when it refused, ended or took longer than `seconds`.
+    func models(within seconds: Double) -> [KeyCheck.Model]? { limited(seconds, listModels) }
+
+    private func listModels() -> [KeyCheck.Model]? {
+        var found: [KeyCheck.Model] = [], page = 0
+        // Far from the ids `link` counts up.
+        let firstID = 1_000_000
+        func ask(_ cursor: String?) -> CodexLink.Out {
+            .send(Codex.request(firstID + page, "model/list", cursor.map { ["cursor": $0] } ?? [:]))
+        }
+        var asked = false
+        while let message = nextMessage() {
+            if asked, message["id"] as? Int == firstID + page {
+                guard let reply = Codex.models(in: message) else { return nil }
+                found += reply.models
+                page += 1
+                guard let next = reply.next, page < 5 else { return found }
+                guard send([ask(next)]) else { return nil }
+                continue
+            }
+            var outs = link.receive(message)
+            for case .fail in outs { return nil }
+            if !asked, link.thread != nil {
+                asked = true
+                outs.append(ask(nil))
+            }
+            guard send(outs) else { return nil }
+        }
+        return nil
+    }
+
+    /// The reply as a claude result event, or nil when Codex ended or took longer than `seconds`.
+    func ask(_ text: String, within seconds: Double) -> [String: Any]? { limited(seconds) { answer(text) } }
+
+    private func answer(_ text: String) -> [String: Any]? {
         var reply = ""
         var outs = link.prompt([["type": "text", "text": text]])
         while true {
@@ -444,7 +536,9 @@ final class CodexLink {
     private var total: [String: Int] = [:]
     private var used: [String: Int] = [:]
     private var lastError: String?
-    private(set) var lastEvent = Date()
+    private(set) var lastEvent = CodexLink.now
+    /// Stands still while the Mac sleeps, so a lid closed mid-task is not a stall.
+    static var now: Date { Date(timeIntervalSinceReferenceDate: ProcessInfo.processInfo.systemUptime) }
 
     init(cwd: String, model: String, effort: String, instructions: String) {
         self.cwd = cwd
@@ -457,7 +551,7 @@ final class CodexLink {
     var busy: Bool { turn != nil || starting || (thread == nil && !waiting.isEmpty) }
 
     /// Codex has said nothing for too long, while none of Glide's tools is running, or its handshake never finished: it is stuck.
-    func stalled(now: Date = Date()) -> Bool {
+    func stalled(now: Date = CodexLink.now) -> Bool {
         if thread == nil, let began, now.timeIntervalSince(began) > Self.handshake { return true }
         return busy && tools.isEmpty && now.timeIntervalSince(lastEvent) > Self.silence
     }
@@ -469,7 +563,7 @@ final class CodexLink {
     }
 
     func begin() -> [Out] {
-        lastEvent = Date()
+        lastEvent = Self.now
         began = lastEvent
         return [ask("initialize", ["clientInfo": ["name": "glide", "title": "Glide", "version": "1"], "capabilities": ["experimentalApi": true]], .initialize)]
     }
@@ -497,7 +591,7 @@ final class CodexLink {
         guard let thread else { return [] }
         starting = true
         used = [:]
-        lastEvent = Date()
+        lastEvent = Self.now
         var params: [String: Any] = ["threadId": thread, "input": input]
         if let effort { params["effort"] = effort }
         return [ask("turn/start", params, .turn)]
@@ -505,13 +599,15 @@ final class CodexLink {
 
     private func startThread() -> Out {
         var params: [String: Any] = ["modelProvider": "openai", "ephemeral": true, "cwd": cwd, "sandbox": "read-only", "approvalPolicy": "never",
-                                     "environments": [Any](), "baseInstructions": instructions, "config": ["web_search": "disabled"]]
+                                     "environments": [Any](), "baseInstructions": instructions,
+                                     // Empty, or the user's own in config.toml would steer this session too.
+                                     "developerInstructions": "", "config": ["web_search": "disabled"]]
         if !model.isEmpty { params["model"] = model }
         return ask("thread/start", params, .thread)
     }
 
     func receive(_ m: [String: Any]) -> [Out] {
-        lastEvent = Date()
+        lastEvent = Self.now
         guard let method = m["method"] as? String else { return answer(m) }
         if let id = m["id"] {
             // Codex asks for permission to use something. The answer is always no, and the request ends.
@@ -549,7 +645,7 @@ final class CodexLink {
 
     private func answer(_ m: [String: Any]) -> [Out] {
         guard let id = m["id"] as? Int, let kind = asked.removeValue(forKey: id) else { return [] }
-        let failure = (m["error"] as? [String: Any]).map { "\(Codex.name): \((($0["message"] as? String) ?? "request failed").prefix(160))" }
+        let failure = (m["error"] as? [String: Any]).map(Codex.failure)
         let result = m["result"] as? [String: Any]
         switch kind {
         case .initialize:
@@ -558,14 +654,14 @@ final class CodexLink {
         case .account:
             // An API key would be charged per request, which is not the plan that was chosen.
             guard (result?["account"] as? [String: Any])?["type"] as? String == "chatgpt" else {
-                return [.fail("Codex is not signed in with ChatGPT. Run `codex login` in Terminal.")]
+                return [.fail(FriendlyError.codexSignedOut)]
             }
             return [startThread()]
         case .thread:
             guard let id = (result?["thread"] as? [String: Any])?["id"] as? String else { return [.fail(failure ?? "\(Codex.name) did not start.")] }
             // Codex must have taken the safe settings, or it is not started.
             guard result?["approvalPolicy"] as? String == "never", (result?["sandbox"] as? [String: Any])?["type"] as? String == "readOnly" else {
-                return [.fail("Codex did not accept the safe settings, so I stopped.")]
+                return [.fail("Codex did not accept Glide's safety settings, so I stopped. Update Codex, or pick another AI in Settings > AI.")]
             }
             thread = id
             guard !waiting.isEmpty else { return [] }
@@ -638,7 +734,7 @@ final class CodexLink {
     private func completed(_ finished: [String: Any]) -> [Out] {
         if let id = finished["id"] as? String, let turn, id != turn { return [] }
         let status = finished["status"] as? String ?? "completed"
-        let error = (finished["error"] as? [String: Any])?["message"] as? String ?? lastError
+        let error = ((finished["error"] as? [String: Any])?["message"] as? String ?? lastError).map { Codex.readable($0) }
         ended = finished["id"] as? String ?? turn
         turn = nil
         starting = false

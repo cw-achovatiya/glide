@@ -76,7 +76,32 @@ struct NativeKeyParseTests {
         ("select all", "cmd+a"), ("Hey Glide, press command s please", "cmd+s"),
     ])
     func recognisesKeys(text: String, combo: String) {
-        #expect(NativeParser.parse(text, apps: []) == .key(combo: combo))
+        #expect(NativeParser.parse(text, apps: [], front: "com.apple.Safari") == .key(combo: combo))
+    }
+
+    @Test func aKeySaidByNameWorksInAnyAppButATabNeedsOneWithTabs() {
+        #expect(NativeParser.parse("press command t", apps: [], front: "com.apple.mail") == .key(combo: "cmd+t"))
+        #expect(NativeParser.parse("new tab", apps: [], front: "com.apple.mail") == nil)
+    }
+
+    @Test(arguments: [
+        ("scroll down two pages", 2.0), ("scroll up 3 pages", -3), ("scroll down a page", 1), ("scroll down half a page", 0.5),
+        ("scroll down 0 pages", nil), ("scroll down 6 pages", nil), ("scroll down two pages and stop", nil),
+    ] as [(String, Double?)])
+    func scrollsByPages(text: String, pages: Double?) {
+        #expect(NativeParser.parse(text, apps: []) == pages.map(NativeAction.scrollPages))
+    }
+
+    @Test(arguments: [
+        ("pause", MediaKey.playPause), ("Pause the music.", .playPause), ("next song", .next), ("agla gaana", .next),
+        ("previous track", .previous), ("play the next song by Orbit", nil), ("resume", nil), ("next", nil),
+    ] as [(String, MediaKey?)])
+    func mediaKeys(text: String, key: MediaKey?) {
+        #expect(NativeParser.parse(text, apps: [], autoScrolling: false) == key.map(NativeAction.media))
+    }
+
+    @Test func pauseStopsARunningScrollBeforeTheMusic() {
+        #expect(NativeParser.parse("pause", apps: [], autoScrolling: true) == .autoScroll(.stop))
     }
 
     @Test(arguments: [
@@ -145,6 +170,7 @@ struct NativeClickLabelTests {
     @Test func twoMatchesNoMatchDisabledAndCutLists() {
         #expect(NativeParser.uniqueElement(named: "ok", in: table([("button", "OK"), ("button", "OK")])) == nil)
         #expect(NativeParser.uniqueElement(named: "ok", in: table([("button", "Cookies"), ("link", "Look")])) == nil)
+        #expect(NativeParser.uniqueElement(named: "ok", in: table([("button", "Bookmarks")])) == nil, "part of a word is not the name")
         #expect(NativeParser.uniqueElement(named: "ghost", in: table([("button", "Login")])) == nil)
         var t = table([("button", "Login")])
         t.elements[0].enabled = false
@@ -155,12 +181,15 @@ struct NativeClickLabelTests {
 
 private final class InputSystem: NativeSystem {
     var scrolls: [Double] = []
+    var moves = true
     var pressed: [String] = []
     var clicked: [UIElement] = []
     var table: ElementTable?
     var pressError: Error?
     var ran: [(tool: String, arguments: [String], timeout: Double)] = []
+    var hasClock = false
 
+    func openNotificationCenter() async -> Bool { hasClock }
     func open(_ target: String) async throws {}
     func openURL(_ url: URL) async -> Bool { true }
     func frontmostBundleID() async -> String? { nil }
@@ -171,7 +200,11 @@ private final class InputSystem: NativeSystem {
     func press(_ combo: String, layoutAware: Bool) async throws {}
     func spotlight(_ words: [String], limit: Int, within seconds: Double) async -> [String] { [] }
     func fileExists(_ path: String) -> Bool { false }
-    func scroll(dy: Double) async throws { scrolls.append(dy) }
+    func scroll(dy: Double) async throws -> Bool {
+        scrolls.append(dy)
+        return moves
+    }
+    func pageHeight() async throws -> Double { 1000 }
     func pressChecked(_ combo: String) async throws {
         if let pressError { throw pressError }
         pressed.append(combo)
@@ -188,6 +221,25 @@ struct NativeInputExecutorTests {
         #expect(await executor.run(.scroll(dy: -150)).ok)
         #expect(system.scrolls == [-150])
         #expect(NativeParser.parse("again", apps: [], scroll: store.value) == .scroll(dy: -150))
+    }
+
+    @Test func aScrollThatMovedNothingSaysSoAndIsNotRepeated() async {
+        let system = InputSystem()
+        system.moves = false
+        let store = ScrollMemoryStore()
+        let result = await NativeExecutor(system: system, scrolls: store).run(.scroll(dy: 400))
+        // A success: the model would only scroll the same thing again.
+        #expect(result.ok)
+        #expect(result.message == Instant.nothingMoved)
+        #expect(store.value.recent == nil)
+    }
+
+    @Test func aPageIsMeasuredOnTheScreenAndCanBeRepeated() async {
+        let system = InputSystem()
+        let store = ScrollMemoryStore()
+        #expect(await NativeExecutor(system: system, scrolls: store).run(.scrollPages(-2)).ok)
+        #expect(system.scrolls == [-1700])
+        #expect(NativeParser.parse("again", apps: [], scroll: store.value) == .scroll(dy: -1700))
     }
 
     @Test func anotherActionEndsTheFollowUp() async {
@@ -239,9 +291,10 @@ struct NativeInputExecutorTests {
         #expect(throws: GlideError.self) { try NativeAction.fromTool(["do": "key", "combo": "r"]) }
     }
 
-    @Test func aDeclinedKeyIsAnAnswerNotAFailure() async {
+    @Test(arguments: [ConfirmAnswer.no, .noAnswer, .replaced])
+    func aDeclinedKeyIsAnAnswerNotAFailure(answer: ConfirmAnswer) async {
         let system = InputSystem()
-        system.pressError = GlideError("The user declined. Do not do it, by this or any other route.")
+        system.pressError = GlideError(answer.refusal)
         let result = await NativeExecutor(system: system).run(.key(combo: "return"))
         #expect(result.ok)
         #expect(system.pressed.isEmpty)
@@ -276,7 +329,11 @@ struct NativeInputExecutorTests {
         #expect(system.ran.first?.tool == "/usr/bin/osascript")
         #expect(system.ran.first?.arguments.first == "-e")
         #expect(system.ran.first?.arguments.last?.contains(#"click menu bar item "Clock" of menu bar 1 of application process "ControlCenter""#) == true)
-        #expect(system.ran.first?.timeout == 3)
+        #expect(system.ran.first?.timeout == 60, "macOS may first ask to allow control of System Events")
+        let found = InputSystem()
+        found.hasClock = true
+        #expect(await NativeExecutor(system: found).run(.notificationCenter).ok)
+        #expect(found.ran.isEmpty, "a second press would close it again")
     }
 }
 
@@ -311,7 +368,7 @@ final class GatedLiveSystem {
     let desktop = TableDesktop()
     let gate: SafetyGate
     var asked: [String] = []
-    var answer = true
+    var answer = ConfirmAnswer.yes
     var keys: [CGKeyCode] = []
     private let frontmost: pid_t
     lazy var system = LiveSystem(desktop: desktop, gate: gate, ask: { [unowned self] in

@@ -167,7 +167,7 @@ private final class PlaceSystem: NativeSystem {
     func press(_ combo: String, layoutAware: Bool) async throws {}
     func spotlight(_ words: [String], limit: Int, within seconds: Double) async -> [String] { [] }
     func fileExists(_ path: String) -> Bool { false }
-    func scroll(dy: Double) async throws {}
+    func scroll(dy: Double) async throws -> Bool { true }
 
     func placedWindows() async -> [PlacedWindow] { windows }
     func raise(_ window: PlacedWindow) async throws {

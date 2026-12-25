@@ -1,6 +1,6 @@
 import AppKit
 
-/// Apps the user has said Glide must never touch. Checked before every action and before anything on screen is read;
+/// Apps the user has said Glide must never touch, and password managers unless the user allowed them. Checked before every action and before anything on screen is read;
 /// their windows are left out of every picture Glide takes. When Glide cannot tell, it refuses.
 enum NeverTouch {
     private static let key = "neverTouch"
@@ -11,6 +11,29 @@ enum NeverTouch {
         get { UserDefaults.standard.dictionary(forKey: key) as? [String: String] ?? [:] }
         set { UserDefaults.standard.set(newValue, forKey: key) }
     }
+
+    /// Password managers, listed from the start so an open one is never in a picture sent to an AI.
+    static let passwordManagers = [
+        "com.1password.1password": "1Password", "com.agilebits.onepassword7": "1Password 7", "com.bitwarden.desktop": "Bitwarden",
+        "com.apple.Passwords": "Passwords", "com.apple.keychainaccess": "Keychain Access", "org.keepassxc.keepassxc": "KeePassXC",
+        "com.dashlane.dashlanephonefinal": "Dashlane", "com.lastpass.LastPass": "LastPass", "me.proton.pass.electron": "Proton Pass",
+    ]
+
+    /// Adds the password managers once in the life of these settings, so one the user takes off the list stays off.
+    static func addPasswordManagers(to defaults: UserDefaults = .standard) {
+        let done = "neverTouchSeeded"
+        guard !defaults.bool(forKey: done) else { return }
+        let own = defaults.dictionary(forKey: key) as? [String: String] ?? [:]
+        defaults.set(own.merging(passwordManagers.filter { !blocks(bundle: $0.key, in: own) }) { mine, _ in mine }, forKey: key)
+        defaults.set(true, forKey: done)
+    }
+
+    /// Listed by Glide, not by the user, and not on this Mac: still protected, but not worth naming anywhere.
+    static func isAbsent(_ bundle: String, installed: (String) -> Bool = isInstalled) -> Bool {
+        passwordManagers[bundle] != nil && !installed(bundle)
+    }
+
+    static let isInstalled: (String) -> Bool = { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil }
 
     /// Adds the app at `url` to `list`. False for something that is not an app, or Glide itself.
     @discardableResult
@@ -35,7 +58,9 @@ enum NeverTouch {
     static func blocks(name: String, in list: [String: String] = apps) -> Bool {
         let want = plain(name)
         guard !want.isEmpty else { return false }
+        // The list keeps one name of each app; a Mac in another language knows it by two.
         return list.contains { bundle, shown in bundle.lowercased() == want || plain(shown) == want }
+            || !list.isEmpty && blocks(bundle: InstalledApps.bundleID(of: name.trimmingCharacters(in: .whitespacesAndNewlines)), in: list)
     }
 
     private static func plain(_ name: String) -> String {
@@ -136,8 +161,8 @@ enum NeverTouch {
     }
 
     /// For the model's instructions: what it must leave alone, by any route.
-    static func promptNote(_ list: [String: String] = apps) -> String {
-        let names = list.values.sorted()
+    static func promptNote(_ list: [String: String] = apps, installed: (String) -> Bool = isInstalled) -> String {
+        let names = list.filter { !isAbsent($0.key, installed: installed) }.values.sorted()
         guard !names.isEmpty else { return "" }
         return "\n\nNever touch these apps, by any route: not on screen, not with commands, not their files or data: \(names.joined(separator: ", ")). "
             + "Glide leaves them out of every picture and refuses every step in them."

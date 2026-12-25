@@ -116,13 +116,22 @@ extension NativeParser {
             sign = direction == "up" ? -1 : 1
             rest.removeFirst()
         }
+        if let pages = pages(rest) { return .scrollPages(sign * pages) }
         return scrollSizes[rest].map { .scroll(dy: sign * $0) }
+    }
+
+    /// "a page", "half a page", "one page" to "5 pages".
+    private static func pages(_ words: [String]) -> Double? {
+        if [["half", "a", "page"], ["half", "page"]].contains(words) { return 0.5 }
+        guard words.count == 2, ["page", "pages"].contains(words[1]) else { return nil }
+        let counts = ["a": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5]
+        return (counts[words[0]] ?? Int(words[0])).flatMap { (1...5).contains($0) ? Double($0) : nil }
     }
 
     // MARK: Keys
 
-    static func keys(_ words: [String]) -> NativeAction? {
-        if let combo = NativeKeys.fixed[words.joined(separator: " ")] { return .key(combo: combo) }
+    static func keys(_ words: [String], front: @autoclosure () -> String?) -> NativeAction? {
+        if let combo = NativeKeys.fixed[words.joined(separator: " ")] { return Instant.allowed(combo, front: front()) ? .key(combo: combo) : nil }
         guard words.first == "press", words.count > 1 else { return nil }
         return NativeKeys.combo(Array(words.dropFirst())).map { .key(combo: $0) }
     }
@@ -154,14 +163,24 @@ extension NativeParser {
         return .clickLabel(label.joined(separator: " "))
     }
 
-    /// The one actionable, enabled element named `label`: an exact name first, then a part of one. Two or more,
+    /// `label` as whole words in a row inside `name`: "ok" is not in "Bookmarks".
+    private static func hasWords(_ label: String, in name: String) -> Bool {
+        func words(_ s: String) -> [String] {
+            s.lowercased().filter { $0 != "'" && $0 != "’" }.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        }
+        let wanted = words(label), all = words(name)
+        guard !wanted.isEmpty, all.count >= wanted.count else { return false }
+        return (0...(all.count - wanted.count)).contains { Array(all[$0..<($0 + wanted.count)]) == wanted }
+    }
+
+    /// The one actionable, enabled element named `label`: an exact name first, then whole words of one. Two or more,
     /// none, or a list that was cut short mean the words were not enough, and the model decides.
     static func uniqueElement(named label: String, in table: ElementTable) -> UIElement? {
         guard !table.truncated else { return nil }
         let wanted = label.trimmingCharacters(in: .whitespaces)
         let named = table.elements.filter { $0.isActionable && $0.enabled && !$0.name.isEmpty }
         let exact = named.filter { $0.name.trimmingCharacters(in: .whitespaces).caseInsensitiveCompare(wanted) == .orderedSame }
-        let matches = exact.isEmpty ? named.filter { $0.name.localizedCaseInsensitiveContains(wanted) } : exact
+        let matches = exact.isEmpty ? named.filter { hasWords(wanted, in: $0.name) } : exact
         return matches.count == 1 ? matches[0] : nil
     }
 }

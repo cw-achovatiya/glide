@@ -4,10 +4,11 @@
 #   curl -fsSL https://raw.githubusercontent.com/cw-achovatiya/glide/work/scripts/install.sh | sh -s -- --check
 # The repository is public, so no GitHub account is needed. Run it with --help for the options.
 # A download made this way is not marked for Gatekeeper, so Apple's check does not run. The zip is
-# checked against the release's checksum list, and that list against the project's signature.
+# checked against the release's checksum list. That list is checked against the project's signature only
+# when an OpenSSL that knows Ed25519 is installed, such as Homebrew's; macOS's own does not.
 #
 # Test mode (used only by scripts/test-install.sh): GLIDE_INSTALL_TEST=1 skips the codesign checks and
-# accepts GLIDE_UPDATE_PUBKEY, GLIDE_POLICY_DIR and GLIDE_SYSTEM_APPS, but only while GLIDE_API_BASE
+# accepts GLIDE_UPDATE_PUBKEY, GLIDE_FIRST_SIGNED, GLIDE_POLICY_DIR and GLIDE_SYSTEM_APPS, but only while GLIDE_API_BASE
 # points at http://127.0.0.1:<port>. Without that local address they are ignored, so they cannot
 # weaken a real install.
 set -eu
@@ -21,6 +22,8 @@ sys_apps=/Applications
 policy_system='/Library/Application Support/Glide'
 # Base64 Ed25519 public key (the contents of updates.pub). Empty until the first signed release exists.
 update_key=O53JWh9LOGWcUAPBlDiHQMAI63BPlTFepi1oWS4cS2w=
+# Every release from this one on is signed, so a missing signature file is an error.
+first_signed=2.0.64
 
 # A second copy of the newest zip, tried first because GitHub's download server is very slow on some networks.
 # What it serves must match the signed checksum, like GitHub's.
@@ -36,6 +39,7 @@ case ${GLIDE_API_BASE:-} in
     if [ "${GLIDE_INSTALL_TEST:-}" = 1 ]; then
       test_mode=1
       update_key=${GLIDE_UPDATE_PUBKEY:-}
+      first_signed=${GLIDE_FIRST_SIGNED:-9999}
       sys_apps=${GLIDE_SYSTEM_APPS:-$sys_apps}
       policy_system=${GLIDE_POLICY_DIR:-$policy_system}
     fi
@@ -60,8 +64,9 @@ Running the same command again is the update path.
   --force            Reinstall even when the version is the same or newer; ignore a policy file.
   --rollback         Go back to the copy kept from before the last update.
   --uninstall        Quit Glide and remove the app. Your data stays.
-  --purge            With --uninstall: also remove ~/.glide, ~/Library/Application Support/Glide and
-                     ~/Library/Logs/Glide, after you confirm with y.
+  --purge            With --uninstall: also remove ~/.glide, ~/Library/Application Support/Glide,
+                     ~/Library/Logs/Glide, Glide's settings, its permissions in macOS and the keys it
+                     saved in your Keychain, after you confirm with y.
   --cleanup          Also remove a second copy of Glide (in /Applications or ~/Applications).
   --dir FOLDER       Install into FOLDER (default: the existing copy, else /Applications, else ~/Applications).
   --json             Print one JSON result on stdout (--check, --list, install); text goes to stderr.
@@ -264,6 +269,10 @@ EOF
 
 duplicate() {
   [ -n "$other" ] || return 0
+  if [ ! -w "$(dirname "$other")" ]; then
+    say "An older copy of Glide stays in $(dirname "$other"). An administrator of this Mac can remove it."
+    return 0
+  fi
   if [ "$cleanup_other" = 0 ]; then
     say "Another copy of Glide is in $(dirname "$other"). It was left alone; add --cleanup to remove it."
     return 0
@@ -331,7 +340,9 @@ read_policy() {
 # Checks SHA256SUMS.txt against SHA256SUMS.txt.sig with the project's Ed25519 key.
 verify_signature() {
   if ! get "$base/SHA256SUMS.txt.sig" "$work/SHA256SUMS.txt.sig" 2>/dev/null; then
-    echo "Glide: this release has no signature file yet, so only its checksum was checked." >&2
+    [ "$(compare "$latest" "$first_signed")" = lt ] ||
+      die 4 "the release's signature file could not be downloaded. Nothing was installed." "Check your connection and try again; if it keeps happening, report it."
+    echo "Glide: this release has no signature file, so only its checksum was checked." >&2
     return 0
   fi
   if [ -z "$update_key" ]; then
@@ -343,7 +354,7 @@ verify_signature() {
     if "$c" pkeyutl -help 2>&1 | grep -q rawin; then ssl=$c; break; fi
   done
   if [ -z "$ssl" ]; then
-    echo "Glide: no OpenSSL that can check Ed25519 signatures was found, so the signature was not checked." >&2
+    echo "Glide: the download is checked against the release's checksum. This Mac has no OpenSSL that can also check who signed it." >&2
     return 0
   fi
   decode() { base64 -D 2>/dev/null || base64 -d; }
@@ -367,28 +378,33 @@ quit_app() {
   is_running "$1" || return 0
   was_running=1
   say "Quitting Glide."
-  osascript -e "tell application id \"$bundle_id\" to quit" >/dev/null 2>&1 || true
+  osascript -e 'with timeout of 10 seconds' -e "tell application id \"$bundle_id\" to quit" -e 'end timeout' >/dev/null 2>&1 || true
   i=0
   while is_running "$1" && [ "$i" -lt 10 ]; do sleep 1; i=$((i + 1)); done
-  ! is_running "$1" || die 1 "Glide did not quit." "Quit it from its menu bar icon, then run this again."
+  ! is_running "$1" || die 1 "Glide did not quit." "Quit it from its menu bar icon, then run this again. If it does not respond, press Command+Option+Esc, choose Glide and click Force Quit first."
 }
 
 relaunch() {
   if [ "$launch" = 1 ] && [ "$test_mode" = 0 ]; then step "Opening Glide..."; open "$1" || true; fi
 }
 
-# Glide needs Claude Code to answer, so a missing or signed-out one is said now, not at the first request.
+# Glide needs an AI to answer, so a missing or signed-out Claude Code is said now, not at the first request.
 next_steps() {
   [ "$test_mode" = 0 ] || return 0
   claude=
-  # The same places the app looks in.
-  for c in "$HOME/.local/bin/claude" /opt/homebrew/bin/claude /usr/local/bin/claude "$HOME/.claude/local/claude"; do
+  # The same places the app looks in. PATH covers nvm, volta and npm.
+  for c in "$HOME/.local/bin/claude" /opt/homebrew/bin/claude /usr/local/bin/claude "$HOME/.claude/local/claude" \
+    "$(command -v claude 2>/dev/null || true)"; do
     if [ -x "$c" ]; then claude=$c; break; fi
   done
   if [ -z "$claude" ]; then
-    say "One more step: install Claude Code (https://claude.com/claude-code) and sign in. Glide cannot answer without it."
-  elif ! "$claude" auth status </dev/null >/dev/null 2>&1; then
-    say "One more step: sign in to Claude Code with: claude auth login"
+    say "One more step: Glide needs an AI, such as Claude Code (https://claude.com/claude-code). Install it and sign in, or pick another AI in Glide's Settings > AI."
+  else
+    rc=0
+    # The alarm goes on in the program perl becomes, and ends it after 10 seconds.
+    { perl -e 'alarm shift; exec @ARGV' 10 "$claude" auth status </dev/null; } >/dev/null 2>&1 || rc=$?
+    # 128 and up means it was ended, which says nothing about the sign-in.
+    if [ "$rc" -gt 0 ] && [ "$rc" -lt 128 ]; then say "One more step: sign in to Claude Code with: claude auth login"; fi
   fi
   say "In Glide, allow each item under Settings > Permissions."
 }
@@ -426,52 +442,98 @@ keep_previous() {
   fi
 }
 
+# Preferences and Keychain items. Never in test mode: they belong to the user, whatever HOME says.
+# Adds what could not be removed to $left.
+remove_settings() {
+  [ "$test_mode" = 0 ] || return 0
+  defaults delete "$bundle_id" >/dev/null 2>&1 || true
+  for s in "Glide custom endpoint" "Glide Anthropic API key" "Glide Bedrock API key" "Glide GitHub access" "Glide saved tasks key"; do
+    # 44 means there is none, or none left. An item can be there once per account, so it goes on until then.
+    n=0 rc=0
+    while [ "$n" -lt 10 ]; do
+      security delete-generic-password -s "$s" >/dev/null 2>&1 || { rc=$?; break; }
+      n=$((n + 1))
+    done
+    [ "$rc" = 0 ] || [ "$rc" = 44 ] || left="$left  the Keychain item \"$s\" (delete it in the Keychain Access app)
+"
+  done
+}
+
 do_uninstall() {
   pick_folder
   app_state
   [ "$foreign" = 0 ] || die 8 "the app in $apps is not Glide." "Remove it yourself if you are sure."
   take_lock
   tidy
+  [ ! -e "$app" ] || quit_app "$app"
+  found=
+  for d in "$HOME/.glide" "$HOME/Library/Application Support/Glide" "$HOME/Library/Logs/Glide"; do
+    [ ! -e "$d" ] || found="$found$d|"
+  done
+  kept="Glide's settings, its permissions in macOS, and the keys it saved in your Keychain"
+  # Asked before the app goes: macOS resets the permissions only of an app it can still find.
+  erase=0
+  oldifs=$IFS
+  if [ "$purge" = 1 ]; then
+    out "These will be deleted for good:"
+    IFS='|'
+    for d in $found; do out "  $d"; done
+    IFS=$oldifs
+    out "  $kept"
+    if ( : </dev/tty ) 2>/dev/null; then
+      printf 'Type y to delete them: ' >/dev/tty
+      read -r answer </dev/tty || answer=
+      case $answer in y | Y) erase=1 ;; esac
+    else
+      erase=unasked
+    fi
+  fi
+  if [ "$erase" = 1 ] && [ "$test_mode" = 0 ]; then
+    tccutil reset All "$bundle_id" >/dev/null 2>&1 || log "permissions not reset"
+  fi
   if [ -e "$app" ]; then
-    quit_app "$app"
     rm -rf "$app"
     say "Removed $app."
+    say "If Glide is still listed in System Settings > General > Login Items, remove it there."
     status=removed
   else
     say "Glide is not installed in $apps."
     status=not-installed
   fi
-  found=
-  for d in "$HOME/.glide" "$HOME/Library/Application Support/Glide" "$HOME/Library/Logs/Glide"; do
-    [ ! -e "$d" ] || found="$found$d|"
-  done
-  [ -n "$found" ] || return 0
-  oldifs=$IFS
+  case $erase in
+    1) ;;
+    unasked)
+      echo "Glide: no terminal to ask on, so your data was kept." >&2
+      return 1
+      ;;
+    *)
+      if [ "$purge" = 1 ]; then say "Your data was kept."
+      elif [ -n "$found" ]; then
+        say "Your Glide data was kept. Add --purge to remove it too:"
+        IFS='|'
+        for d in $found; do say "  $d"; done
+        IFS=$oldifs
+        say "  $kept"
+      fi
+      return 0
+      ;;
+  esac
+  left=
+  # The log is in one of these folders.
+  logfile=
   IFS='|'
-  if [ "$purge" = 0 ]; then
-    say "Your Glide data was kept. Add --purge to remove it too:"
-    for d in $found; do say "  $d"; done
-    IFS=$oldifs
-    return 0
-  fi
-  out "These will be deleted for good:"
-  for d in $found; do out "  $d"; done
+  for d in $found; do
+    rm -rf "$d" 2>/dev/null || left="$left  $d
+"
+  done
   IFS=$oldifs
-  if ! ( : </dev/tty ) 2>/dev/null; then
-    echo "Glide: no terminal to ask on, so your data was kept." >&2
+  remove_settings
+  if [ -n "$left" ]; then
+    printf 'Glide: some of your data could not be removed:\n%s' "$left" >&2
+    status=failed
     return 1
   fi
-  printf 'Type y to delete them: ' >/dev/tty
-  read -r answer </dev/tty || answer=
-  case $answer in
-    y | Y)
-      IFS='|'
-      for d in $found; do rm -rf "$d"; done
-      IFS=$oldifs
-      say "Your Glide data was removed."
-      ;;
-    *) say "Your data was kept." ;;
-  esac
+  say "Your Glide data was removed."
 }
 
 do_list() {
@@ -584,6 +646,8 @@ main() {
   if [ "$check" = 0 ]; then
     mkdir -p "$apps" 2>/dev/null || true
     if [ ! -w "$apps" ] && [ -z "$target" ] && [ -z "${GLIDE_APPS:-}" ]; then
+      other=
+      [ ! -e "$app" ] || other=$app
       apps=$HOME/Applications
       app=$apps/Glide.app
       mkdir -p "$apps"
@@ -689,7 +753,7 @@ EOF
   case $zip in
     *-universal.zip) ;;
     *-"$processor".zip) ;;
-    *) die 5 "this release does not run on this Mac's processor." "Ask the project for a build for your Mac." ;;
+    *) die 5 "this release does not run on this Mac's processor." "Glide needs a Mac with an Apple chip (M1 or later)." ;;
   esac
   step "Checking the release's signature..."
   verify_signature
@@ -721,7 +785,11 @@ EOF
   fi
 
   was_running=0
+  # The new copy quits straight away while another one runs. Another user's Glide does not matter.
+  if [ -n "$other" ] && pgrep -U "$(id -u)" -f "$other/Contents/MacOS/Glide" >/dev/null 2>&1; then quit_app "$other"; fi
+  other_ran=$was_running
   if [ -e "$app" ]; then quit_app "$app"; keep_previous; fi
+  [ "$other_ran" = 0 ] || was_running=1
   # The slow copy happens beside the app; the swap is two renames.
   rm -rf "$apps/Glide.app.new"
   ditto "$work/unzipped/Glide.app" "$apps/Glide.app.new" || die 6 "copying to $apps failed. Your old copy is unchanged." "Check the free disk space and that you can write to $apps."

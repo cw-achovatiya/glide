@@ -22,7 +22,7 @@ The same rules apply to empty states, errors and settings:
 ## 2. First-run guide
 
 ### Shape
-- **Window.** A new `GuideWindow`, built the same way as `SettingsWindow` (Settings.swift:967): an `NSWindow` holding an `NSHostingView`, with `makeTranslucent`, centered, 560 x 460 and not resizable.
+- **Window.** A new `GuideWindow`, built the same way as `SettingsWindow` (Settings.swift:967): an `NSWindow` holding an `NSHostingView`, with `makeTranslucent`, centered, 560 x 540 and not resizable.
 - **Content.** One SwiftUI `GuideView` whose step lives in `@State`. It reuses `Keycap`, `ThemedSwitch`, `theme.ink`/`onInk`, the circle icon from the chat empty state (Chat.swift:149), `ClaudeStatusRow`, `Permission.all`, and the 1-second `TimelineView` polling (Settings.swift:928).
 - **Layout of every step.** A progress row at the top (5 dots, "Step 2 of 5"). Below it: an icon, a title, one or two lines of body text, and the step's own control. The footer has "Set up later" (plain button, left) and a primary button (solid fill, right). The footer keeps its height and its buttons on every step. A step that is not done shows its primary button disabled with the reason; it never hides the button.
 - **When it opens.** On launch, if `Prefs.guideDone == false`. This replaces `if !Permission.allGranted { showSettings(.permissions) }` at App.swift:558. Users who already have every required permission and are signed in skip straight to step 3 the first time, and the guide is marked done if they close it.
@@ -96,13 +96,13 @@ Primary button: **Done**. It sets `guideDone = true` and closes the window.
 The menu footer currently has Settings, Report a problem and Quit (MenuPanel.swift:159). Replace "Report a problem" with a **Help** menu: a SwiftUI `Menu` with the same footer look. Items:
 1. **Show the guide again**
 2. **Things to try**: opens Chat with the example list
-3. **Keyboard shortcuts**: opens Settings > General, scrolled to Shortcuts
+3. **Keyboard shortcuts**: opens Settings > Shortcuts
 4. **Check that everything works**: opens Settings > Permissions and runs the health check
 5. **Report a problem**: same action as now
 
 Chat empty state (Chat.swift:147). Title: **What should Glide do?** Body: "Hold ⌥Space and talk, or type below. Everything Glide does shows up here." Below it, three example chips that send when clicked:
 - "Open Calculator"
-- "Find a flight to Goa next Friday in Chrome"
+- "Find the weather for this weekend"
 - "Summarise the page I'm on"
 
 Use the same chip style as the composer, 30 pt high, truncated to one line.

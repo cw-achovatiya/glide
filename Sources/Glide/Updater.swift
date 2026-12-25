@@ -14,6 +14,30 @@ enum UpdateRejection: Error, Equatable {
     case unsigned, badSignature, badName, wrongProcessor, notNewer, checksum, unpack, contents, identifier, version, developerBuild, codesign
 }
 
+/// Why a check or an install ended without a new version, in the words the user reads.
+enum UpdateFailure: Equatable {
+    case noAnswer, notChecked, noRoom, notReplaced
+
+    init(_ error: Error) {
+        let ns = error as NSError
+        let causes = [ns] + ns.underlyingErrors.map { $0 as NSError }
+        let full = causes.contains {
+            ($0.domain == NSPOSIXErrorDomain && $0.code == Int(ENOSPC)) || ($0.domain == NSCocoaErrorDomain && $0.code == NSFileWriteOutOfSpaceError)
+                || ($0.domain == NSURLErrorDomain && $0.code == NSURLErrorCannotCreateFile)
+        }
+        self = full ? .noRoom : error is UpdateRejection ? .notChecked : .noAnswer
+    }
+
+    var message: String {
+        switch self {
+        case .noAnswer: return "Couldn't reach GitHub, where new versions come from. Check your internet connection, then try again."
+        case .notChecked: return "The new version didn't pass Glide's safety check, so it was not installed. Try again tomorrow."
+        case .noRoom: return "There isn't enough free space on this Mac for the new version. Free up 1 GB, then try again."
+        case .notReplaced: return "Couldn't put the new version in place, so Glide stays on this one. Check that this Mac has free space, then try again."
+        }
+    }
+}
+
 /// The running copy. An update must carry the same identifier and code requirement, or macOS drops Glide's permissions.
 struct InstalledGlide: Sendable {
     let identifier: String
@@ -604,6 +628,8 @@ final class Updater: ObservableObject {
     }
 
     @Published private(set) var state = State.waiting
+    /// What to say while `state` is `failed`.
+    @Published private(set) var failure = UpdateFailure.noAnswer
     @Published private(set) var policy = UpdatePolicy()
     @Published private(set) var lastChecked: Date?
     /// What the running version's release said, kept from the update that installed it.
@@ -612,11 +638,13 @@ final class Updater: ObservableObject {
     private let key: Curve25519.Signing.PublicKey?
     private let location: URL
     private let running: String
-    private var staged: (app: URL, folder: URL, version: String, manual: Bool)?
+    /// `now`: the user pressed Install, so it does not wait until they are away.
+    private var staged: (app: URL, folder: URL, version: String, manual: Bool, now: Bool)?
     private var prepared = false
     private var busy = false
     private var watching = false
     private var isIdle: () -> Bool = { false }
+    private var isFree: () -> Bool = { false }
     private var checkTimer: Timer?
     private var installTimer: Timer?
     private var healthTimer: Timer?
@@ -645,9 +673,11 @@ final class Updater: ObservableObject {
         return key
     }
 
-    func start(isIdle: @escaping () -> Bool) {
+    /// `isFree`: no task, question, dictation or chat draft would be lost, even if the user is looking at Glide.
+    func start(isIdle: @escaping () -> Bool, isFree: (() -> Bool)? = nil) {
         guard isOn else { return }
         self.isIdle = isIdle
+        self.isFree = isFree ?? isIdle
         let parent = location.deletingLastPathComponent(), running = running
         let identifier = Bundle.main.bundleIdentifier ?? "dev.glide.app"
         busy = true
@@ -674,6 +704,7 @@ final class Updater: ObservableObject {
         }
     }
 
+    /// Looks for a new version, or installs the one that is ready.
     func check() { check(manual: true) }
 
     private func checkIfDue() {
@@ -688,10 +719,12 @@ final class Updater: ObservableObject {
     private func check(manual: Bool) {
         guard isOn, let key, !busy else { return }
         if var staged {
-            staged.manual = staged.manual || manual
+            guard manual else { return }
+            staged.manual = true
+            staged.now = true
             self.staged = staged
-            if manual { state = .ready(staged.version) }
-            return
+            state = .ready(staged.version)
+            return installIfIdle()
         }
         busy = true
         state = .checking
@@ -702,7 +735,7 @@ final class Updater: ObservableObject {
             if let installed = InstalledGlide.current() {
                 outcome = await Self.fetch(key: key, installed: installed, policy: policy, skip: skip)
             } else {
-                outcome = .failed
+                outcome = .failed(.notReplaced)
             }
             await MainActor.run {
                 self.policy = policy
@@ -712,7 +745,7 @@ final class Updater: ObservableObject {
     }
 
     enum Outcome: Equatable {
-        case upToDate, ready(app: URL, folder: URL, version: String, notes: String?), failed
+        case upToDate, ready(app: URL, folder: URL, version: String, notes: String?), failed(UpdateFailure)
     }
 
     private func finish(_ outcome: Outcome, manual: Bool) {
@@ -723,11 +756,12 @@ final class Updater: ObservableObject {
         case .upToDate:
             state = .upToDate
             UpdateLog.write("Checked: \(running) is the newest version.")
-        case .failed:
+        case let .failed(why):
+            failure = why
             state = .failed
-            UpdateLog.write("Checked: could not get the new version.")
+            UpdateLog.write("Checked: \(why.message)")
         case let .ready(app, folder, version, notes):
-            staged = (app, folder, version, manual)
+            staged = (app, folder, version, manual, false)
             defaults.set(["version": version, "text": notes ?? ""], forKey: "updateReleaseNotes")
             let waits = !manual && UpdateCheck.isMajorJump(version, from: running)
             state = waits ? .confirm(version) : .ready(version)
@@ -805,7 +839,7 @@ final class Updater: ObservableObject {
             notes = text
         case .limited: link = ReleaseFeed.download
         case .noRelease: return .upToDate
-        case .denied, .failed: return .failed
+        case .denied, .failed: return .failed(.noAnswer)
         }
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("glide-update-\(UUID().uuidString)")
         do {
@@ -824,14 +858,15 @@ final class Updater: ObservableObject {
             return .upToDate
         } catch {
             try? FileManager.default.removeItem(at: folder)
-            return .failed
+            return .failed(UpdateFailure(error))
         }
     }
 
     nonisolated static var configuration: URLSessionConfiguration {
         let c = URLSessionConfiguration.ephemeral
         c.timeoutIntervalForRequest = 30
-        c.timeoutIntervalForResource = 900
+        // GitHub is very slow on some networks; a download that stalls ends after the 30 seconds above.
+        c.timeoutIntervalForResource = 3600
         c.requestCachePolicy = .reloadIgnoringLocalCacheData
         c.waitsForConnectivity = false
         return c
@@ -920,9 +955,15 @@ final class Updater: ObservableObject {
         !watching && idle && (automatic || manual) && (manual || !major)
     }
 
+    /// Someone who pressed Install waits only for work that a restart would lose.
+    nonisolated static func quietEnough(now: Bool, free: Bool, idle: Bool, userIdle: Bool) -> Bool {
+        now ? free : idle && userIdle
+    }
+
     private func installIfIdle() {
         guard let staged, !busy,
-              Self.mayInstall(manual: staged.manual, automatic: Prefs.autoUpdate && policy.autoUpdate, idle: isIdle() && userIdle,
+              Self.mayInstall(manual: staged.manual, automatic: Prefs.autoUpdate && policy.autoUpdate,
+                              idle: Self.quietEnough(now: staged.now, free: isFree(), idle: isIdle(), userIdle: userIdle),
                               major: UpdateCheck.isMajorJump(staged.version, from: running), watching: watching)
         else { return }
         guard prepared else { return prepare(staged.app, version: staged.version, manual: staged.manual) }
@@ -997,6 +1038,7 @@ final class Updater: ObservableObject {
         if let folder = staged?.folder { Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: folder) } }
         staged = nil
         prepared = false
+        failure = .notReplaced
         state = .failed
     }
 
@@ -1014,7 +1056,19 @@ final class Updater: ObservableObject {
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
         p.arguments = ["-c", "for _ in $(seq 300); do kill -0 \"$1\" 2>/dev/null || break; sleep 0.1; done; /usr/bin/open \"$2\"",
                        "sh", String(getpid()), app.path]
-        guard (try? p.run()) != nil else { return }
+        guard (try? p.run()) != nil else {
+            // Not on the main queue: an alert there would hold up everything else that waits for it.
+            return RunLoop.main.perform {
+                MainActor.assumeIsolated {
+                    let alert = NSAlert()
+                    alert.messageText = "Glide couldn't reopen itself"
+                    alert.informativeText = "Quit Glide, then open it again from your Applications folder."
+                    alert.addButton(withTitle: "Quit Glide")
+                    alert.addButton(withTitle: "Not now")
+                    if alert.runModal() == .alertFirstButtonReturn { NSApp.terminate(nil) }
+                }
+            }
+        }
         NSApp.terminate(nil)
     }
 }

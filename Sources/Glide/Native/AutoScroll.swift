@@ -23,6 +23,16 @@ enum StopReason: Equatable, Sendable {
     case windowChanged
     case timeLimit
     case failed
+
+    /// What to tell the user of an end they did not ask for and may not understand.
+    var notice: String? {
+        switch self {
+        case .stopped, .userTouched, .endOfPage: return nil
+        case .windowChanged: return "Scrolling stopped. Keep the pointer on the page while it scrolls."
+        case .timeLimit: return "Scrolling stopped after 10 minutes. Say “scroll slowly” to go on."
+        case .failed: return "Scrolling stopped because Glide couldn't scroll here. Say “scroll slowly” to try again."
+        }
+    }
 }
 
 /// The speed and the stop rules of one slow scroll. Pure: time and what is on screen come in as arguments.
@@ -175,6 +185,8 @@ final class LiveAutoScroll: AutoScrollEnvironment, @unchecked Sendable {
     private var last: Data?
     private var monitor: Any?
     private var quit: NSObjectProtocol?
+    /// Shows why a slow scroll ended by itself. Set once by the app.
+    @MainActor static var onNotice: (String) -> Void = { _ in }
 
     init(desktop: MacDesktop) { self.desktop = desktop }
 
@@ -240,7 +252,7 @@ final class LiveAutoScroll: AutoScrollEnvironment, @unchecked Sendable {
     func screenMoved() async throws -> Bool {
         // The scroll animates for a moment after the event is posted.
         try await Task.sleep(nanoseconds: 150_000_000)
-        let now = try await desktop.frame()
+        let now = try await desktop.capture()
         let before = lock.withLock { () -> Data? in
             defer { last = now }
             return last
@@ -268,6 +280,7 @@ final class LiveAutoScroll: AutoScrollEnvironment, @unchecked Sendable {
             if let quit { NotificationCenter.default.removeObserver(quit) }
             monitor = nil
             quit = nil
+            if let notice = reason.notice { Self.onNotice(notice) }
         }
     }
 
@@ -293,7 +306,7 @@ extension NativeParser {
         "faster": .faster, "scroll faster": .faster, "go faster": .faster, "a bit faster": .faster, "a little faster": .faster,
         "speed up": .faster, "slower": .slower, "scroll slower": .slower, "go slower": .slower, "a bit slower": .slower,
         "a little slower": .slower, "slow down": .slower,
-        "stop": .stop, "stop scrolling": .stop, "enough": .stop, "thats enough": .stop, "that's enough": .stop,
+        "stop": .stop, "stop scrolling": .stop, "pause": .stop, "enough": .stop, "thats enough": .stop, "that's enough": .stop,
     ]
 
     /// Starting needs the whole phrase. "faster" and "stop" only mean something while a scroll is running.

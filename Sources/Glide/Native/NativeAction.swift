@@ -19,6 +19,10 @@ enum NativeAction: Equatable, Sendable {
     case openTrashFolder
     /// Positive scrolls down. Only the spoken commands make this; the model has Instant and the screen tools.
     case scroll(dy: Double)
+    /// Screenfuls instead of an amount; positive scrolls down.
+    case scrollPages(Double)
+    /// A media key. Play and pause are one key, so nobody knows which of the two it did.
+    case media(MediaKey)
     /// A combo from `NativeKeys`, in `Keys.parse` form like "cmd+s".
     case key(combo: String)
     case notificationCenter
@@ -30,10 +34,35 @@ enum NativeAction: Equatable, Sendable {
     case focusWindow(WindowPlace)
 }
 
+/// The raw values are the `system` tool's.
+enum MediaKey: String, Sendable {
+    case playPause = "play_pause", next, previous
+
+    /// NX_KEYTYPE_PLAY, NX_KEYTYPE_NEXT and NX_KEYTYPE_PREVIOUS.
+    var code: Int {
+        switch self {
+        case .playPause: return 16
+        case .next: return 17
+        case .previous: return 18
+        }
+    }
+
+    var done: String {
+        switch self {
+        case .playPause: return "Pressed play/pause"
+        case .next: return "Pressed next track"
+        case .previous: return "Pressed previous track"
+        }
+    }
+}
+
 struct NativeResult: Equatable {
     let ok: Bool
     let message: String
     var detail: [String] = []
+    /// What to tell the user of an open that worked, though its app did not come to the front. Still a failure for the
+    /// model, which has to look before it types.
+    var opened: String?
 
     static func failed(_ message: String) -> NativeResult { NativeResult(ok: false, message: message) }
 
@@ -67,8 +96,11 @@ extension NativeAction {
         case "sleep_display": return .sleepDisplay
         case "screenshot": return .screenshot(selection: args["selection"] as? Bool ?? false)
         case "trash": return .openTrashFolder
+        case "media":
+            guard let key = text("value").flatMap(MediaKey.init) else { throw GlideError("'media' needs a value: play_pause, next or previous") }
+            return .media(key)
         case let other:
-            throw GlideError("unknown 'do' '\(other)'; use open, settings, find, volume, mute, dark_mode, lock, sleep_display, screenshot or trash")
+            throw GlideError("unknown 'do' '\(other)'; use open, settings, find, volume, mute, dark_mode, lock, sleep_display, screenshot, trash or media")
         }
     }
 }

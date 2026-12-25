@@ -57,11 +57,9 @@ enum Activity {
     static func retryLine(_ event: [String: Any]) -> String {
         let attempt = (event["attempt"] as? NSNumber)?.intValue ?? 1
         let most = (event["max_retries"] as? NSNumber)?.intValue ?? 0
-        let seconds = Int((((event["retry_delay_ms"] as? NSNumber)?.doubleValue ?? 0) / 1000).rounded(.up))
         let why = ["rate_limit", "overloaded"].contains(event["error"] as? String ?? "") ? "Claude is busy" : "Claude did not answer"
-        let when = seconds > 0 ? " in \(seconds) s" : ""
-        let count = most > 0 ? " (\(attempt) of \(most))" : ""
-        return "\(why). Trying again\(when)\(count)"
+        let count = most > 0 ? " (try \(attempt) of \(most))" : ""
+        return "\(why). Trying again soon\(count)"
     }
 
     /// The complete lines at the start of `buffer`, removed from it. A line cut off at the end stays for the next read.
