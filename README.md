@@ -97,7 +97,7 @@ Exit codes: 0 done, 1 failed, 2 wrong usage, 3 network, 4 checksum or signature,
 To turn hands-free off, press the stop button on the Listening pill, or say "that's all Glide".
 
 <p align="center">
-  <img src="docs/images/pill-listening.png" width="140" alt="The Listening pill with its stop button">
+  <img src="docs/images/pill-listening.png" width="184" alt="The Listening pill with its stop button">
 </p>
 
 <table>
@@ -156,6 +156,10 @@ With hands-free on, the AI first decides whether your words were meant for Glide
 
 Pick the AI in **Settings > AI**: your Claude plan through Claude Code, a Claude API key, Amazon Bedrock, Antigravity, your ChatGPT plan through Codex (beta), or a server that speaks Claude's protocol, such as OpenRouter, Ollama or LM Studio. Glide looks for these programs when the setup guide reaches its AI step, and after that only when you ask it to.
 
+<p align="center">
+  <img src="docs/images/settings-ai.png" width="520" alt="Settings, AI page: the list of connections and the Check this Mac button">
+</p>
+
 ## What leaves your Mac
 
 | Data | Where it goes |
@@ -174,8 +178,8 @@ Password field contents are never listed. History is kept on your Mac in `~/.gli
 
 | Problem | What to do |
 |---|---|
-| Hands-free hears nothing | Update to 2.0.65 or later, then check **System Settings > Sound > Input** |
-| "Couldn't reach the AI" | Check your internet, then click **Check** next to your AI in **Settings > AI** |
+| Hands-free hears nothing | Check **System Settings > Sound > Input** |
+| Glide can't reach the AI | Check your internet, then open your AI in **Settings > AI** and check it again |
 | macOS could not verify Glide | **System Settings > Privacy & Security > Open Anyway** |
 | The install stops while downloading | Check your connection and run the line again |
 
