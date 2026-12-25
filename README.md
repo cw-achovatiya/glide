@@ -100,7 +100,7 @@ To turn hands-free off, press the stop button on the Listening pill, or say "tha
   <img src="docs/images/pill-listening.png" width="184" alt="The Listening pill with its stop button">
 </p>
 
-<table>
+<table align="center">
 <tr>
 <td width="50%" align="center" valign="top"><img src="docs/images/menu.png" width="320" alt="Glide's menu: Assistant, Voice typing, Hands-free, Chat and settings"><br><sub>Everything is in the menu bar</sub></td>
 <td width="50%" align="center" valign="top"><img src="docs/images/chat.png" width="320" alt="Chat showing a finished weather search and an email reply in progress"><br><sub>Follow along, and add to a task while it runs</sub></td>
