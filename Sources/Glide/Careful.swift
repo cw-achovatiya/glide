@@ -71,6 +71,31 @@ struct Raster {
         return zip(pixels, other.pixels).reduce(0) { $0 + (abs(Int($1.0) - Int($1.1)) > 14 ? 1 : 0) }
     }
 
+    /// Whether something a person would notice differs: a blinking caret is one or two pixels wide, and the first
+    /// `top` rows can be left out for the menu bar's clock.
+    func looksChanged(from other: Raster, skippingTop top: Int = 0) -> Bool {
+        guard width == other.width, height == other.height else { return true }
+        var columns = Set<Int>()
+        for i in (min(max(top, 0), height) * width)..<pixels.count where abs(Int(pixels[i]) - Int(other.pixels[i])) > 14 {
+            columns.insert(i % width)
+            if columns.count > 2 { return true }
+        }
+        return false
+    }
+
+    /// The share of a small square around `point` that differs. 0 for frames of different sizes, which cannot be compared.
+    func changedShare(from other: Raster, around point: CGPoint, reach: Int = 20) -> Double {
+        guard width == other.width, height == other.height,
+              CGRect(x: 0, y: 0, width: width, height: height).contains(point) else { return 0 }
+        let xs = max(0, Int(point.x) - reach)..<min(width, Int(point.x) + reach)
+        let ys = max(0, Int(point.y) - reach)..<min(height, Int(point.y) + reach)
+        var changed = 0
+        for y in ys {
+            for x in xs where abs(Int(pixels[y * width + x]) - Int(other.pixels[y * width + x])) > 14 { changed += 1 }
+        }
+        return Double(changed) / Double(xs.count * ys.count)
+    }
+
     /// Offsets (from the top or left) of the strongest lines crossing this image, strongest first.
     func edges(horizontal: Bool) -> [Int] {
         let along = horizontal ? height : width, across = horizontal ? width : height
@@ -102,6 +127,8 @@ final class CarefulDesktop: Desktop {
     private var actedSinceFrame = false
     /// The last action that failed, and how many times in a row it has.
     private var failing: (action: String, times: Int, at: Date)?
+    /// The last click or typed text, the screen before it, and how many times in a row it has been done to no effect.
+    private var repeated: (action: Action, before: Raster?, times: Int, at: Date)?
     private let userIsTalking: () -> Bool
 
     init(_ base: Desktop, userIsTalking: @escaping () -> Bool = { SpeechActivity.shared.isTalking() }) {
@@ -113,6 +140,7 @@ final class CarefulDesktop: Desktop {
         lock.withLock { actedSinceFrame = false }
         return try await base.frame()
     }
+    func capture() async throws -> Data { try await base.capture() }
     func zoom(x: Double, y: Double, width: Double, height: Double) async throws -> Data {
         try await base.zoom(x: x, y: y, width: width, height: height)
     }
@@ -123,6 +151,33 @@ final class CarefulDesktop: Desktop {
     func blocker(of id: Int, listed: UIElement) async -> String? { await base.blocker(of: id, listed: listed) }
     func frameBounds() -> CGRect? { base.frameBounds() }
     func refusal(for action: Action) async -> String? { await base.refusal(for: action) }
+    func focusLanded(x: Double, y: Double) async -> Bool { await base.focusLanded(x: x, y: y) }
+    func fieldValue(of id: Int) async -> String? { await base.fieldValue(of: id) }
+    func select(_ range: NSRange, in id: Int) async throws {
+        try await logged("select text") { try await base.select(range, in: id) }
+    }
+    func menu(_ path: [String], check: (_ titles: [String], _ spot: Action) async throws -> Void) async throws {
+        try await logged("menu \(path.joined(separator: " > ").prefix(80))") { try await base.menu(path, check: check) }
+    }
+
+    /// For what is not an `Action`: recorded all the same, and it ends a run of repeats like any other step.
+    private func logged(_ name: String, _ body: () async throws -> Void) async throws {
+        let start = Date()
+        lock.withLock {
+            actedSinceFrame = true
+            deadShortcut = nil
+            repeated = nil
+        }
+        // A replay of the recorded steps would leave this one out.
+        Routines.shared.spoil()
+        do {
+            try await body()
+            ActionLog.shared.add(name, ok: true, since: start, note: nil)
+        } catch {
+            ActionLog.shared.add(name, ok: false, since: start, note: error is CancellationError ? "stopped" : error.localizedDescription)
+            throw error
+        }
+    }
 
     func perform(_ action: Action) async throws {
         let start = Date()
@@ -133,8 +188,16 @@ final class CarefulDesktop: Desktop {
             if let f = lock.withLock({ failing }), f.action == exact, f.times >= 2, Date().timeIntervalSince(f.at) < 60 {
                 throw GlideError("This exact step has already failed twice in a row, so it was not tried again. Get there a different way, or tell the user what is blocking you.")
             }
+            let (before, times) = try await repeats(of: action)
             let note = try await run(action)
-            lock.withLock { failing = nil }
+            lock.withLock {
+                failing = nil
+                switch action {
+                case .wait, .move: break
+                case .click, .type: repeated = (action, before, times + 1, Date())
+                default: repeated = nil
+                }
+            }
             Routines.shared.performed(action, ok: true)
             ActionLog.shared.add(name, ok: true, since: start, note: note)
         } catch {
@@ -146,6 +209,44 @@ final class CarefulDesktop: Desktop {
             throw error
         }
     }
+
+    /// The same click, give or take a few pixels, or the same text.
+    static func isSame(_ a: Action, _ b: Action) -> Bool {
+        switch (a, b) {
+        case let (.click(x, y, button, count, flags), .click(x2, y2, button2, count2, flags2)):
+            return button == button2 && count == count2 && flags == flags2 && hypot(x - x2, y - y2) < 8
+        case let (.type(text), .type(text2)):
+            return text == text2
+        default:
+            return false
+        }
+    }
+
+    /// The screen before a click, and how often in a row this step has already been done to no effect. Throws once
+    /// that is twice. The second click must stay allowed: it is the one made with the real mouse.
+    private func repeats(of action: Action) async throws -> (before: Raster?, times: Int) {
+        let last = lock.withLock { repeated }.flatMap { Self.isSame($0.action, action) && Date().timeIntervalSince($0.at) < 60 ? $0 : nil }
+        switch action {
+        case .type(let text):
+            guard let last, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return (nil, 0) }
+            guard last.times < 2 else { throw GlideError("This text was just typed twice, so it was not typed again. Look at what the field holds, then try another way or tell the user.") }
+            return (nil, last.times)
+        case let .click(_, y, _, _, _):
+            let now = try? await fullFrame()
+            guard let last, let before = last.before, let now else { return (now, 0) }
+            let clock = y < Double(now.height) / 25 ? 0 : now.height / 25
+            if now.looksChanged(from: before, skippingTop: clock) { return (now, 0) }
+            guard last.times >= 2 else { return (now, last.times) }
+            // A slow page may only now be reacting.
+            await base.settle()
+            if let later = try? await fullFrame(), later.looksChanged(from: before, skippingTop: clock) { return (later, 0) }
+            throw GlideError("This was done twice and nothing changed, so it was not done again. Try another way, or tell the user.")
+        default:
+            return (nil, 0)
+        }
+    }
+
+    private func fullFrame() async throws -> Raster { try Raster(jpeg: try await base.capture()) }
 
     /// Return sends things. While the user is still speaking, what they want sent may not be finished.
     private func waitUntilUserIsQuiet() async throws {
@@ -242,7 +343,7 @@ final class CarefulDesktop: Desktop {
     }
 
     private func snapshot() async throws -> Raster {
-        try Raster(jpeg: try await base.frame(), width: 160, height: 100)
+        try Raster(jpeg: try await base.capture(), width: 160, height: 100)
     }
 
     /// True as soon as more than a blinking cursor's worth of the screen differs from `before`.

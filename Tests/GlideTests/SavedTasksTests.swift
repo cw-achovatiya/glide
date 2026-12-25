@@ -2,12 +2,13 @@ import Foundation
 import Testing
 @testable import Glide
 
-struct SavedTasksTests {
+final class SavedTasksTests {
     private let key = TaskKey.temporary()
+    private let folder = TestSetup.workdir()
 
-    private func file() -> URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("saved-\(UUID().uuidString).json")
-    }
+    deinit { try? FileManager.default.removeItem(at: folder) }
+
+    private func file() -> URL { folder.appendingPathComponent("saved-\(UUID().uuidString).json") }
 
     private func store() -> SavedTasks { SavedTasks(url: file(), key: key) }
 
@@ -74,7 +75,7 @@ struct SavedTasksTests {
 
         let second = SavedTasks(url: later, key: key)
         #expect(!second.isTrusted(second.all[0]))
-        second.approve(second.all[0])
+        #expect(second.approve(second.all[0]))
         #expect(second.isTrusted(second.all[0]))
     }
 
@@ -83,6 +84,22 @@ struct SavedTasksTests {
         try Data("not json".utf8).write(to: url)
         #expect(SavedTasks(url: url, key: key).save(name: "Leads", request: "Find 10 leads") != nil)
         #expect(try String(contentsOf: url, encoding: .utf8) == "not json")
+    }
+
+    @Test func aTaskThatCouldNotBeWrittenIsNotShownAsSavedOrRemoved() throws {
+        let folder = TestSetup.workdir()
+        let tasks = SavedTasks(url: folder.appendingPathComponent("tasks.json"), key: key)
+        #expect(tasks.save(name: "Leads", request: "Find 10 leads") == nil)
+        try FileManager.default.removeItem(at: folder)
+        #expect(tasks.save(name: "Mail", request: "Open mail") != nil)
+        #expect(tasks.all.map(\.name) == ["Leads"])
+        #expect(tasks.remove(tasks.all[0]) != nil)
+        #expect(tasks.all.map(\.name) == ["Leads"])
+    }
+
+    @Test func anEmptyStepIsNamed() {
+        let steps = [TaskStep(kind: .open, text: "Notes"), TaskStep(kind: .command, text: " ")]
+        #expect(store().save(name: "Start", steps: steps) == "Step 2 is empty.")
     }
 
     @Test func aCommandMayBeAScriptButNeverHideAnything() {

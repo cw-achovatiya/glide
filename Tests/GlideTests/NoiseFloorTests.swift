@@ -24,6 +24,30 @@ struct NoiseFloorTests {
         #expect(floor.speechLevel == 0.05)
     }
 
+    /// Levels end at 1, so a limit of three times the background could never be reached.
+    @Test(arguments: [0.4, 0.8] as [Float]) func speechCanStillBeHeardInALoudRoom(background: Float) {
+        var floor = NoiseFloor()
+        feed(&floor, level: background, seconds: 30)
+        #expect(floor.speechLevel > background)
+        #expect(floor.speechLevel < 1)
+    }
+
+    @Test(arguments: [
+        ("Untertitel der Amara.org-Community", true),
+        ("Thanks for watching!", true),
+        ("(coughing)", true),
+        ("*Musik* ♪", true),
+        ("la la la la la", true),
+        ("Thank you.", false),
+        ("Thanks for watching the kids today", false),
+        ("Send it (the draft) to Priya", false),
+        ("no no no", false),
+        ("5", false),
+    ] as [(String, Bool)])
+    func textMadeUpFromNothingIsRecognised(text: String, invented: Bool) {
+        #expect(SpeechAudio.isInvented(text) == invented)
+    }
+
     @Test func noiseHallucinationsAreRecognised() {
         #expect(SpeechAudio.isNoiseHallucination("Thank you."))
         #expect(SpeechAudio.isNoiseHallucination(" . "))

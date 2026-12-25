@@ -7,6 +7,7 @@ struct FinishGuardTests {
         #expect(!FinishGuard.isStale(.stopped(byAgent: false), working: true, stopping: true), "the Stop being waited for")
         #expect(FinishGuard.isStale(.stopped(byAgent: false), working: false, stopping: false), "a second finish after Stop's fallback")
         #expect(FinishGuard.isStale(.finished("Done."), working: false, stopping: false))
+        #expect(FinishGuard.isStale(.failed("Claude stopped"), working: false, stopping: false), "a late failure after a stop")
         #expect(FinishGuard.isStale(.stopped(byAgent: false), working: true, stopping: false), "a late Stop must not end the next task")
     }
 

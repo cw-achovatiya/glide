@@ -92,7 +92,7 @@ struct MacWindow: WindowDriver {
         self.pid = pid
         ownProcess = pid == getpid()
         guard let app = AXAccess.application(pid, timeout: 3) else { throw GlideError("that window cannot be changed from here") }
-        let all = Self.value(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        let all = Self.windows(of: app)
         // A minimised window can report itself as a dialog, so it counts regardless of subrole.
         let real = all.filter {
             Self.value($0, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole as String || Self.flag($0, kAXMinimizedAttribute)
@@ -116,12 +116,19 @@ struct MacWindow: WindowDriver {
         self.pid = pid
         ownProcess = pid == getpid()
         guard let app = AXAccess.application(pid, timeout: 3) else { throw GlideError("that window cannot be changed from here") }
-        let all = Self.value(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        let all = Self.windows(of: app)
         guard let window = all.first(where: { Self.sameSpot(Self.rect(of: $0), frame) }) else {
             throw GlideError("could not find that window again; it may have moved")
         }
         self.app = app
         self.window = window
+    }
+
+    /// The app's own timeout does not reach its windows, so each gets the same one.
+    private static func windows(of app: AXUIElement) -> [AXUIElement] {
+        let all = value(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        for window in all { AXUIElementSetMessagingTimeout(window, 3) }
+        return all
     }
 
     private static func sameSpot(_ a: CGRect, _ b: CGRect) -> Bool {
@@ -178,12 +185,7 @@ struct MacWindow: WindowDriver {
 
     func transitionPause(leavingFullScreen: Bool) -> Double { leavingFullScreen ? 2.5 : 1 }
 
-    private func frame() -> CGRect {
-        var origin = CGPoint.zero, size = CGSize.zero
-        if let v = Self.value(window, kAXPositionAttribute) { AXValueGetValue(v as! AXValue, .cgPoint, &origin) }
-        if let v = Self.value(window, kAXSizeAttribute) { AXValueGetValue(v as! AXValue, .cgSize, &size) }
-        return CGRect(origin: origin, size: size)
-    }
+    private func frame() -> CGRect { Self.rect(of: window) }
 
     /// The usable area of the screen most of the window is on, in Accessibility's top-left coordinates.
     private func screenArea() async -> CGRect {

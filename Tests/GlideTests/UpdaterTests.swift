@@ -439,6 +439,42 @@ struct UpdaterTests {
         #expect(text.split(separator: "\n").allSatisfy { $0.contains("line ") })
     }
 
+    @Test func pressingInstallWaitsForWorkInProgressButNotForTheUserToLeave() {
+        #expect(Updater.quietEnough(now: true, free: true, idle: false, userIdle: false))
+        #expect(!Updater.quietEnough(now: true, free: false, idle: true, userIdle: true))
+        #expect(!Updater.quietEnough(now: false, free: true, idle: true, userIdle: false))
+        #expect(!Updater.quietEnough(now: false, free: true, idle: false, userIdle: true))
+    }
+
+    @Test func aVerySlowDownloadHasTimeToFinish() {
+        let zip = 16.5 * 1024 * 1024, slow = 8.0 * 1024
+        #expect(Updater.configuration.timeoutIntervalForResource > zip / slow)
+    }
+
+    @Test func aFailedUpdateSaysWhy() {
+        #expect(UpdateFailure(UpdateRejection.checksum) == .notChecked)
+        #expect(UpdateFailure(URLError(.notConnectedToInternet)) == .noAnswer)
+        #expect(UpdateFailure(POSIXError(.ENOSPC)) == .noRoom)
+        #expect(UpdateFailure(NSError(domain: NSCocoaErrorDomain, code: NSFileWriteUnknownError,
+                                      userInfo: [NSUnderlyingErrorKey: POSIXError(.ENOSPC)])) == .noRoom)
+    }
+
+    /// Uninstalling must take every key with it, so the installer's list has to know them all.
+    @Test func removingGlidesDataRemovesEveryKey() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let script = try String(contentsOf: root.appendingPathComponent("scripts/install.sh"), encoding: .utf8)
+        var services = Connection.allCases.compactMap(\.keychainService)
+        #expect(services.count == 3)
+        let sources = root.appendingPathComponent("Sources/Glide")
+        // The others are written out where they are used.
+        for file in try FileManager.default.contentsOfDirectory(at: sources, includingPropertiesForKeys: nil) where file.pathExtension == "swift" {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            services += text.matches(of: #/service: (?:String = )?"([^"]+)"/#).map { String($0.1) }
+        }
+        #expect(services.contains("Glide saved tasks key") && services.contains("Glide GitHub access"))
+        for service in services { #expect(script.contains("\"\(service)\""), "\(service) would stay in the Keychain") }
+    }
+
     @Test func releaseNotesArePlainTextCutShort() {
         let long = String(repeating: "a", count: 5000)
         #expect(ReleaseFeed.notes(in: Data(#"{"name":"Glide 2.0.6","body":"\#(long)"}"#.utf8))?.count == 4000)
@@ -607,7 +643,7 @@ struct UpdaterDownloadTests {
         var (table, zip) = try Self.files(r, base: Self.page, signer: Curve25519.Signing.PrivateKey())
         table[Self.api] = .init(body: Self.releaseJSON(["SHA256SUMS.txt", "SHA256SUMS.txt.sig", zip]))
         FakeGitHub.reset(table)
-        #expect(await Self.fetch(r) == .failed)
+        #expect(await Self.fetch(r) == .failed(.notChecked))
         #expect(!FakeGitHub.seen.contains { $0.url?.lastPathComponent == zip })
     }
 
@@ -627,7 +663,7 @@ struct UpdaterDownloadTests {
         table[Self.page + "SHA256SUMS.txt"] = .init(status: 302, headers: ["Location": "https://evil.example.com/SHA256SUMS.txt"])
         table["https://evil.example.com/SHA256SUMS.txt"] = table[Self.storage + "SHA256SUMS.txt"]
         FakeGitHub.reset(table)
-        #expect(await Self.fetch(r) == .failed)
+        #expect(await Self.fetch(r) == .failed(.noAnswer))
         #expect(!FakeGitHub.seen.contains { $0.url?.host == "evil.example.com" })
     }
 

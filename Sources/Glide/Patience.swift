@@ -17,8 +17,9 @@ final class Patience {
     private var nudged = false
     private var warnedOfLimit = false
 
+    /// `now` stands still while the Mac sleeps, so a closed lid does not make a task look stuck.
     init(nudgeAfter: TimeInterval = 90, giveUpAfter: TimeInterval = 300, taskLimit: TimeInterval = 3600,
-         now: @escaping () -> Date = Date.init) {
+         now: @escaping () -> Date = { Date(timeIntervalSinceReferenceDate: ProcessInfo.processInfo.systemUptime) }) {
         self.nudgeAfter = nudgeAfter
         self.giveUpAfter = giveUpAfter
         self.taskLimit = taskLimit

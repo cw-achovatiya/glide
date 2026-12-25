@@ -39,9 +39,12 @@ struct HealthItem: Identifiable, @unchecked Sendable {
     var fix: String?
     var actionTitle = "Open Settings"
     var action: (() -> Void)?
+    /// What macOS said or where the check looked, only for the copied report.
+    var technical: String?
 
     init(id: String = "", title: String = "", _ status: HealthStatus, _ detail: String,
-         fix: String? = nil, actionTitle: String = "Open Settings", action: (() -> Void)? = nil) {
+         fix: String? = nil, technical: String? = nil, actionTitle: String = "Open Settings", action: (() -> Void)? = nil) {
+        self.technical = technical
         self.id = id
         self.title = title
         self.status = status
@@ -69,23 +72,28 @@ final class HealthCheck: ObservableObject {
     /// Keys App.swift could not register because another app has them: GlideAction raw values, or `askKeyID`.
     nonisolated(unsafe) static var bindFailures: Set<String> = []
     static let askKeyID = "askGlide"
-    /// Oldest Claude Code known to work with Glide.
-    nonisolated static let minimumClaude = "2.0.0"
+    /// Set by App.swift: shows Settings > AI. Called on the main thread.
+    nonisolated(unsafe) static var openAISettings: (() -> Void)?
+    /// Set by App.swift: shows one page of Glide's Settings. Called on the main thread.
+    nonisolated(unsafe) static var openSettings: ((SettingsTab) -> Void)?
+    /// The first Claude Code with `--permission-prompts`, the newest flag Glide passes.
+    nonisolated static let minimumClaude = "2.1.259"
 
     private nonisolated static let timeout = 4.0
 
     nonisolated init() {}
 
-    func run() async {
-        guard !running else { return }
-        running = true
-        defer { running = false }
-        items = []
-        let checks: [(String, String, () async -> HealthItem)] = [
+    private var checks: [(String, String, () async -> HealthItem)] {
+        // macOS answers on a thread of its own.
+        func again(_ id: String) -> @Sendable () -> Void {
+            { [weak self] in Task { @MainActor in await self?.recheck(id) } }
+        }
+        return [
             ("system", "This Mac", { Self.system() }),
-            ("claude", "Claude Code", { await Self.limited { await Self.claude() } }),
-            ("microphone", "Microphone", { await Self.microphone() }),
-            ("speech", "Speech recognition", { Self.speech() }),
+            // A slow shell profile alone may take 15 seconds, and each command after it 10 or 20.
+            ("ai", "AI connection", {await Self.limited(45, "Something that runs each time Terminal opens may be slow.") { await Self.ai() } }),
+            ("microphone", "Microphone", { await Self.microphone(again: again("microphone")) }),
+            ("speech", "Speech recognition", { Self.speech(again: again("speech")) }),
             ("models", "Speech models", { Self.models() }),
             ("speaker", "Speaker", { Self.speaker() }),
             ("accessibility", "Accessibility and keys", { Self.accessibility() }),
@@ -93,12 +101,32 @@ final class HealthCheck: ObservableObject {
             ("shortcuts", "Shortcuts", { Self.shortcuts() }),
             ("keyboard", "Keyboard layout", { Self.keyboard() }),
         ]
-        for (id, title, check) in checks {
-            items.append(HealthItem(id: id, title: title, .running, "Checking…"))
+    }
+
+    /// One row again, in its place, after the user answered macOS's question.
+    private func recheck(_ id: String) async {
+        guard !running, let i = items.firstIndex(where: { $0.id == id }), let (_, title, check) = checks.first(where: { $0.0 == id }) else { return }
+        running = true
+        defer { running = false }
+        items[i] = HealthItem(id: id, title: title, .running, "Checking…")
+        var result = await check()
+        result.id = id
+        result.title = title
+        items[i] = result
+    }
+
+    func run() async {
+        guard !running else { return }
+        running = true
+        defer { running = false }
+        let checks = checks
+        // Every row is there from the start, so none is pushed down while they fill in.
+        items = checks.map { HealthItem(id: $0.0, title: $0.1, .running, "Checking…") }
+        for (i, (id, title, check)) in checks.enumerated() {
             var result = await check()
             result.id = id
             result.title = title
-            items[items.count - 1] = result
+            items[i] = result
         }
     }
 
@@ -128,6 +156,7 @@ final class HealthCheck: ObservableObject {
         for item in ordered(items) {
             lines.append("[\(item.status.label)] \(item.title): \(item.detail)")
             if let fix = item.fix, item.status != .ok { lines.append("    Fix: \(fix)") }
+            if let technical = item.technical { lines.append("    Details: \(technical)") }
         }
         return lines.joined(separator: "\n")
     }
@@ -153,20 +182,31 @@ final class HealthCheck: ObservableObject {
         { if let u = URL(string: url) { NSWorkspace.shared.open(u) } }
     }
 
+    private nonisolated static func settings(_ tab: SettingsTab) -> (() -> Void)? {
+        openSettings.map { open in { open(tab) } }
+    }
+
+    /// The page's name in System Settings, which newer versions of macOS changed.
+    private nonisolated static var screenPane: String {
+        if #available(macOS 15, *) { return "Screen & System Audio Recording" }
+        return "Screen Recording"
+    }
+
     private nonisolated static let privacy = "x-apple.systempreferences:com.apple.preference.security?"
     private nonisolated static let soundPane = "x-apple.systempreferences:com.apple.Sound-Settings.extension"
     private nonisolated static let keyboardPane = "x-apple.systempreferences:com.apple.Keyboard-Settings.extension"
 
-    /// Stops waiting after `timeout` seconds; the work itself may keep going in the background.
-    private static func limited(_ work: @escaping @Sendable () async -> HealthItem) async -> HealthItem {
-        let slow = HealthItem(.warn, "This check took more than \(Int(timeout)) seconds and was stopped.",
+    /// Stops waiting after `seconds`; the work is cancelled, but may keep going in the background.
+    private static func limited(_ seconds: Double = timeout, _ cause: String = "", _ work: @escaping @Sendable () async -> HealthItem) async -> HealthItem {
+        let slow = HealthItem(.warn, "This check took more than \(Int(seconds)) seconds and was stopped.\(cause.isEmpty ? "" : " \(cause)")",
                               fix: "Run the health check again. If it keeps happening, copy the report and send it to whoever is helping you.")
         return await withCheckedContinuation { c in
             let once = Once()
-            Task.detached { let r = await work(); once.run { c.resume(returning: r) } }
+            let running = Task.detached { let r = await work(); once.run { c.resume(returning: r) } }
             Task.detached {
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
                 once.run { c.resume(returning: slow) }
+                running.cancel()
             }
         }
     }
@@ -187,19 +227,6 @@ final class HealthCheck: ObservableObject {
         await withCheckedContinuation { c in DispatchQueue.global().async { c.resume(returning: work()) } }
     }
 
-    private nonisolated static func output(_ path: String, _ arguments: [String]) -> String? {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: path)
-        p.arguments = arguments
-        p.environment = Providers.environment(for: path)
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        p.standardInput = FileHandle.nullDevice
-        guard (try? p.run()) != nil, let data = Providers.output(of: p, out, within: Self.timeout) else { return nil }
-        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
     // MARK: Checks
 
     private static func system() -> HealthItem {
@@ -214,109 +241,118 @@ final class HealthCheck: ObservableObject {
         let detail = "Glide \(version), \(ProcessInfo.processInfo.operatingSystemVersionString), "
             + "\(isArm ? "Apple chip" : "Intel chip"), \(screens) display\(screens == 1 ? "" : "s")."
         guard !rosetta else {
-            return HealthItem(.warn, detail + " Glide is running through Rosetta, which makes speech models slow.",
-                              fix: "Install the Apple chip version of Glide.")
+            return HealthItem(.warn, detail + " This copy of Glide was made for Intel Macs, so turning speech into text is slow.",
+                              fix: "Install Glide again to get the version for Apple chips.", technical: "running through Rosetta")
         }
         return HealthItem(.ok, detail)
     }
 
-    /// Codex (beta): found, answering, and signed in with ChatGPT. Uses none of the plan.
-    nonisolated static func codex() -> HealthItem {
-        guard let path = Providers.find("codex") else {
-            return HealthItem(.fail, "Codex is not installed, so Glide cannot use your ChatGPT plan.",
-                              fix: "Click Install Codex to open its page. Then sign in with ChatGPT, or pick another AI in Settings > AI.",
+    /// The connection chosen in Settings > AI, or for Automatic the first AI that is ready. Uses none of the plan.
+    private nonisolated static func ai() async -> HealthItem {
+        func checked(_ provider: Provider) async -> (ready: Bool, item: HealthItem) {
+            let found = await Providers.detect(provider, refresh: provider != .antigravity || Prefs.provider != "auto")
+            var item = item(found, on: ConnectionMemory.shared.connection(provider))
+            item.technical = found.details.replacingOccurrences(of: "\n", with: "\n    ")
+            return (found.ready, item)
+        }
+        if let chosen = Provider(rawValue: Prefs.provider) { return await checked(chosen).item }
+        let claude = await checked(.claude)
+        if !claude.ready, case let antigravity = await checked(.antigravity), antigravity.ready { return antigravity.item }
+        return claude.item
+    }
+
+    /// What a check of an AI found, with the button that fixes it.
+    nonisolated static func item(_ found: Detection, on connection: Connection) -> HealthItem {
+        // A sentence about a key does not say whose key it is.
+        let name = found.reason == nil ? "" : "\(connection.name): "
+        guard let problem = found.problem else {
+            return HealthItem(.ok, name + found.message + (found.path.map { " Found at \(($0 as NSString).abbreviatingWithTildeInPath)." } ?? ""))
+        }
+        let signIn = "Click Sign in. A window with text opens. Follow the steps there, then come back."
+        switch (problem, found.provider) {
+        // A key, a server or an AWS account of the user's own is put right where it was filled in.
+        case (.notSetUp, _) where found.trouble == .awsSignedOut:
+            return HealthItem(.fail, name + found.message, fix: signIn, actionTitle: "Sign in",
+                              action: { Task { @MainActor in Connections.shared.fix(connection) } })
+        case (.notSetUp, _):
+            return HealthItem(.fail, name + found.message, fix: "Correct it in Settings > AI.", actionTitle: "Open AI settings", action: openAISettings)
+        case (.noServer, .custom):
+            return HealthItem(.fail, name + found.message, fix: "Check that the server is running and that its address in Settings > AI is right.",
+                              actionTitle: "Open AI settings", action: openAISettings)
+        case (.noServer, _) where FriendlyError.usesUnsupportedProxy():
+            return HealthItem(.fail, name + "This Mac uses an automatic or SOCKS proxy, which the AI can't use.",
+                              fix: "Ask your network administrator for a secure web proxy (HTTPS) and add it in System Settings > Network. Then check the internet connection again here.",
+                              actionTitle: "Open Network settings", action: open("x-apple.systempreferences:com.apple.Network-Settings.extension"))
+        case (.noServer, _):
+            return HealthItem(.fail, name + found.message, fix: "Check your internet connection, then run the health check again.")
+        case (.missing, .codex):
+            return HealthItem(.fail, found.message, fix: "Click Install Codex to open its page. Then sign in with ChatGPT, or pick another AI in Settings > AI.",
                               actionTitle: "Install Codex", action: CodexTerminal.openInstallPage)
-        }
-        let version = Codex.run(path, ["--version"])?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !version.isEmpty else { return HealthItem(.fail, "Codex did not answer.", fix: "Run `codex --version` in Terminal.") }
-        switch Codex.signIn(path: path) {
-        case .chatgpt: return HealthItem(.ok, "Installed and signed in with ChatGPT, \(version). Beta.")
-        case .apiKey:
-            return HealthItem(.fail, "Codex is signed in with an API key, which is charged per use.",
-                              fix: "Click Sign in. A Terminal window opens; choose ChatGPT there.",
-                              actionTitle: "Sign in", action: CodexTerminal.signIn)
-        case .signedOut:
-            return HealthItem(.fail, "Codex is not signed in.",
-                              fix: "Click Sign in. A Terminal window opens; choose ChatGPT there.",
-                              actionTitle: "Sign in", action: CodexTerminal.signIn)
-        case .unknown: return HealthItem(.warn, "Glide could not tell if Codex is signed in.", fix: "Run `codex login status` in Terminal.")
-        }
-    }
-
-    private nonisolated static func claude() async -> HealthItem {
-        // Its commands can take 20 seconds: on a dispatch thread, so they never hold one of the few async threads.
-        if Prefs.provider == Provider.codex.rawValue { return await offMain { codex() } }
-        if Prefs.provider == Provider.antigravity.rawValue {
-            return HealthItem(.skipped, "Glide is set to use Antigravity in Settings > AI, so Claude Code is not needed.")
-        }
-        guard let path = Providers.find("claude") else {
-            return HealthItem(.fail, "Claude Code is not installed, so Glide cannot think.",
-                              fix: "Install Claude Code from claude.com/claude-code, then sign in.",
+        case (.missing, .antigravity):
+            return HealthItem(.fail, found.message, fix: "Click Install Antigravity to open its page. Then sign in, or pick another AI in Settings > AI.",
+                              actionTitle: "Install Antigravity", action: ClaudeTerminal.openAntigravityPage)
+        case (.missing, _):
+            return HealthItem(.fail, found.message, fix: "Install Claude Code from claude.com/claude-code, then sign in.",
                               actionTitle: "Open download page", action: ClaudeTerminal.openDownloadPage)
-        }
-        async let status = ClaudeStatus.check()
-        async let versionText = offMain { output(path, ["--version"]) ?? "" }
-        let version = await versionText
-        switch await status {
-        case .signedOut:
-            return HealthItem(.fail, "Claude Code is installed but not signed in.",
-                              fix: "Click Sign in. A Terminal window opens; follow the steps there.",
-                              actionTitle: "Sign in", action: { ClaudeTerminal.run([]) })
-        case .ready:
-            break
-        case .outdated:
-            return HealthItem(.fail, "Claude Code is too old for Glide.", fix: "Click Update now. A Terminal window opens and updates it.",
+        case (.outdated, _):
+            return HealthItem(.fail, found.message, fix: "Click Update now. A window with text opens and updates it. Come back when it says it is done.",
                               actionTitle: "Update now", action: { ClaudeTerminal.run(["update"]) })
-        default:
-            return HealthItem(.warn, "Claude Code is installed, but Glide could not tell if it is signed in.",
-                              fix: "Open the Terminal app, type claude, and check that it starts.")
+        case (.signedOut, .codex), (.paidKey, _):
+            return HealthItem(.fail, found.message, fix: "Click Sign in. A window with text opens. Choose ChatGPT there, then come back.",
+                              actionTitle: "Sign in", action: CodexTerminal.signIn)
+        case (.signedOut, .antigravity):
+            return HealthItem(.fail, found.message, fix: signIn, actionTitle: "Sign in",
+                              action: { ClaudeTerminal.open("agy", ["login"], file: "sign-in-antigravity.command") })
+        case (.signedOut, _):
+            return HealthItem(.fail, found.message, fix: signIn, actionTitle: "Sign in", action: { ClaudeTerminal.run([]) })
+        case (.noQuota, _):
+            return HealthItem(.fail, found.message, fix: "Wait until it resets, or pick another AI in Settings > AI.")
+        case (.noAnswer, _), (.stopped, _):
+            return HealthItem(.warn, found.message, fix: "Open the Terminal app, type \(found.provider.command), and check that it starts.")
         }
-        let shown = version.isEmpty ? "unknown version" : "version \(version.split(separator: " ").first ?? "")"
-        if versionAtLeast(version, minimumClaude) == false {
-            return HealthItem(.fail, "Claude Code is signed in but too old (\(shown)). Glide needs \(minimumClaude) or newer.",
-                              fix: "Click Update now. A Terminal window opens and updates it.",
-                              actionTitle: "Update now", action: { ClaudeTerminal.run(["update"]) })
-        }
-        return HealthItem(.ok, "Installed and signed in, \(shown).")
     }
 
-    private static func microphone() async -> HealthItem {
+    private static func microphone(again: @escaping @Sendable () -> Void) async -> HealthItem {
         let pane = open(privacy + "Privacy_Microphone")
+        guard let device = AVCaptureDevice.default(for: .audio)?.localizedName else {
+            return HealthItem(.warn, "This Mac has no microphone, so you can only type to Glide.",
+                              fix: "To talk to Glide, plug in a microphone or connect a headset, then check again.")
+        }
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized: break
         case .notDetermined:
             return HealthItem(.warn, "Glide has not asked to use the microphone yet.",
-                              fix: "Press Allow next to Microphone below.", actionTitle: "Allow") {
-                AVCaptureDevice.requestAccess(for: .audio) { _ in }
+                              fix: "Press Allow.", actionTitle: "Allow") {
+                AVCaptureDevice.requestAccess(for: .audio) { @Sendable _ in again() }
             }
         default:
             return HealthItem(.fail, "Glide is not allowed to use the microphone, so it cannot hear you.",
                               fix: "Turn on Glide in System Settings > Privacy & Security > Microphone.", action: pane)
         }
-        let device = AVCaptureDevice.default(for: .audio)?.localizedName ?? "Unknown microphone"
         return await limited {
             let r = await offMain { captureOneSecond() }
-            let about = "\(device), \(Int(r.rate / 1000)) kHz"
-            if let error = r.error {
-                return HealthItem(.fail, "\(about). The microphone could not start: \(error).",
+            let technical = "\(Int(r.rate / 1000)) kHz, \(r.buffers) buffers\(r.error.map { ", \($0)" } ?? "")"
+            if r.error != nil {
+                return HealthItem(.fail, "\(device). The microphone could not start.",
                                   fix: "Pick another input in System Settings > Sound > Input, or unplug and replug the microphone.",
-                                  action: open(soundPane))
+                                  technical: technical, action: open(soundPane))
             }
             if r.buffers == 0 {
-                return HealthItem(.fail, "\(about). The microphone sent nothing in one second.",
-                                  fix: "Pick another input in System Settings > Sound > Input, then restart Glide.", action: open(soundPane))
+                return HealthItem(.fail, "\(device). The microphone sent nothing in one second.",
+                                  fix: "Pick another input in System Settings > Sound > Input, then restart Glide.",
+                                  technical: technical, action: open(soundPane))
             }
             if r.peak == 0 {
-                return HealthItem(.fail, "\(about). Your microphone sends no sound: it is muted, blocked or the input volume is at zero.",
+                return HealthItem(.fail, "\(device). Your microphone sends no sound: it is muted, blocked or the input volume is at zero.",
                                   fix: "Raise the input volume in System Settings > Sound > Input, and check any mute switch on the microphone.",
-                                  action: open(soundPane))
+                                  technical: technical, action: open(soundPane))
             }
             if r.peak < 0.001 {
-                return HealthItem(.warn, "\(about). The microphone sends almost no sound.",
+                return HealthItem(.warn, "\(device). The microphone sends almost no sound.",
                                   fix: "Raise the input volume in System Settings > Sound > Input, or move closer to the microphone.",
-                                  action: open(soundPane))
+                                  technical: technical, action: open(soundPane))
             }
-            return HealthItem(.ok, "\(about). Heard sound in a 1-second test (\(r.buffers) buffers).")
+            return HealthItem(.ok, "\(device). Heard sound in a one-second test.", technical: technical)
         }
     }
 
@@ -333,32 +369,37 @@ final class HealthCheck: ObservableObject {
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { return (0, 0, 0, "no input device") }
         let level = Level()
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            guard let channel = buffer.floatChannelData?[0] else { return }
-            var peak: Float = 0
-            for i in 0..<Int(buffer.frameLength) { peak = max(peak, abs(channel[i])) }
-            level.lock.withLock {
-                level.buffers += 1
-                level.peak = max(level.peak, peak)
-            }
-        }
         defer {
             engine.stop()
             input.removeTap(onBus: 0)
         }
-        do { try engine.start() } catch { return (0, 0, format.sampleRate, error.localizedDescription) }
+        do {
+            // A microphone that changes at this moment makes these raise instead of throw.
+            try catching {
+                input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+                    guard let channel = buffer.floatChannelData?[0] else { return }
+                    var peak: Float = 0
+                    for i in 0..<Int(buffer.frameLength) { peak = max(peak, abs(channel[i])) }
+                    level.lock.withLock {
+                        level.buffers += 1
+                        level.peak = max(level.peak, peak)
+                    }
+                }
+                try engine.start()
+            }
+        } catch { return (0, 0, format.sampleRate, error.localizedDescription) }
         Thread.sleep(forTimeInterval: 1)
         return level.lock.withLock { (level.buffers, level.peak, format.sampleRate, nil) }
     }
 
-    private static func speech() -> HealthItem {
+    private static func speech(again: @escaping @Sendable () -> Void) -> HealthItem {
         let pane = open(privacy + "Privacy_SpeechRecognition")
         switch SFSpeechRecognizer.authorizationStatus() {
         case .authorized: break
         case .notDetermined:
             return HealthItem(.warn, "Glide has not asked to use Speech Recognition yet.",
-                              fix: "Press Allow next to Speech Recognition below.", actionTitle: "Allow") {
-                SFSpeechRecognizer.requestAuthorization { _ in }
+                              fix: "Press Allow.", actionTitle: "Allow") {
+                SFSpeechRecognizer.requestAuthorization { @Sendable _ in again() }
             }
         default:
             return HealthItem(.fail, "Glide is not allowed to use Speech Recognition, so your voice cannot become text.",
@@ -367,10 +408,10 @@ final class HealthCheck: ObservableObject {
         let language = Prefs.language
         let name = Locale.current.localizedString(forIdentifier: language) ?? language
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: language)) else {
-            return HealthItem(.fail, "macOS cannot recognise \(name).", fix: "Pick another language in Settings > Voice.")
+            return HealthItem(.fail, "macOS can't turn \(name) into text.", fix: "Pick another language in Settings > Voice.",
+                              actionTitle: "Open Voice settings", action: settings(.voice))
         }
-        let place = recognizer.supportsOnDeviceRecognition ? "runs on this Mac" : "is sent to Apple to be recognised"
-        let detail = "\(name) \(place)."
+        let detail = recognizer.supportsOnDeviceRecognition ? "\(name) is turned into text on this Mac." : "\(name) is sent to Apple to be turned into text."
         if !Permission.dictationOn {
             // Apple's recogniser returns nothing when both Dictation and Siri are off.
             let builtIn = SpeechModelStore.shared.selected == .apple
@@ -398,7 +439,7 @@ final class HealthCheck: ObservableObject {
         if let freeMB { detail += " \(freeMB >= 1000 ? "\(freeMB / 1000) GB" : "\(freeMB) MB") free." }
         if store.state(listening) != .installed || store.state(voice) != .installed {
             return HealthItem(.warn, detail + " The chosen model is not ready, so Glide uses the built-in one.",
-                              fix: "Download the model again in Settings > Voice.")
+                              fix: "Download the model again in Settings > Voice.", actionTitle: "Open Voice settings", action: settings(.voice))
         }
         if !writable {
             return HealthItem(.fail, detail + " Glide cannot save models on this Mac.",
@@ -479,6 +520,11 @@ final class HealthCheck: ObservableObject {
                               action: open(privacy + "Privacy_Accessibility"))
         }
         CFMachPortInvalidate(tap)
+        // macOS keeps keys from every other app while this is on, and no call Glide makes fails.
+        if IsSecureEventInputEnabled() {
+            return HealthItem(.warn, "Another app is hiding your typing from Glide, so its shortcut and answer keys may not work.",
+                              fix: "Leave any password field, lock your password manager, or turn off Secure Keyboard Entry in Terminal's menu. Then check again.")
+        }
         return HealthItem(.ok, "Allowed. Glide can click, type and notice keys.")
     }
 
@@ -486,8 +532,8 @@ final class HealthCheck: ObservableObject {
         let pane = open(privacy + "Privacy_ScreenCapture")
         guard CGPreflightScreenCaptureAccess() else {
             return HealthItem(.fail, "Glide is not allowed to record the screen, so it cannot see what you see.",
-                              fix: "Turn on Glide in System Settings > Privacy & Security > Screen Recording, then restart Glide.",
-                              action: pane)
+                              fix: "Turn on Glide in System Settings > Privacy & Security > \(screenPane), then restart Glide.",
+                              action: Permission.all.first { $0.title == "Screen Recording" }?.ask)
         }
         return await limited {
             do {
@@ -504,9 +550,9 @@ final class HealthCheck: ObservableObject {
                                                    exceptingWindows: []), configuration: config)
                 return HealthItem(.ok, "Allowed. Took a small test picture of your screen (\(image.width)×\(image.height)); it was not kept.")
             } catch {
-                return HealthItem(.fail, "Screen Recording is on, but a test picture failed: \(error.localizedDescription)",
-                                  fix: "In System Settings > Privacy & Security > Screen Recording, turn Glide off and on again, then restart Glide.",
-                                  action: pane)
+                return HealthItem(.fail, "Screen Recording is on, but Glide couldn't take a test picture of your screen.",
+                                  fix: "In System Settings > Privacy & Security > \(screenPane), turn Glide off and on again, then restart Glide.",
+                                  technical: error.localizedDescription, action: pane)
             }
         }
     }
@@ -518,7 +564,12 @@ final class HealthCheck: ObservableObject {
         guard failed.isEmpty else {
             let list = failed.map { "\($0.1) (\($0.2))" }.joined(separator: ", ")
             return HealthItem(.fail, "Another app already uses \(list), so \(failed.count == 1 ? "it does" : "they do") nothing in Glide.",
-                              fix: "Pick a different key in Settings > General > Keys.")
+                              fix: "Pick a different key in Settings > Shortcuts.", actionTitle: "Open Shortcuts settings", action: settings(.shortcuts))
+        }
+        for action in GlideAction.allCases {
+            guard let saved = Shortcuts.shortcut(for: action), let why = Shortcuts.refusal(saved) else { continue }
+            return HealthItem(.warn, "\(action.title): \(why)", fix: "Pick a different key in Settings > Shortcuts.",
+                              actionTitle: "Open Shortcuts settings", action: settings(.shortcuts))
         }
         return HealthItem(.ok, "All \(keys.count) keys work: " + keys.map(\.1).joined(separator: ", ") + ".")
     }
@@ -535,41 +586,30 @@ final class HealthCheck: ObservableObject {
     }
 }
 
-/// The Health check section at the top of Settings > Permissions.
 /// Setup for Codex the way `ClaudeTerminal` does it for Claude: a page to install from, and a Terminal window that signs in.
 enum CodexTerminal {
     static func openInstallPage() {
         if let page = URL(string: "https://github.com/openai/codex") { NSWorkspace.shared.open(page) }
     }
 
-    /// A .command file opens in Terminal without Apple Events permission. Written off the main thread.
-    static func signIn() {
-        DispatchQueue.global(qos: .userInitiated).async {
-            let codex = Providers.find("codex") ?? "codex"
-            let line = ["'" + codex.replacingOccurrences(of: "'", with: "'\\''") + "'", "login"].joined(separator: " ")
-            let file = Journal.home.appendingPathComponent("sign-in-codex.command")
-            do {
-                try FileManager.default.createDirectory(at: Journal.home, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                try "#!/bin/sh\nclear\n\(line)\n".write(to: file, atomically: true, encoding: .utf8)
-                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
-            } catch {
-                VoiceLog.add("Could not write \(file.lastPathComponent): \(error.localizedDescription)")
-                return
-            }
-            DispatchQueue.main.async { NSWorkspace.shared.open(file) }
-        }
-    }
+    static func signIn() { ClaudeTerminal.open("codex", ["login"], file: "sign-in-codex.command") }
 }
 
+/// The Health check card at the top of Settings > Permissions.
 struct HealthCheckSection: View {
     @ObservedObject var health: HealthCheck
 
     var body: some View {
-        Section {
-            ForEach(health.items) { row($0) }
+        SettingsCard("Health check", footer: health.items.isEmpty || health.running
+            ? "Tests every part of Glide on this Mac and says how to fix what doesn't work."
+            : health.summary) {
+            ForEach(health.items) { item in
+                row(item)
+                CardDivider()
+            }
             HStack {
-                Button(health.running ? "Checking…" : "Check everything") { Task { await health.run() } }
-                    .disabled(health.running)
+                BusyButton("Check everything", busy: health.running) { Task { await health.run() } }
+                    .buttonStyle(.glideSecondary)
                 Spacer()
                 Button("Copy report") {
                     NSPasteboard.general.clearContents()
@@ -579,15 +619,10 @@ struct HealthCheckSection: View {
                     alert.informativeText = "Paste it into a message to whoever is helping you. It lists what works on this Mac, not anything you said or asked."
                     alert.runModal()
                 }
+                .buttonStyle(.glideSecondary)
                 .disabled(health.items.isEmpty || health.running)
             }
-        } header: {
-            Text("Health check")
-        } footer: {
-            Text(health.items.isEmpty || health.running
-                 ? "Tests every part of Glide on this Mac and says how to fix what doesn't work."
-                 : health.summary)
-                .foregroundStyle(.secondary)
+            .padding(DS.Space.m)
         }
         .task {
             // Before setup is done it would list problems the user has not had a chance to fix.
@@ -598,20 +633,24 @@ struct HealthCheckSection: View {
     }
 
     private func row(_ item: HealthItem) -> some View {
-        HStack(alignment: .top, spacing: 10) {
+        HStack(alignment: .top, spacing: DS.Space.m) {
             symbol(item.status).frame(width: 20, height: 20)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(item.title)
-                Text(item.detail).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                if let fix = item.fix, item.status != .ok {
-                    Text(fix).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            VStack(alignment: .leading, spacing: DS.Space.xxs) {
+                Text(item.title).font(DS.Font.body).foregroundStyle(DS.text)
+                Group {
+                    Text(item.detail)
+                    if let fix = item.fix, item.status != .ok { Text(fix) }
                 }
+                .font(DS.Font.caption).foregroundStyle(DS.secondary).textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
             }
-            Spacer(minLength: 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
             if let action = item.action, item.status != .ok {
-                Button(item.actionTitle, action: action)
+                Button(item.actionTitle, action: action).buttonStyle(.glideSecondary).fixedSize()
             }
         }
+        .padding(.horizontal, DS.Space.m)
+        .padding(.vertical, DS.Space.s)
     }
 
     /// The symbol stays in place while a check runs (hidden under the spinner), so the result swaps in and bounces once.
@@ -619,9 +658,9 @@ struct HealthCheckSection: View {
         let glyph: (name: String, tint: Color) = switch status {
         case .running: ("circle", .clear)
         case .ok: ("checkmark.circle.fill", Theme.on)
-        case .warn: ("exclamationmark.triangle.fill", .orange)
-        case .fail: ("xmark.circle.fill", .red)
-        case .skipped: ("minus.circle.fill", .secondary)
+        case .warn: ("exclamationmark.triangle.fill", Theme.warn)
+        case .fail: ("xmark.circle.fill", Theme.bad)
+        case .skipped: ("minus.circle.fill", DS.secondary)
         }
         return ZStack {
             StateSymbol(name: glyph.name, key: status).foregroundStyle(glyph.tint)

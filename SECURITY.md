@@ -16,6 +16,10 @@ The report stays private between you and the maintainer. Once it is fixed, the f
 
 Only the latest release gets fixes. Glide releases on every change, so update before you report.
 
+## How updates are checked
+
+Glide's code requirement names only the app's identifier, which any copy can carry, so it proves nothing about who built one. An update is trusted because its checksum is in `SHA256SUMS.txt`, and that list is signed with the key whose public half, `updates.pub`, is inside the app.
+
 ## What is in scope
 
 - **Screen capture**: Glide sharing screen pictures or on-screen text beyond what [README.md](README.md#what-leaves-your-mac) describes, or capturing when no task is running. Password field contents leaving the Mac.

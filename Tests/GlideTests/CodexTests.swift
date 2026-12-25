@@ -46,7 +46,7 @@ struct CodexSafetyTests {
         let args = Codex.arguments(disabled: ["shell_tool", "apps"], otherServers: ["chrome-devtools"], port: 4242)
         #expect(args.first == "app-server")
         #expect(args.contains("--strict-config"))
-        for setting in ["web_search=\"disabled\"", "approval_policy=\"never\"", "sandbox_mode=\"read-only\"", "project_doc_max_bytes=0",
+        for setting in ["web_search=\"disabled\"", "approval_policy=\"never\"", "sandbox_mode=\"read-only\"", "project_doc_max_bytes=0", "notify=[]",
                         "mcp_servers.glide.url=\"http://127.0.0.1:4242/mcp\"", "mcp_servers.glide.default_tools_approval_mode=\"approve\"",
                         "mcp_servers.chrome-devtools.enabled=false"] {
             #expect(args.contains(setting), "missing \(setting)")
@@ -106,8 +106,7 @@ struct CodexSafetyTests {
         esac
         """
         let path = dir.appendingPathComponent("codex").path
-        try script.write(toFile: path, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+        try TestSetup.command(at: path, script)
         return (path, dir.appendingPathComponent("calls.log"), dir)
     }
 
@@ -128,16 +127,19 @@ struct CodexSafetyTests {
         let first = calls(fake.log)
         #expect(first.count == 6, "version, sign-in, two feature lists, two server lists")
         #expect(first.allSatisfy { $0 == home }, "every command saw the login shell's CODEX_HOME: \(first)")
-        // Kept: no command runs again, not even --version or login status.
-        _ = try Codex.prepare(path: fake.path, port: 4242, env: env)
-        #expect(calls(fake.log).count == 6)
+        func commandsRun() throws -> Int {
+            let before = calls(fake.log).count
+            _ = try Codex.prepare(path: fake.path, port: 4242, env: env)
+            return calls(fake.log).count - before
+        }
+        // Kept: no command runs again, not even --version or login status. Tests running beside this one drop every
+        // proof when their own Codex fails, so it gets a few tries.
+        #expect(try (0..<5).contains { _ in try commandsRun() == 0 })
         // The config file in that CODEX_HOME changed: everything is checked again.
         try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: "\(home)/config.toml")
-        _ = try Codex.prepare(path: fake.path, port: 4242, env: env)
-        #expect(calls(fake.log).count == 12)
+        #expect(try commandsRun() == 6)
         Codex.forget()
-        _ = try Codex.prepare(path: fake.path, port: 4242, env: env)
-        #expect(calls(fake.log).count == 18, "a failed start drops the proof")
+        #expect(try commandsRun() == 6, "a failed start drops the proof")
         Codex.forget()
     }
 
@@ -181,17 +183,63 @@ struct CodexGateTests {
         esac
         """#
         let path = dir.appendingPathComponent("codex").path
-        try script.write(toFile: path, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+        try TestSetup.command(at: path, script)
         let gate = Gate(provider: .codex, resolve: { _ in (.codex, path) })
         defer { gate.shutdown() }
         #expect(await gate.judge("open my calendar", working: false) == .act)
     }
 
+    /// Two pages of models, asked for once the thread is ready; the fake answers nothing else.
+    @Test func theModelsOfThePlanAreReadPageByPage() throws {
+        TestSetup.ignoreBrokenPipes()
+        let dir = TestSetup.workdir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let script = #"""
+        #!/bin/sh
+        case "$*" in
+          --version) echo "codex-cli 0.180.0" ;;
+          "login status") echo "Logged in using ChatGPT" >&2 ;;
+          app-server*)
+            while IFS= read -r line; do
+              case "$line" in
+                *'"cursor":"p2"'*) echo '{"id":1000001,"result":{"data":[{"id":"two"}],"nextCursor":null}}' ;;
+                *model*list*) echo '{"id":1000000,"result":{"data":[{"id":"one"}],"nextCursor":"p2"}}' ;;
+                *'"id":1,'*|*'"id":1}'*) echo '{"id":1,"result":{}}' ;;
+                *'"id":2,'*|*'"id":2}'*) echo '{"id":2,"result":{"account":{"type":"chatgpt"}}}' ;;
+                *'"id":3,'*|*'"id":3}'*) echo '{"id":3,"result":{"thread":{"id":"t1"},"approvalPolicy":"never","sandbox":{"type":"readOnly"}}}' ;;
+              esac
+            done ;;
+          *"features list"*) echo "shell_tool stable false" ;;
+          *mcp_servers.glide.url*) echo '[{"name":"glide","enabled":true}]' ;;
+          *"mcp list"*) echo '[]' ;;
+        esac
+        """#
+        let path = dir.appendingPathComponent("codex").path
+        try TestSetup.command(at: path, script)
+        let chat = try CodexChat(path: path, instructions: "", log: StderrLog("test", in: dir), stop: Codex.Cancel())
+        defer { chat.terminate() }
+        #expect(chat.models(within: 10)?.map(\.id) == ["one", "two"])
+    }
+
     @Test func theFirstErrorLineIsTheReason() async throws {
-        let log = StderrLog("test")
+        let dir = TestSetup.workdir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let log = StderrLog("test", in: dir)
         log.pipe.fileHandleForWriting.write(Data("error: unexpected argument '--input-format'\n\nFor more information, try '--help'.\n".utf8))
         #expect(await TestSetup.until(3) { log.reason == "error: unexpected argument '--input-format'" })
+    }
+
+    @Test func aKeyThatArrivesInTwoPiecesIsStillTakenOut() async throws {
+        let dir = TestSetup.workdir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let log = StderrLog("test", in: dir)
+        let kept = { (try? String(contentsOf: dir.appendingPathComponent("test.log"), encoding: .utf8)) ?? "" }
+        log.pipe.fileHandleForWriting.write(Data("invalid key sk-ant-api03-abc".utf8))
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(kept() == "")
+        log.pipe.fileHandleForWriting.write(Data("DEF123456_ghiJKL-789\n".utf8))
+        #expect(await TestSetup.until(3) { kept() == "invalid key [key]\n" })
+        #expect(log.lastLine == "invalid key [key]")
     }
 }
 
@@ -251,7 +299,7 @@ private final class QuietDesktop: Desktop {
 private final class QuietPresenter: Presenter {
     func show(_ text: String) async {}
     func highlight(x: Double, y: Double, width: Double, height: Double, label: String) async {}
-    func confirm(_ summary: String) async -> Bool { false }
+    func confirm(_ summary: String) async -> ConfirmAnswer { .no }
 }
 
 /// Codex's start checks, as slow as they can be: they end only when cancelled, or after `limit` seconds.
@@ -308,6 +356,8 @@ struct AgentCodexStartTests {
         try await Task.sleep(nanoseconds: 500_000_000)
         agent.stop(by: "test")
         #expect(await TestSetup.signalled(slow.cancelled, within: 2))
+        // Events come on the main thread, which other tests can hold for a while.
+        #expect(await TestSetup.until(10) { !events.stops.isEmpty })
         try await Task.sleep(nanoseconds: 500_000_000)
         #expect(events.stops == [false])
         agent.shutdown()
@@ -341,7 +391,9 @@ struct AgentCodexStartTests {
         let agent = Agent(desktop: desktop, server: server, model: "test", provider: .codex,
                           resolve: { _ in (.codex, fake.path) }, prepareCodex: { _, _, _, _ in ["app-server"] }, workdir: dir)
         agent.send("hello")
-        try await Task.sleep(nanoseconds: 2_000_000_000)
+        // The prompt is built, and the fake has answered the handshake that lets Glide write it.
+        #expect(await TestSetup.until(20) { desktop.frames >= 1 && FileManager.default.fileExists(atPath: fake.started) })
+        try await Task.sleep(nanoseconds: 1_000_000_000)
         let done = DispatchSemaphore(value: 0)
         let t0 = Date()
         DispatchQueue.global().async {
@@ -391,8 +443,7 @@ private struct ScriptedAppServer {
         let dir = TestSetup.workdir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let path = dir.appendingPathComponent("fake-codex").path
-        try script(ending, dir: dir.path).write(toFile: path, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+        try TestSetup.command(at: path, script(ending, dir: dir.path))
         let desktop = CountingDesktop(size: 16)
         let server = MCPServer(tools: Tools(desktop: desktop, presenter: QuietPresenter()))
         let agent = Agent(desktop: desktop, server: server, model: "test", provider: .codex,
@@ -489,6 +540,8 @@ private final class CountingDesktop: Desktop, @unchecked Sendable {
 private struct FakeAppServer {
     let dir: URL
     var path: String { dir.appendingPathComponent("codex").path }
+    /// Written once the handshake is answered.
+    var started: String { dir.appendingPathComponent("started").path }
 
     init(answers: Bool) throws {
         dir = FileManager.default.temporaryDirectory.appendingPathComponent("glide-fake-app-server-\(UUID().uuidString)")
@@ -497,8 +550,7 @@ private struct FakeAppServer {
         printf '%s\n' '{"id":1,"result":{}}' '{"id":2,"result":{"account":{"type":"chatgpt"}}}' \
           '{"id":3,"result":{"thread":{"id":"t1"},"approvalPolicy":"never","sandbox":{"type":"readOnly"}}}'
         """#
-        try "#!/bin/sh\n\(answers ? replies : "")\nexec /bin/sleep 20\n".write(toFile: path, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+        try TestSetup.command(at: path, "\(answers ? replies : "")\n: > '\(dir.path)/started'\nexec /bin/sleep 20\n")
     }
 
     func remove() { try? FileManager.default.removeItem(at: dir) }
@@ -537,6 +589,30 @@ struct CodexLinkTests {
         #expect(params?["approvalPolicy"] as? String == "never")
         #expect((params?["environments"] as? [Any])?.isEmpty == true)
         #expect(params?["ephemeral"] as? Bool == true)
+        #expect(params?["developerInstructions"] as? String == "", "the user's own in config.toml must not steer Glide")
+    }
+
+    @Test func anErrorWrittenAsJSONIsShownAsItsWords() {
+        #expect(Codex.readable(#"{"error":{"message":"{\"detail\":\"Too many requests\"}"}}"#) == "Too many requests")
+        #expect(Codex.readable(#"{"error":{"message":"#) == #"{"error":{"message":"#)
+        #expect(Codex.readable(" plain words ") == "plain words")
+        #expect(Codex.failure(["message": #"{"detail":"The refresh token was revoked"}"#]) == FriendlyError.codexSignedOut)
+        let l = ready()
+        _ = l.prompt([["type": "text", "text": "go"]])
+        _ = l.receive(["id": 4, "result": ["turn": ["id": "u1"]]])
+        let done = l.receive(["method": "turn/completed", "params": ["threadId": "t1", "turn":
+            ["id": "u1", "status": "failed", "error": ["message": #"{"error":{"message":"No such model"}}"#]]]])
+        for case .finished(_, let error, _, _) in done { #expect(error == "No such model") }
+        #expect(!done.isEmpty)
+    }
+
+    @Test func theModelListLeavesOutHiddenOnesAndSaysWhereTheNextPageStarts() throws {
+        let page = try #require(Codex.models(in: ["id": 1, "result": ["nextCursor": "c2", "data": [
+            ["id": "a", "model": "gpt-a", "displayName": "GPT A", "hidden": false], ["id": "b", "hidden": true], ["displayName": "no id"],
+        ]]]))
+        #expect(page.models == [KeyCheck.Model(id: "gpt-a", name: "GPT A")])
+        #expect(page.next == "c2")
+        #expect(Codex.models(in: ["id": 1, "error": ["message": "unknown method"]]) == nil)
     }
 
     @Test func anApiKeySignInOrUnsafeSettingsStopTheStart() {
@@ -575,7 +651,7 @@ struct CodexLinkTests {
             for block in ((e["message"] as? [String: Any])?["content"] as? [[String: Any]]) ?? [] { names.append(block["name"] as? String ?? "") }
         }
         #expect(names == ["mcp__glide__act"])
-        #expect(!l.stalled(now: Date().addingTimeInterval(3600)), "a running Glide tool is never a stall")
+        #expect(!l.stalled(now: CodexLink.now.addingTimeInterval(3600)), "a running Glide tool is never a stall")
         for item in [["type": "commandExecution"], ["type": "fileChange"], ["type": "webSearch"], ["type": "dynamicToolCall"],
                      ["type": "mcpToolCall", "server": "other", "tool": "t", "id": "c2"]] {
             let out = l.receive(["method": "item/started", "params": ["threadId": "t1", "item": item]])
@@ -605,11 +681,11 @@ struct CodexLinkTests {
 
     @Test func aTurnThatGoesQuietIsAStallButOnlyWhileBusy() {
         let l = ready()
-        let later = Date().addingTimeInterval(CodexLink.silence + 1)
+        let later = CodexLink.now.addingTimeInterval(CodexLink.silence + 1)
         #expect(!l.stalled(now: later), "idle is not a stall")
         _ = l.prompt([["type": "text", "text": "go"]])
         #expect(l.stalled(now: later))
-        #expect(!l.stalled(now: Date().addingTimeInterval(5)))
+        #expect(!l.stalled(now: CodexLink.now.addingTimeInterval(5)))
     }
 
     @Test func aHandshakeThatNeverAnswersIsAStallFromAColdStart() {
@@ -617,12 +693,12 @@ struct CodexLinkTests {
         _ = l.begin()
         _ = l.prompt([["type": "text", "text": "hi"]])
         #expect(l.busy, "a prompt waiting for the thread keeps the link busy")
-        #expect(!l.stalled(now: Date().addingTimeInterval(5)))
-        #expect(l.stalled(now: Date().addingTimeInterval(CodexLink.handshake + 1)))
+        #expect(!l.stalled(now: CodexLink.now.addingTimeInterval(5)))
+        #expect(l.stalled(now: CodexLink.now.addingTimeInterval(CodexLink.handshake + 1)))
         let idle = link()
         _ = idle.begin()
-        #expect(idle.stalled(now: Date().addingTimeInterval(CodexLink.handshake + 1)), "a start that never finishes is caught with no prompt too")
-        #expect(!ready().stalled(now: Date().addingTimeInterval(CodexLink.handshake + 1)), "a finished handshake never times out")
+        #expect(idle.stalled(now: CodexLink.now.addingTimeInterval(CodexLink.handshake + 1)), "a start that never finishes is caught with no prompt too")
+        #expect(!ready().stalled(now: CodexLink.now.addingTimeInterval(CodexLink.handshake + 1)), "a finished handshake never times out")
     }
 
     @Test func aTurnThatCompletesBeforeItsStartReplyLeavesTheLinkIdle() {
@@ -700,7 +776,9 @@ struct CodexLinkTests {
         _ = l.receive(["id": 4, "result": ["turn": ["id": "u1"]]])
         _ = l.receive(["method": "thread/tokenUsage/updated", "params": ["threadId": "t1", "tokenUsage": ["last": ["inputTokens": 50], "total": ["inputTokens": 100, "cachedInputTokens": 40, "outputTokens": 7]]]])
         let done = l.receive(["method": "turn/completed", "params": ["threadId": "t1", "turn": ["id": "u1", "status": "failed", "error": ["message": "rate limited"]]]])
+        var finished = 0
         for case .finished(let status, let error, let usage, _) in done {
+            finished += 1
             #expect(status == "failed")
             #expect(error == "rate limited")
             #expect(usage["input_tokens"] == 60)
@@ -709,6 +787,7 @@ struct CodexLinkTests {
             let result = Codex.result(status: status, error: error, text: "", usage: usage)
             #expect(result["is_error"] as? Bool == true)
         }
+        #expect(finished == 1)
     }
 
     @Test func aToolResultKeepsItsTextAndFailure() {

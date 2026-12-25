@@ -49,6 +49,32 @@ jobs:
           persist-credentials: false
       - name: Test
         run: swift test --no-parallel
+      # Without these secrets the app is signed ad hoc, as before. docs/RELEASING.md says what each one holds.
+      - name: Import the Developer ID
+        env:
+          CERTIFICATE: ${{ secrets.DEVELOPER_ID_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_PASSWORD }}
+          IDENTITY: ${{ secrets.GLIDE_SIGN_IDENTITY }}
+          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
+          NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+        run: |
+          if [ -z "$CERTIFICATE" ] || [ -z "$IDENTITY" ]; then exit 0; fi
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password=$(uuidgen)
+          printf %s "$CERTIFICATE" | base64 --decode >"$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          echo "GLIDE_SIGN_IDENTITY=$IDENTITY" >>"$GITHUB_ENV"
+          if [ -n "$NOTARY_APPLE_ID" ] && [ -n "$NOTARY_TEAM_ID" ] && [ -n "$NOTARY_PASSWORD" ]; then
+            xcrun notarytool store-credentials glide --apple-id "$NOTARY_APPLE_ID" --team-id "$NOTARY_TEAM_ID" --password "$NOTARY_PASSWORD"
+            echo "GLIDE_NOTARY_PROFILE=glide" >>"$GITHUB_ENV"
+          fi
       - name: Package
         run: |
           test -f updates.pub || { echo "updates.pub is missing, so the app could not check updates." >&2; exit 1; }
@@ -67,6 +93,10 @@ jobs:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
           cp scripts/install.sh dist/install.sh
+          open="open it."
+          if [ -z "${GLIDE_NOTARY_PROFILE:-}" ]; then
+            open="Glide is not notarised by Apple, so open it, click Done, then use System Settings > Privacy & Security > Open Anyway."
+          fi
           gh release create "v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Glide $VERSION" \
-            --notes "macOS 14 or later on Apple Silicon, with Claude Code installed and signed in. Install or update from Terminal: curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/work/scripts/install.sh | sh
-          Or unzip it yourself: Glide is not notarised by Apple, so open it, click Done, then use System Settings > Privacy & Security > Open Anyway. SHA256SUMS.txt holds the checksums, SHA256SUMS.txt.sig their signature. Once installed, Glide updates itself when Settings > General > Update automatically is on."
+            --notes "macOS 14 or later on Apple Silicon, with an AI you already use. Install or update from Terminal: curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/work/scripts/install.sh | sh
+          Or unzip it yourself: $open SHA256SUMS.txt holds the checksums, SHA256SUMS.txt.sig their signature. Once installed, Glide updates itself when Settings > General > Update automatically is on."

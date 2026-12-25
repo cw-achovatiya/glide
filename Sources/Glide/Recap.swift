@@ -1,7 +1,7 @@
 import Foundation
 
-/// The last few exchanges in a line each. A fresh session gets these instead of the old session's
-/// screenshots, so "close it" or "and the second one" still make sense.
+/// The last few exchanges in a line each, the newest answer nearly whole. A fresh session gets these instead of the
+/// old session's screenshots, so "close it" or "make it shorter" still make sense.
 struct Recap {
     private var exchanges: [(asked: String, answered: String)] = []
     /// The last task when it ended part way, with the steps it took, so a new session can carry on from there.
@@ -9,8 +9,22 @@ struct Recap {
 
     /// `steps` are given when the task did not finish: it was stopped, failed, or ended asking the user something.
     mutating func add(asked: String, answered: String, unfinishedSteps steps: [String]? = nil) {
-        exchanges = (exchanges + [(short(spokenText(asked, limit: 400)), short(answered))]).suffix(4)
+        let newest = answered.count > 4000 ? String(answered.prefix(3999)) + "…" : answered
+        exchanges = (exchanges.map { ($0.asked, short($0.answered)) } + [(short(spokenText(asked, limit: 400)), newest)]).suffix(4)
         unfinished = steps.map { (spokenText(asked, limit: 2000), Array($0.suffix(30)).map(short)) }
+    }
+
+    /// The end of a saved chat, after Glide restarts or an earlier chat is opened again. What is already here wins.
+    mutating func seed(_ turns: [ChatLog.Turn]) {
+        guard !hasExchanges, !hasUnfinishedTask else { return }
+        let real = turns.filter { $0.notice != true && $0.outcome != .working && $0.outcome != .replied("Continued below") }
+        for turn in real.suffix(4) {
+            if case .replied(let text) = turn.outcome, text != "Stopped." {
+                add(asked: turn.request, answered: text)
+            } else {
+                add(asked: turn.request, answered: "Stopped part way.", unfinishedSteps: turn.steps.map(\.text))
+            }
+        }
     }
 
     mutating func clear() {

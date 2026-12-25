@@ -14,6 +14,8 @@ struct ConfirmKey: Codable, Equatable {
     static let modifierMask: NSEvent.ModifierFlags = [.control, .option, .shift, .command]
     /// How long after the card appears keys are ignored, so a key already being typed cannot answer it.
     static let settleTime: TimeInterval = 0.4
+    /// How long after the last typed key a plain Yes key still belongs to what is being typed.
+    static let typingPause: TimeInterval = 1.5
 
     private static let names: [UInt16: (label: String, glyph: String)] = [
         36: ("Return", "↩"), 76: ("Enter", "⌤"), 53: ("Esc", "esc"), 48: ("Tab", "⇥"), 49: ("Space", "space"),
@@ -36,7 +38,8 @@ struct ConfirmKey: Codable, Equatable {
     }
 
     init?(string: String) {
-        guard let key = try? JSONDecoder().decode(ConfirmKey.self, from: Data(string.utf8)) else { return nil }
+        // A plain letter saved by an older version would answer from any app while the user types.
+        guard let key = try? JSONDecoder().decode(ConfirmKey.self, from: Data(string.utf8)), !key.typesText else { return nil }
         self = key
     }
 
@@ -58,17 +61,25 @@ struct ConfirmKey: Codable, Equatable {
         code == self.code && flags.intersection(Self.modifierMask).rawValue == modifiers
     }
 
-    /// The Yes and No keys must differ.
-    static func canUse(_ key: ConfirmKey, other: ConfirmKey) -> Bool { key != other }
+    /// Letters, digits, Space and Delete, alone or with Shift: used all the time while writing.
+    private var typesText: Bool {
+        guard NSEvent.ModifierFlags(rawValue: modifiers).isDisjoint(with: [.control, .option, .command]) else { return false }
+        return Self.names[code] == nil || [49, 51, 117].contains(code)
+    }
 
-    /// Yes, No, or nil to let the key through.
-    static func answer(code: UInt16, flags: NSEvent.ModifierFlags, isRepeat: Bool, fromGlide: Bool,
-                       sinceShown: TimeInterval, fullyShown: Bool, yes: ConfirmKey, no: ConfirmKey) -> Bool? {
+    /// The Yes and No keys must differ, and neither may be a key that types.
+    static func canUse(_ key: ConfirmKey, other: ConfirmKey) -> Bool { key != other && !key.typesText }
+
+    /// Yes, No, or nil to let the key through. `writing`: one of Glide's own fields has the keyboard and holds text.
+    static func answer(code: UInt16, flags: NSEvent.ModifierFlags, isRepeat: Bool, fromGlide: Bool, sinceShown: TimeInterval,
+                       sinceTyping: TimeInterval, writing: Bool, fullyShown: Bool, yes: ConfirmKey, no: ConfirmKey) -> Bool? {
         // Glide's own posted keys must never approve, and a held key must not answer.
         guard !isRepeat, !fromGlide, sinceShown >= settleTime else { return nil }
-        if yes.matches(code: code, flags: flags) { return fullyShown ? true : nil }
         if no.matches(code: code, flags: flags) { return false }
-        return nil
+        guard yes.matches(code: code, flags: flags), fullyShown else { return nil }
+        // Return in the middle of writing sends the user's own message; ⌘ and ⌃ keys are never part of the text.
+        let plain = flags.isDisjoint(with: [.control, .command])
+        return plain && (writing || sinceTyping < typingPause) ? nil : true
     }
 }
 
@@ -83,9 +94,16 @@ final class ConfirmKeyCapture {
     private var source: CFRunLoopSource?
     private var monitors: [Any] = []
     private var shownAt = Date.distantFuture
+    private var typedAt = Date.distantPast
+    /// The key that answered and may still be down: its repeats must not reach the app in front.
+    private var held: (code: UInt16, until: Date)?
+    private static let heldLimit: TimeInterval = 2
     private var yes = ConfirmKey.yes
     private var no = ConfirmKey.no
     private var fullyShown: () -> Bool = { false }
+    private var suspended: () -> Bool = { false }
+    private var mayApprove: () -> Bool = { false }
+    private var onUnread: () -> Void = {}
     private var onAnswer: ((Bool) -> Void)?
 
     /// True when this press answers, or just answered, the showing confirmation.
@@ -96,18 +114,42 @@ final class ConfirmKeyCapture {
             || capture.no.matches(code: event.keyCode, flags: event.modifierFlags)
     }
 
-    func start(yes: ConfirmKey, no: ConfirmKey, fullyShown: @escaping () -> Bool, onAnswer: @escaping (Bool) -> Void) {
-        stop()
+    /// `suspended`: neither key answers now. `mayApprove`: false while part of the question is still unseen; the Yes key
+    /// then runs `onUnread` instead, and is kept from the app in front like an answer. `watching` is false in tests.
+    func start(yes: ConfirmKey, no: ConfirmKey, watching: Bool = true, fullyShown: @escaping () -> Bool, suspended: @escaping () -> Bool,
+               mayApprove: @escaping () -> Bool, onUnread: @escaping () -> Void, onAnswer: @escaping (Bool) -> Void) {
+        removeWatchers()
         self.yes = yes
         self.no = no
         self.fullyShown = fullyShown
+        self.suspended = suspended
+        self.mayApprove = mayApprove
+        self.onUnread = onUnread
         self.onAnswer = onAnswer
         shownAt = Date()
+        typedAt = .distantPast
+        guard watching else { return }
+        // Hardware keys only: what Glide types is not the user writing.
+        typedAt = Date(timeIntervalSinceNow: -CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown))
         Self.live = self
         if !installTap() { installMonitors() }
     }
 
     func stop() {
+        onAnswer = nil
+        if Self.live === self { Self.live = nil }
+        guard let tap, held != nil else { return removeWatchers() }
+        // Strongly held: the tap points at this object until it is removed.
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.heldLimit) {
+            MainActor.assumeIsolated { if self.tap === tap { self.removeIfStopped() } }
+        }
+    }
+
+    private func removeIfStopped() {
+        if Self.live !== self { removeWatchers() }
+    }
+
+    private func removeWatchers() {
         if let tap {
             CGEvent.tapEnable(tap: tap, enable: false)
             CFMachPortInvalidate(tap)
@@ -117,8 +159,6 @@ final class ConfirmKeyCapture {
         source = nil
         monitors.forEach(NSEvent.removeMonitor)
         monitors = []
-        onAnswer = nil
-        if Self.live === self { Self.live = nil }
     }
 
     /// An active tap can swallow the key so the app in front never gets it. Needs Accessibility.
@@ -130,7 +170,7 @@ final class ConfirmKeyCapture {
             return swallow ? nil : Unmanaged.passUnretained(event)
         }
         guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-                                          eventsOfInterest: CGEventMask(1 << CGEventType.keyDown.rawValue),
+                                          eventsOfInterest: CGEventMask(1 << CGEventType.keyDown.rawValue | 1 << CGEventType.keyUp.rawValue),
                                           callback: callback, userInfo: Unmanaged.passUnretained(self).toOpaque())
         else { return false }
         let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
@@ -157,8 +197,16 @@ final class ConfirmKeyCapture {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return false
         }
-        guard type == .keyDown else { return false }
-        return decide(code: UInt16(event.getIntegerValueField(.keyboardEventKeycode)),
+        let code = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+        guard type == .keyDown else {
+            if held?.code == code {
+                held = nil
+                // Not from inside the tap's own callback.
+                DispatchQueue.main.async { self.removeIfStopped() }
+            }
+            return false
+        }
+        return decide(code: code,
                       flags: NSEvent.ModifierFlags(rawValue: UInt(event.flags.rawValue)),
                       isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
                       pid: event.getIntegerValueField(.eventSourceUnixProcessID), stamp: event.timestamp)
@@ -169,16 +217,37 @@ final class ConfirmKeyCapture {
                pid: event.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) ?? 0, stamp: event.cgEvent?.timestamp ?? 0)
     }
 
-    private func decide(code: UInt16, flags: NSEvent.ModifierFlags, isRepeat: Bool, pid: Int64, stamp: CGEventTimestamp) -> Bool {
-        guard let onAnswer,
-              let value = ConfirmKey.answer(code: code, flags: flags, isRepeat: isRepeat, fromGlide: pid == Int64(getpid()),
-                                            sinceShown: Date().timeIntervalSince(shownAt), fullyShown: fullyShown(), yes: yes, no: no)
-        else { return false }
+    /// True when the key is Glide's and must not reach the app in front.
+    func decide(code: UInt16, flags: NSEvent.ModifierFlags = [], isRepeat: Bool = false, pid: Int64 = 0, stamp: CGEventTimestamp = 0, now: Date = Date()) -> Bool {
+        if let held, held.code == code, isRepeat, now < held.until { return true }
+        guard let onAnswer else { return false }
+        let fromGlide = pid == Int64(getpid())
+        let answer = suspended() ? nil : ConfirmKey.answer(code: code, flags: flags, isRepeat: isRepeat, fromGlide: fromGlide,
+                                                           sinceShown: now.timeIntervalSince(shownAt), sinceTyping: now.timeIntervalSince(typedAt),
+                                                           writing: Self.writing, fullyShown: fullyShown(), yes: yes, no: no)
+        guard let value = answer else {
+            // A Yes key that was let through is not typing, or pressing it again would never answer.
+            if !fromGlide, flags.isDisjoint(with: [.control, .command]), !yes.matches(code: code, flags: flags) { typedAt = now }
+            return false
+        }
+        Self.answeredStamp = stamp
+        held = (code, now.addingTimeInterval(Self.heldLimit))
+        // Outside the tap callback, as the answer is.
+        if value, !mayApprove() {
+            DispatchQueue.main.async { self.onUnread() }
+            return true
+        }
         // Only the first press counts; the card closes outside the tap callback.
         self.onAnswer = nil
-        Self.answeredStamp = stamp
         DispatchQueue.main.async { onAnswer(value) }
         return true
+    }
+
+    /// The user is writing in one of Glide's own fields, so Return sends those words. An empty field is not enough:
+    /// Chat keeps the cursor after a request is sent, and Return must still answer from there.
+    private static var writing: Bool {
+        guard let text = NSApp?.keyWindow?.firstResponder as? NSTextView, text.isEditable else { return false }
+        return !text.string.isEmpty || text.hasMarkedText()
     }
 }
 
@@ -188,12 +257,17 @@ struct ConfirmKeyButton: View {
     let other: ConfirmKey
     let standard: ConfirmKey
     @State private var monitor: Any?
+    /// The key just pressed cannot be used: it types text, or already is the other answer.
+    @State private var refused = false
+    @StateObject private var hover = HoverState()
 
     var body: some View {
         HStack(spacing: 6) {
             Button(action: { monitor == nil ? listen() : stopListening() }) {
-                Text(monitor == nil ? key.label : "Press a key…").lineLimit(1).truncationMode(.tail).frame(width: 96)
+                Text(monitor == nil ? key.label : refused ? "Try another…" : "Press a key…").lineLimit(1).truncationMode(.tail).frame(width: 96)
             }
+            .help("Pick a key that does not type text and is not the other answer, such as Return, F5 or ⌘Y.")
+            .onHover { hover.on = $0 }
             Button("Reset") {
                 stopListening()
                 key = standard
@@ -201,10 +275,18 @@ struct ConfirmKeyButton: View {
             .disabled(key == standard || !ConfirmKey.canUse(standard, other: other))
         }
         .onDisappear { stopListening() }
+        // Closing Settings does not end this view, so losing the keyboard must also end the wait for a key.
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in stopListening() }
     }
 
     private func listen() {
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+        refused = false
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown]) { event in
+            if event.type == .leftMouseDown {
+                // A click on the button itself is left to its own action, which turns the wait off.
+                if !hover.on { stopListening() }
+                return event
+            }
             if event.keyCode == 53 && event.modifierFlags.intersection(ConfirmKey.modifierMask).isEmpty {
                 stopListening()
                 return nil
@@ -212,6 +294,7 @@ struct ConfirmKeyButton: View {
             let picked = ConfirmKey(event: event)
             guard ConfirmKey.canUse(picked, other: other) else {
                 NSSound.beep()
+                refused = true
                 return nil
             }
             key = picked
@@ -221,7 +304,8 @@ struct ConfirmKeyButton: View {
     }
 
     private func stopListening() {
-        if let monitor { NSEvent.removeMonitor(monitor) }
-        monitor = nil
+        guard let monitor else { return }
+        NSEvent.removeMonitor(monitor)
+        self.monitor = nil
     }
 }

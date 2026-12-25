@@ -70,11 +70,14 @@ enum ModelTier {
         zip(words, words.dropFirst()).contains { Int($0) != nil && Int($1) == nil }
     }
 
-    /// A final reply that says the task was not done, so the selected model should try it.
+    /// A final reply that says the task was not done, so the selected model should try it. Only its first sentence
+    /// counts: "Replied to 3 mails. I couldn't find any others." is a finished task.
     static func gaveUp(_ reply: String) -> Bool {
-        let text = reply.lowercased().replacingOccurrences(of: "’", with: "'")
+        let text = reply.lowercased().replacingOccurrences(of: "’", with: "'").trimmingCharacters(in: .whitespacesAndNewlines)
+        let end = text.range(of: #"[.!?]\s|\n"#, options: .regularExpression)?.lowerBound ?? text.endIndex
+        let first = text[..<end]
         let phrases = ["i couldn't", "i could not", "i can't", "i cannot", "i was unable", "i'm unable", "i am unable",
-                       "i wasn't able", "i was not able", "i'm not able", "i am not able", "unable to"]
-        return phrases.contains { text.contains($0) }
+                       "i wasn't able", "i was not able", "i'm not able", "i am not able"]
+        return first.hasPrefix("unable to") || phrases.contains { first.contains($0) }
     }
 }

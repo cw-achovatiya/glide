@@ -35,7 +35,8 @@ struct TaskRunnerTests {
     }
 
     @Test func nothingFollowsAnAskStepThatDidNotFinish() async {
-        for (reply, expected) in [(TaskRunner.Answer.question, TaskRunner.Outcome.failed("“Start” stopped at step 1. Glide needs your answer first")),
+        for (reply, expected) in [(TaskRunner.Answer.question("There are two.\nWhich account should I use?"),
+                                   TaskRunner.Outcome.failed("“Start” stopped at step 1. Glide asked: Which account should I use? Answer, then run the task again.")),
                                   (.failed("No network"), .failed("“Start” stopped at step 1. No network")), (.stopped, .stopped)] {
             let calls = Calls()
             calls.reply = reply
@@ -56,8 +57,9 @@ struct TaskRunnerTests {
         let calls = Calls()
         var server = command("npm run dev")
         server.keepRunning = true
-        let outcome = await run([command("echo one > \"$TMPDIR/glide-order\""), server, TaskStep(kind: .open, text: "Notes"),
-                                 command("cat \"$TMPDIR/glide-order\"; rm \"$TMPDIR/glide-order\"")], calls)
+        let file = "\"$TMPDIR/glide-order-\(UUID().uuidString)\""
+        let outcome = await run([command("echo one > \(file)"), server, TaskStep(kind: .open, text: "Notes"),
+                                 command("cat \(file); rm \(file)")], calls)
         #expect(outcome == .done("one"))
         #expect(calls.terminal == ["npm run dev"])
         #expect(calls.opened == ["Notes"])
@@ -67,14 +69,19 @@ struct TaskRunnerTests {
     @Test func aFailedStepStopsTheTaskAndSaysWhy() async {
         let calls = Calls()
         let outcome = await run([command("echo no such thing >&2; exit 3"), TaskStep(kind: .open, text: "Notes")], calls)
-        #expect(outcome == .failed("“Start” stopped at step 1. no such thing"))
+        #expect(outcome == .failed("“Start” stopped at step 1. The command did not work. It said: “no such thing” Check it in Settings > Saved tasks."))
         #expect(calls.opened.isEmpty)
-        #expect(await run([command("true", folder: "/no/such/folder")]) == .failed("“Start” stopped at step 1. There is no folder /no/such/folder"))
+        #expect(await run([command("true", folder: "/no/such/folder")]) == .failed("“Start” stopped at step 1. The folder /no/such/folder does not exist. Choose another in Settings > Saved tasks."))
+    }
+
+    @Test func aCommandReadsAccentsUnlessTheUserSetALanguage() {
+        #expect(TaskRunner.withUTF8(["PATH": "/bin"]) == ["PATH": "/bin", "LC_CTYPE": "UTF-8"])
+        #expect(TaskRunner.withUTF8(["LANG": "ja_JP.UTF-8"]) == ["LANG": "ja_JP.UTF-8"])
     }
 
     @Test func aSlowCommandIsEnded() async {
         let began = Date()
-        #expect(await run([command("sleep 30", timeout: 1)]) == .failed("“Start” stopped at step 1. It took longer than 1 seconds"))
+        #expect(await run([command("sleep 30", timeout: 1)]) == .failed("“Start” stopped at step 1. The command took longer than 1 second, so Glide ended it. Give it more time in Settings > Saved tasks."))
         #expect(Date().timeIntervalSince(began) < 10)
     }
 
@@ -105,6 +112,30 @@ struct TaskRunnerTests {
         #expect(await run([command("yes | head -c 5000000; echo; echo end")]) == .done("end"))
     }
 
+    /// Slow enough that the test itself cannot fill the disk.
+    @Test func aCommandThatNeverStopsPrintingIsEnded() async {
+        let endless = "while true; do printf '%01000d' 0; sleep 0.01; done"
+        let finished = await TaskRunner.execute("/bin/zsh", ["-c", endless], in: "/", seconds: 20, outputCap: 5_000)
+        #expect(finished.printedTooMuch)
+        #expect(!finished.timedOut)
+    }
+
+    /// A cancel alone gives a command two seconds to end, which a quitting app does not have.
+    @Test func quittingEndsACommandThatIgnoresTheStop() async throws {
+        let commands = TaskRunner.Commands()
+        let pidFile = FileManager.default.temporaryDirectory.appendingPathComponent("glide-pid-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: pidFile) }
+        let stubborn = "trap '' TERM; echo $$ > '\(pidFile.path)'; while true; do sleep 1; done"
+        let task = Task { await TaskRunner.execute("/bin/zsh", ["-c", stubborn], in: "/", seconds: 30, commands: commands) }
+        func pid() -> pid_t { pid_t((try? String(contentsOf: pidFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? 0 }
+        try #require(await TestSetup.until(20) { pid() > 0 })
+        let began = ContinuousClock.now
+        commands.endAll()
+        #expect(began.duration(to: .now) < .seconds(1.5))
+        #expect(await TestSetup.until(1) { kill(pid(), 0) != 0 })
+        _ = await task.value
+    }
+
     @Test func riskyAndMarkedStepsAskAndNoMeansNothingRuns() async {
         let calls = Calls()
         #expect(await run([command("sudo true")], calls, answer: false) == .stopped)
@@ -114,6 +145,22 @@ struct TaskRunnerTests {
         #expect(await run([command("echo hi")], askFirst: true, calls, answer: false) == .stopped)
         #expect(calls.asked.count == 3)
         #expect(calls.opened.isEmpty)
+    }
+
+    @Test func aStepWaitsUntilTheMacIsReadyAndStopEndsTheWait() async {
+        let calls = Calls()
+        var locked = false
+        var held = actions(calls)
+        held.ready = { while locked, !Task.isCancelled { try? await Task.sleep(nanoseconds: 10_000_000) } }
+        held.open = { calls.opened.append($0); locked = true; return nil }
+        let steps = [TaskStep(kind: .open, text: "Notes"), TaskStep(kind: .open, text: "Mail")]
+        let task = Task { [held] in await TaskRunner.run(SavedTask(name: "Start", steps: steps), askFirst: false, actions: held) }
+        #expect(await TestSetup.until(5) { locked })
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        #expect(calls.opened == ["Notes"])
+        task.cancel()
+        #expect(await task.value == .stopped)
+        #expect(calls.opened == ["Notes"])
     }
 
     @Test func theFolderStaysOneWordInTerminal() {

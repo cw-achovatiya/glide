@@ -118,5 +118,315 @@ struct ProviderCheckTests {
         #expect(env["ANTHROPIC_BASE_URL"] == "http://localhost:11434")
         #expect(env["ANTHROPIC_AUTH_TOKEN"] == "none")
         #expect(Providers.customEnvironment(url: "u", model: "m", token: "sk-1")["ANTHROPIC_AUTH_TOKEN"] == "sk-1")
+        #expect(Providers.customEnvironment(url: "http://example.com", model: "m", token: "sk-1")["ANTHROPIC_AUTH_TOKEN"] == "none", "in the clear")
+        #expect(Providers.customEnvironment(url: "http://localhost:1", model: "m", token: "sk-1")["ANTHROPIC_AUTH_TOKEN"] == "sk-1")
+    }
+
+    @Test func aNoticeAroundTheAnswerIsSkipped() {
+        let noisy = "npm notice {new version}\n{\n  \"loggedIn\": true\n}\nWarning: old terminal\n"
+        #expect(Providers.object(in: Data(noisy.utf8))?["loggedIn"] as? Bool == true)
+        #expect(Providers.object(in: Data("nothing here".utf8)) == nil)
+    }
+
+    private func picked(claude: Detection.Problem?, antigravity: Detection.Problem?, limited: Bool = false) -> Result<Provider, Error> {
+        Result {
+            try Providers.pick(claudeLimited: limited) { provider in
+                Detection(provider: provider, path: "/bin/\(provider.command)", problem: provider == .claude ? claude : antigravity)
+            }.0
+        }
+    }
+
+    @Test func automaticLeavesClaudeWhileItsLimitIsUsedUp() throws {
+        #expect(try picked(claude: nil, antigravity: nil, limited: true).get() == .antigravity)
+        #expect(try picked(claude: nil, antigravity: .missing, limited: true).get() == .claude, "nothing else works, so it says why")
+    }
+
+    @Test func automaticTakesClaudeThenAntigravity() throws {
+        #expect(try picked(claude: nil, antigravity: nil).get() == .claude)
+        for problem in [Detection.Problem.missing, .signedOut, .outdated, .noAnswer] {
+            #expect(try picked(claude: problem, antigravity: nil).get() == .antigravity)
+        }
+    }
+
+    @Test(arguments: [
+        (Detection.Problem.signedOut, FriendlyError.signedOut), (.outdated, FriendlyError.update),
+        (.noAnswer, FriendlyError.noAnswer), (.missing, FriendlyError.noAI),
+    ])
+    func withNoAIReadyTheErrorSaysWhatIsWrongWithClaude(problem: Detection.Problem, message: String) {
+        guard case .failure(let error) = picked(claude: problem, antigravity: .noQuota) else {
+            Issue.record("an AI that is not ready was picked")
+            return
+        }
+        #expect(error.localizedDescription == message)
+    }
+}
+
+struct AutomaticTests {
+    /// What is remembered, what a check would find now, and which commands are on this Mac.
+    private final class Mac {
+        var last: [Provider: Detection] = [:]
+        var now: [Provider: Detection.Problem?] = [.claude: .missing, .antigravity: .missing]
+        var removed: Set<Provider> = []
+        var checked: [Provider] = [], later: [Provider] = []
+
+        func found(_ provider: Provider, _ problem: Detection.Problem?, age: TimeInterval = 0) -> Detection {
+            Detection(provider: provider, path: problem == .missing ? nil : "/bin/\(provider.command)", problem: problem, checkedAt: Date() - age)
+        }
+
+        func pick(limited: Bool = false) throws -> Provider {
+            try Providers.Automatic(last: { self.last[$0] }, check: { provider in
+                self.checked.append(provider)
+                let found = self.found(provider, self.now[provider] ?? nil)
+                self.last[provider] = found
+                return found
+            }, checkLater: { self.later.append($0) }, place: { provider in
+                self.removed.contains(provider) || self.last[provider]?.path == nil ? nil : "/bin/\(provider.command)"
+            }, isGone: { self.last[$0] = self.found($0, .missing) }).pick(claudeLimited: limited).0
+        }
+    }
+
+    /// Screenshots must not go to Google only because the Claude account in use has no result yet.
+    @Test func aClaudeAccountThatWasNeverCheckedIsCheckedFirst() throws {
+        let mac = Mac()
+        mac.last[.antigravity] = mac.found(.antigravity, nil)
+        mac.now[.claude] = .some(nil)
+        #expect(try mac.pick() == .claude)
+        #expect(mac.checked == [.claude])
+    }
+
+    @Test func aRequestDoesNotWaitWhileAnAIWorks() throws {
+        let mac = Mac()
+        mac.last = [.claude: mac.found(.claude, nil, age: 90_000), .antigravity: mac.found(.antigravity, .missing)]
+        #expect(try mac.pick() == .claude)
+        #expect(mac.checked.isEmpty && mac.later.isEmpty)
+    }
+
+    @Test func anOldProblemIsLookedAtAgainBehindTheRequest() throws {
+        let mac = Mac()
+        mac.last = [.claude: mac.found(.claude, .signedOut, age: 700), .antigravity: mac.found(.antigravity, nil)]
+        #expect(try mac.pick() == .antigravity)
+        #expect(mac.later == [.claude])
+        mac.last[.claude] = mac.found(.claude, .signedOut, age: 60)
+        #expect(try mac.pick() == .antigravity)
+        #expect(mac.later == [.claude] && mac.checked.isEmpty)
+    }
+
+    @Test func withNothingReadyEverythingIsCheckedBeforeSayingSo() throws {
+        let mac = Mac()
+        mac.last = [.claude: mac.found(.claude, .missing), .antigravity: mac.found(.antigravity, .noQuota)]
+        #expect(throws: GlideError.self) { try mac.pick() }
+        #expect(mac.checked == [.claude, .antigravity], "once each")
+        mac.now[.antigravity] = .some(nil)
+        #expect(try mac.pick() == .antigravity)
+    }
+
+    @Test func anAIThatWasUninstalledMakesWayForTheOther() throws {
+        let mac = Mac()
+        mac.last = [.claude: mac.found(.claude, nil), .antigravity: mac.found(.antigravity, nil)]
+        mac.removed = [.claude]
+        #expect(try mac.pick() == .antigravity)
+        #expect(mac.last[.claude]?.problem == .missing)
+        mac.last = [.claude: mac.found(.claude, .missing), .antigravity: mac.found(.antigravity, nil)]
+        mac.removed = [.antigravity]
+        mac.now[.claude] = .some(nil)
+        #expect(try mac.pick() == .claude)
+    }
+}
+
+struct FindingCommandsTests {
+    /// Folders inside a private one, each with an executable `claude` unless named in `empty`.
+    private func folders(_ names: [String], in root: URL, empty: Set<String> = []) throws -> [String] {
+        try names.map { name in
+            let dir = root.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            if !empty.contains(name) {
+                FileManager.default.createFile(atPath: dir.appendingPathComponent("claude").path, contents: Data(), attributes: [.posixPermissions: 0o755])
+            }
+            return dir.path
+        }
+    }
+
+    @Test func aCopyTooOldIsPassedOverForANewerOneOnThePath() throws {
+        let root = TestSetup.workdir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let f = try folders(["usual", "path"], in: root)
+        let old = "\(f[0])/claude", new = "\(f[1])/claude"
+        #expect(Providers.find("claude", folders: [f[0]], loginPath: f[1], tooOld: { $0 == old }) == new)
+        #expect(Providers.find("claude", folders: [f[0]], loginPath: f[1], tooOld: { _ in true }) == old, "so it can be updated")
+        #expect(Providers.find("claude", folders: [f[0]], loginPath: "", tooOld: { _ in false }) == old)
+    }
+
+    @Test func theLoginShellIsReadOnlyWhenTheUsualFoldersDoNotHaveIt() throws {
+        let root = TestSetup.workdir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let f = try folders(["usual", "none", "path"], in: root, empty: ["none"])
+        var reads = 0
+        func path() -> String {
+            reads += 1
+            return f[2]
+        }
+        #expect(Providers.find("claude", folders: [f[0]], loginPath: path(), tooOld: { _ in false }) == "\(f[0])/claude")
+        #expect(reads == 0)
+        #expect(Providers.find("claude", folders: [f[1]], loginPath: path(), tooOld: { _ in false }) == "\(f[2])/claude")
+        #expect(Providers.find("claude", folders: [f[1]], loginPath: "", tooOld: { _ in false }) == nil)
+    }
+
+    @Test func packageManagersAreCoveredWithTheNewestNodeFirst() throws {
+        let root = TestSetup.workdir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for version in ["v9.1.0", "v22.3.0", "v18.20.1"] {
+            try FileManager.default.createDirectory(at: root.appendingPathComponent(".nvm/versions/node/\(version)/bin"), withIntermediateDirectories: true)
+        }
+        let found = Providers.usualFolders(for: "claude", home: root.path)
+        #expect(found.suffix(3) == ["v22.3.0", "v18.20.1", "v9.1.0"].map { "\(root.path)/.nvm/versions/node/\($0)/bin" })
+        for folder in [".npm-global/bin", ".bun/bin", ".volta/bin", ".asdf/shims"] { #expect(found.contains("\(root.path)/\(folder)")) }
+    }
+
+    @Test func versionsKeptByFnmAndMiseAreFound() throws {
+        let root = TestSetup.workdir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folders = ["Library/Application Support/fnm/node-versions/v22.1.0/installation/bin", ".local/share/mise/installs/node/22.1.0/bin"]
+        for folder in folders {
+            try FileManager.default.createDirectory(at: root.appendingPathComponent(folder), withIntermediateDirectories: true)
+        }
+        let found = Providers.usualFolders(for: "claude", home: root.path)
+        for folder in folders { #expect(found.contains("\(root.path)/\(folder)")) }
+    }
+
+    @Test func theDetailsSayWhatIsInEveryFolderLookedIn() throws {
+        let root = TestSetup.workdir(), fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        let f = try folders(["good", "empty", "locked", "stale"], in: root, empty: ["empty", "stale"])
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: "\(f[2])/claude")
+        try fm.createSymbolicLink(atPath: "\(f[3])/claude", withDestinationPath: "\(root.path)/uninstalled")
+        let looked = Providers.whereLooked("claude", folders: f, loginPath: "\(f[0]):/no/such/folder")
+        #expect(looked == ["Looked for claude in:", "  \(f[0]): found", "  \(f[1]): not there", "  \(f[2]): there, but can't be opened",
+                           "  \(f[3]): there, but can't be opened", "  /no/such/folder: no such folder"])
+        #expect(Providers.brokenCopy("claude", folders: [f[0], f[1]], loginPath: "") == nil)
+        #expect(Providers.brokenCopy("claude", folders: f, loginPath: "") == "\(f[2])/claude")
+    }
+
+    @Test func theDetailsHoldNoKeyAndNoUserName() {
+        var found = Detection(provider: .claude, path: "\(NSHomeDirectory())/.local/bin/claude", problem: .noAnswer)
+        found.add("claude --version: ended with code 1, and said: ANTHROPIC_API_KEY=abcdef123456")
+        #expect(found.details.contains("~/.local/bin/claude"))
+        #expect(found.details.contains("ended with code 1"))
+        #expect(!found.details.contains(NSHomeDirectory()) && !found.details.contains("abcdef123456"))
+    }
+}
+
+struct LoginShellTests {
+    private final class Shell: @unchecked Sendable {
+        private let lock = NSLock()
+        private var replies: [[String: String]]
+        private(set) var reads = 0
+        init(_ replies: [[String: String]]) { self.replies = replies }
+        func read(_ cancel: Codex.Cancel?) -> LoginShell.Read {
+            lock.withLock {
+                reads += 1
+                return LoginShell.Read(env: replies.isEmpty ? [:] : replies.removeFirst())
+            }
+        }
+    }
+
+    @Test func aProfileThatHangsStillLeavesWhatASimplerShellKnows() async throws {
+        let dir = TestSetup.workdir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let slow = dir.appendingPathComponent("slow").path, simple = dir.appendingPathComponent("simple").path
+        try TestSetup.command(at: slow, "sleep 20")
+        try TestSetup.command(at: simple, #"printf '<<glide>>PATH=/simple\n<<glide>>'"#)
+        let read = Providers.readLoginShell(nil, shells: [(slow, "-c", 0.5), (simple, "-c", 10)])
+        #expect(read.env == ["PATH": "/simple"])
+        #expect(read.partial)
+        #expect(!Providers.readLoginShell(nil, shells: [(simple, "-c", 10)]).partial)
+        let login = LoginShell(retryAfter: 60) { _ in read }
+        #expect(await environment(login) == ["PATH": "/simple"])
+        #expect(login.failed, "a key only in the user's profile may be missing, so nothing is settled on it")
+    }
+
+    /// The main thread never waits for a shell, so the reads run on another one, as in the app.
+    private func environment(_ login: LoginShell, cancel: Codex.Cancel? = nil) async -> [String: String] {
+        await withCheckedContinuation { c in DispatchQueue.global().async { c.resume(returning: login.environment(cancel: cancel)) } }
+    }
+
+    @Test func aFailedReadIsTriedAgainAndAGoodOneIsKept() async {
+        let shell = Shell([[:], ["PATH": "/nvm"], ["PATH": "/other"]])
+        let login = LoginShell(retryAfter: 0, read: shell.read)
+        #expect(await environment(login).isEmpty)
+        #expect(login.failed)
+        #expect(await environment(login) == ["PATH": "/nvm"])
+        #expect(await environment(login) == ["PATH": "/nvm"])
+        #expect(shell.reads == 2)
+        #expect(!login.failed)
+    }
+
+    @Test func aProfileThatNeverWorksIsNotReadForEveryCall() async {
+        let shell = Shell([])
+        let login = LoginShell(retryAfter: 60, read: shell.read)
+        _ = await environment(login)
+        _ = await environment(login)
+        #expect(shell.reads == 1)
+        login.expire()
+        _ = await environment(login)
+        #expect(shell.reads == 2, "a check the user asks for reads it at once")
+    }
+
+    @Test func checkingAgainKeepsWhatIsKnownWhenTheReadFails() async {
+        let shell = Shell([["PATH": "/nvm"], [:]])
+        let login = LoginShell(retryAfter: 60, read: shell.read)
+        _ = await environment(login)
+        login.expire()
+        #expect(await environment(login) == ["PATH": "/nvm"])
+        #expect(shell.reads == 2)
+    }
+
+    @Test func aCancelledReadIsNotTakenForAFailure() async {
+        let shell = Shell([[:], ["PATH": "/nvm"]])
+        let login = LoginShell(retryAfter: 60, read: shell.read)
+        let cancel = Codex.Cancel()
+        cancel.cancel()
+        _ = await environment(login, cancel: cancel)
+        #expect(await environment(login) == ["PATH": "/nvm"])
+    }
+
+    @Test @MainActor func theMainThreadNeverWaitsForTheShell() {
+        let shell = Shell([["PATH": "/nvm"]])
+        #expect(LoginShell(read: shell.read).environment().isEmpty)
+        #expect(shell.reads == 0)
+    }
+}
+
+struct ClaudeAccountTests {
+    @Test func theAccountThatPaysIsNamed() {
+        func account(_ json: String) -> (name: String?, keySource: String?) { ClaudeStatus.account(Data(json.utf8)) }
+        #expect(account(#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}"#).name == "your Claude plan")
+        let key = account(#"{"loggedIn":true,"authMethod":"api_key","apiKeySource":"ANTHROPIC_API_KEY","apiProvider":"firstParty"}"#)
+        #expect(key.name?.contains("charged per use") == true)
+        #expect(key.keySource == "ANTHROPIC_API_KEY")
+        #expect(account(#"{"loggedIn":true,"apiProvider":"bedrock"}"#).name == "Amazon Bedrock")
+        #expect(account("").name == nil)
+    }
+
+    @Test func terminalScriptsQuoteThePath() {
+        let script = ClaudeTerminal.script("/Users/o'neil/bin/claude", ["auth", "login"])
+        #expect(script.contains(#"'/Users/o'\''neil/bin/claude' 'auth' 'login' &&"#))
+    }
+
+    /// A Homebrew copy only prints what to do, and can still end as if it had worked.
+    @Test(arguments: [("1.0.0", false), (HealthCheck.minimumClaude, true), ("99.0.1", true)])
+    func anUpdateIsDoneOnlyWhenTheVersionIsNewEnough(version: String, done: Bool) throws {
+        let dir = TestSetup.workdir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let claude = dir.appendingPathComponent("claude").path
+        try TestSetup.command(at: claude, #"[ "$1" = --version ] && echo '\#(version) (Claude Code)'; exit 0"#)
+        let p = Process(), out = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", ClaudeTerminal.script(claude, ["update"])]
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        let said = String(decoding: try #require(Providers.output(of: p, out, within: 20)), as: UTF8.self)
+        #expect(said.contains("Done.") == done)
+        #expect(said.contains("was not updated (version \(version))") == !done)
     }
 }

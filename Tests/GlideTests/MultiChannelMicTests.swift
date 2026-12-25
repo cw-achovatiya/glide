@@ -28,17 +28,76 @@ struct MultiChannelMicTests {
 
     @Test func threeWordlessInARowIsSuspiciousAndWordsStartOver() {
         var streak = WordlessStreak()
-        let first = [streak.missed(), streak.missed()]
-        #expect(first == [false, false])
+        let first = (0..<2).map { _ in streak.missed(voiceProcessing: true) }
+        #expect(first == [.carryOn, .carryOn])
         streak.heard()
-        let second = [streak.missed(), streak.missed(), streak.missed()]
-        #expect(second == [false, false, true])
+        let second = (0..<3).map { _ in streak.missed(voiceProcessing: true) }
+        #expect(second == [.carryOn, .carryOn, .tryWithout])
+    }
+
+    @Test func echoCancellationComesBackWhenItWasNotTheCause() {
+        var streak = WordlessStreak()
+        _ = (0..<3).map { _ in streak.missed(voiceProcessing: true) }
+        let without = (0..<3).map { _ in streak.missed(voiceProcessing: false) }
+        #expect(without == [.carryOn, .carryOn, .restore])
+        // Not suspected a second time.
+        let after = (0..<6).map { _ in streak.missed(voiceProcessing: true) }
+        #expect(after.allSatisfy { $0 == .carryOn })
+    }
+
+    @Test func wordlessSoundWithoutEchoCancellationNeverTurnsItOn() {
+        var streak = WordlessStreak()
+        let steps = (0..<6).map { _ in streak.missed(voiceProcessing: false) }
+        #expect(steps.allSatisfy { $0 == .carryOn })
     }
 
     @Test func aDeviceChangeSoonAfterEchoCancellationStartedTurnsItOff() {
         #expect(Listener.echoCancellationKeepsRebuilding(active: true, sinceStart: 3))
         #expect(!Listener.echoCancellationKeepsRebuilding(active: true, sinceStart: 60))
         #expect(!Listener.echoCancellationKeepsRebuilding(active: false, sinceStart: 3))
+    }
+
+    /// What AVAudioEngine raises when the microphone changed after its format was read.
+    @Test func anObjectiveCExceptionBecomesAnError() {
+        #expect(throws: GlideError.self) {
+            try catching { NSException(name: .invalidArgumentException, reason: "format mismatch").raise() }
+        }
+        #expect(throws: CancellationError.self) { try catching { throw CancellationError() } }
+    }
+
+    @Test func aMicrophoneCountsAsStoppedOnlyAfterItHasDelivered() {
+        let pulse = MicrophonePulse()
+        #expect(!pulse.stopped(at: 100))
+        pulse.beat(at: 100)
+        #expect(!pulse.stopped(at: 101))
+        #expect(pulse.stopped(at: 103))
+        pulse.reset()
+        #expect(!pulse.stopped(at: 200))
+    }
+
+    @Test func thePickedMicrophoneWinsAndAMissingOneIsAutomatic() {
+        let device: (String) -> AudioDeviceID? = { ["desk": 7, "headset": 9][$0] }
+        func preferred(_ picked: String) -> AudioDeviceID? {
+            AudioRoute.preferred(picked: picked, device: device, macDefault: 9) { 3 }
+        }
+        #expect(preferred("desk") == 7)
+        #expect(preferred("headset") == nil, "already the Mac's own choice")
+        #expect(preferred("unplugged") == 3)
+        #expect(preferred("") == 3)
+    }
+
+    @Test(arguments: [
+        ("Glide, open my mail", "open my mail"),
+        ("Hey Glide open my mail", "open my mail"),
+        ("open my mail, Glide.", "open my mail, Glide."),
+        ("ग्लाइड, मेल खोलो", "मेल खोलो"),
+        ("Glide", "Glide"),
+        ("open my mail", nil),
+        ("the gliders glide over the hills today", nil),
+        ("glided home", nil),
+    ] as [(String, String?)])
+    func aRequestIsRecognisedByGlidesName(said: String, request: String?) {
+        #expect(SpokenName.addressed(said) == request)
     }
 
     @Test func savedAudioFromManyChannelsIsNotSilent() throws {

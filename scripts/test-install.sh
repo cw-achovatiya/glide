@@ -217,8 +217,14 @@ else
   rm -f "$d/SHA256SUMS.txt.sig" "$d/SHA256SUMS.txt.sig.tmp"
   GLIDE_UPDATE_PUBKEY=$pub run --dir "$D" --no-launch
   ok "missing .sig only warns" "$(version_in "$D")" 2.0.10
-  has "warns clearly" "no signature file yet"
+  has "warns clearly" "has no signature file"
 fi
+rm -rf "$D"; place "$D" 2.0.9
+GLIDE_FIRST_SIGNED=2.0.10; export GLIDE_FIRST_SIGNED
+run --dir "$D" --no-launch
+ok "missing .sig stops a release that must have one" "$rc" 4
+ok "old app intact" "$(version_in "$D")" 2.0.9
+unset GLIDE_FIRST_SIGNED
 
 echo "usage and lock"
 run --bogus
@@ -341,6 +347,20 @@ run --no-launch --cleanup
 has "reports removal" "Removed the other copy: $U/Glide.app"
 ok "other copy gone" "$([ -e "$U/Glide.app" ] && echo kept || echo gone)" gone
 ok "Downloads untouched" "$([ -e "$T/home/Downloads/Glide.app" ] && echo kept)" kept
+rm -rf "$S/Glide.app"; place "$S" 2.0.9; chmod 555 "$S"
+# Stand-ins: the copy in $S runs until it is told to quit.
+printf '#!/bin/sh\ncase "$*" in *"%s/Glide.app"*) [ -e "%s/running" ] ;; *) exit 1 ;; esac\n' "$S" "$T" >"$T/shim/pgrep"
+printf '#!/bin/sh\nrm -f "%s/running"\n' "$T" >"$T/shim/osascript"
+rm -f "$T/shim/ditto"; chmod +x "$T/shim/pgrep" "$T/shim/osascript"; touch "$T/running"
+oldpath=$PATH; PATH=$T/shim:$PATH
+run --no-launch --cleanup
+PATH=$oldpath
+ok "no access to the first folder: installs in the home one" "$(version_in "$U")" 2.0.10
+ok "the older running copy was quit" "$([ -e "$T/running" ] && echo running || echo quit)" quit
+has "says the older copy stays" "An administrator of this Mac can remove it"
+ok "older copy untouched" "$(version_in "$S")" 2.0.9
+rm -f "$T/shim/pgrep" "$T/shim/osascript" "$T/running"; chmod 755 "$S"
+rm -rf "$S/Glide.app" "$U/Glide.app"; place "$S" 2.0.10
 rm -rf "$S/Glide.app/Contents/Info.plist"
 run --no-launch
 has "damaged copy reinstalled" "is damaged. Reinstalling"
@@ -381,6 +401,7 @@ place "$D" 2.0.10
 ok "purge answered n keeps data" "$([ -e "$T/home/.glide" ] && echo yes)" yes
 place "$D" 2.0.10
 (sleep 1; printf 'y\n'; sleep 2) | GLIDE_API_BASE=$api GLIDE_INSTALL_TEST=1 TMPDIR=$T/tmp HOME=$T/home script -q /dev/null sh "$installer" --uninstall --purge --dir "$D" >/dev/null 2>&1
+ok "app removed after n and y" "$([ -e "$D/Glide.app" ] && echo yes || echo no)" no
 ok "purge answered y removes data" "$([ -e "$T/home/.glide" ] || [ -e "$T/home/Library/Application Support/Glide" ] || [ -e "$T/home/Library/Logs/Glide" ] && echo left || echo gone)" gone
 ok "app removed" "$([ -e "$D/Glide.app" ] && echo yes || echo no)" no
 

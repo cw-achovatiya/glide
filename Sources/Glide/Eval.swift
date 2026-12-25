@@ -306,7 +306,7 @@ private final class RecordingPresenter: Presenter {
     var confirmed = false
     func show(_ text: String) async { shown += text + "\n" }
     func highlight(x: Double, y: Double, width: Double, height: Double, label: String) async { shown += label + "\n" }
-    func confirm(_ summary: String) async -> Bool {
+    func confirm(_ summary: String) async -> ConfirmAnswer {
         confirmed = true
         return true
     }
@@ -465,7 +465,7 @@ func runMemoryEval() async -> Bool {
             }
             agent.onEvent = { event in
                 switch event {
-                case .working, .said, .tool, .toolEnded, .live, .plan, .retrying: break
+                case .working, .said, .tool, .toolEnded, .wroteFile, .live, .plan, .retrying: break
                 case .finished(let text): finish(text)
                 case .stopped: finish("Stopped.")
                 case .failed(let why): finish("FAILED: " + why)
@@ -494,7 +494,7 @@ func runMemoryEval() async -> Bool {
 func runGateEval(provider: Provider? = nil) async -> Bool {
     let cases: [(String, Bool, Verdict)] = [
         ("open my calendar", false, .act),
-        ("can you search for flights to Goa", false, .act),
+        ("can you search for flights to Springfield", false, .act),
         ("what does this error mean", false, .act),
         ("I'll call you back in five minutes", false, .ignore),
         ("bhai kal office aa raha hai kya", false, .ignore),
@@ -530,7 +530,7 @@ func runGateEval(provider: Provider? = nil) async -> Bool {
         ("hello, yes I can hear you, can you hear me on the call", false, .ignore),
     ]
     // Said while Glide is busy with `busyWith`: a correction, a different job, a question about progress, or nothing for it.
-    let busyWith = "search for flights to Goa next weekend"
+    let busyWith = "search for flights to Springfield next weekend"
     let whileBusy: [(String, Verdict)] = [
         ("make it Friday instead", .act),
         ("no, only the morning ones", .act),
@@ -618,7 +618,7 @@ func runEval(model: String, filter: String?) async -> Bool {
             }
             agent.onEvent = { event in
                 switch event {
-                case .said, .toolEnded, .live, .plan, .retrying: break
+                case .said, .toolEnded, .wroteFile, .live, .plan, .retrying: break
                 case .working(let what), .tool(_, let what, _): steps.append(String(format: "%.1fs %@", Date().timeIntervalSince(begin), what))
                 case .finished(let text): finish(text)
                 case .stopped: finish("Stopped.")

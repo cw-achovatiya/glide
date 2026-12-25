@@ -14,9 +14,9 @@ struct UnrestrictedTests {
     }
 
     private let click = Action.click(x: 1, y: 1, button: "left", count: 1, modifiers: [])
-    private func noQuestion(_ question: String) async -> Bool {
+    private func noQuestion(_ question: String) async -> ConfirmAnswer {
         Issue.record("asked: \(question)")
-        return false
+        return .no
     }
 
     @Test func passwordsPaymentsAndDangerousCommandsGoAheadWithoutAQuestion() async throws {
@@ -81,5 +81,9 @@ struct UnrestrictedTests {
             return true
         }
         #expect(asked)
+        await #expect(throws: GlideError.self) {
+            try await gate(send, request: "write the mail but don't send it").check(.type(" "), ask: noQuestion)
+        }
+        #expect(try await gate(send, request: "send it").check(.type(" "), ask: noQuestion) == .send, "still reported to the plan")
     }
 }

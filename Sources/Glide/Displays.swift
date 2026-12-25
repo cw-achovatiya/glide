@@ -49,12 +49,12 @@ enum Displays {
         let biggest = rest.max { $0.bounds.width * $0.bounds.height < $1.bounds.width * $1.bounds.height }
         let secondary = take { $0.uuid == prefs.secondary } ?? take { $0.uuid == biggest?.uuid }
         let ordered = [main] + [secondary].compactMap { $0 } + rest
-        let noneLeft = ordered.allSatisfy { prefs.off.contains($0.uuid) }
+        // Unplugging the last display left on must not turn a switched-off one back on.
         return ordered.enumerated().map { i, info in
             let custom = prefs.names[info.uuid]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return GlideScreen(info: info, number: i + 1, name: custom.isEmpty ? info.systemName : custom,
                                position: i == 0 ? "" : position(of: info.bounds, from: main.bounds),
-                               allowed: !prefs.off.contains(info.uuid) || (noneLeft && i == 0))
+                               allowed: !prefs.off.contains(info.uuid))
         }
     }
 

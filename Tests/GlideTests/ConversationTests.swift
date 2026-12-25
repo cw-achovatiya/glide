@@ -15,8 +15,22 @@ struct ConversationTests {
     @Test func nothingStartsOnTopOfAQuestion() {
         var q = TaskQueue()
         q.add("first")
-        #expect(q.next(after: "Which of the two files? ") == nil)
+        for question in ["Which of the two files? ", "どちらのファイルですか？", "أي ملف تريد؟\n"] {
+            #expect(q.next(after: question) == nil, "\(question)")
+        }
         #expect(q.next(after: "Renamed it.") == "first")
+    }
+
+    @Test func aFullListSaysSoAndOneCanBeTakenOut() {
+        var q = TaskQueue()
+        for n in 1...TaskQueue.limit { #expect(q.add("task \(n)") == true) }
+        #expect(q.add("one too many") == false)
+        let second = q.waiting[1].id
+        #expect(q.next(after: "Done.") == "task 1")
+        q.remove(second)
+        q.remove(second)
+        #expect(q.waiting.map(\.text) == (3...TaskQueue.limit).map { "task \($0)" })
+        #expect(q.add("room again") == true)
     }
 
     @Test func clearingDropsEverything() {
@@ -41,6 +55,17 @@ struct ConversationTests {
 
     @Test func ordinaryRequestsDoNotStartDictation() {
         #expect(Dictation.command("write a reply saying I'll dictate the rest tomorrow", dictating: false) == nil)
+    }
+
+    @Test(arguments: [
+        ("the user started using the Mac, so nothing more was typed. Call look: it returns when they hand the Mac back.",
+         "You started using the Mac, so nothing more was typed."),
+        ("Glide can't click or type because Accessibility is off. The user can turn it on in Glide's Settings > Permissions.",
+         "Glide can't click or type because Accessibility is off. Turn it on in Settings > Permissions."),
+        ("Another window took the keyboard, so nothing was typed. Look again.", "Another window took the keyboard, so nothing was typed."),
+    ])
+    func whyDictationStoppedIsSaidToTheUserNotTheAI(message: String, said: String) {
+        #expect(Dictation.reason(message) == said)
     }
 
     @Test func speakingLastsUntilAMomentAfterTheLastWord() {

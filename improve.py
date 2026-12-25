@@ -14,6 +14,7 @@ and installed only if every gate below passes.
 import datetime
 import difflib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -192,10 +193,6 @@ def patch_code(bug, install):
         live = snapshot(PROJECT)
         if any(live.get(name) != before.get(name) for name in changed):
             raise ValueError("the project was edited while this ran; will try again tomorrow")
-        backup = BACKUPS / f"{datetime.datetime.now():%Y%m%d-%H%M%S}"
-        for name in changed:
-            (backup / name).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(PROJECT / name, backup / name)
         for _ in range(180):
             if not (HOME / "busy").exists():
                 break
@@ -206,26 +203,57 @@ def patch_code(bug, install):
         live = snapshot(PROJECT)
         if any(live.get(name) != before.get(name) for name in changed):
             raise ValueError("the project was edited while this ran; will try again tomorrow")
+        backup = BACKUPS / f"{datetime.datetime.now():%Y%m%d-%H%M%S}"
+        for name in changed:
+            (backup / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(PROJECT / name, backup / name)
         for name in changed:
             shutil.copy2(copy / name, PROJECT / name)
         say("installing")
         if not rebuild():
             restore(backup)
             rebuild()
+            shutil.rmtree(backup)
             raise ValueError("Glide did not start with the fix, so it was put back")
-        return {"code": "fixed", "summary": summary, "backup": backup.name}
-    except (ValueError, RuntimeError, subprocess.TimeoutExpired) as problem:
+        # The hashes let undo tell whether the files were edited after the fix.
+        return {"code": "fixed", "summary": summary, "backup": backup.name,
+                "files": {name: file_hash(copy / name) for name in changed}}
+    except subprocess.TimeoutExpired as slow:
+        # Its text is the whole command line, instructions included.
+        say(f"not installed: {Path(slow.cmd[0]).name} took too long")
+        return {"code": "not installed", "summary": "The review took too long and was stopped"}
+    except (ValueError, RuntimeError) as problem:
         say(f"not installed: {problem}")
         return {"code": "not installed", "summary": str(problem)}
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
 
+def file_hash(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
+def glide_pids():
+    # -a because Glide started this script, and pgrep leaves out its own ancestors.
+    found = subprocess.run(["/usr/bin/pgrep", "-a", "-f", "^/Applications/Glide.app/Contents/MacOS/Glide$"],
+                           capture_output=True, text=True, timeout=30)
+    return set(found.stdout.split())
+
+
 def rebuild():
-    done = subprocess.run(["/bin/sh", str(PROJECT / "build.sh")], capture_output=True, text=True, timeout=900)
+    before = glide_pids()
+    try:
+        done = subprocess.run(["/bin/sh", str(PROJECT / "build.sh")], capture_output=True, text=True, timeout=900)
+    except subprocess.TimeoutExpired:
+        say("build.sh took too long")
+        return False
+    if done.returncode != 0:
+        say(f"build.sh failed: {done.stderr.strip()[-500:]}")
+        return False
     time.sleep(8)
-    alive = subprocess.run(["/usr/bin/pgrep", "-f", "^/Applications/Glide.app/Contents/MacOS/Glide$"], capture_output=True)
-    return done.returncode == 0 and alive.returncode == 0
+    now = glide_pids()
+    # A process from before means the old copy never quit.
+    return bool(now) and not now & before
 
 
 def restore(backup):
@@ -234,13 +262,20 @@ def restore(backup):
 
 
 def undo():
-    backups = sorted(p for p in BACKUPS.glob("*") if p.is_dir())
-    if not backups:
+    # Only fixes that were installed: a backup on disk alone does not prove that.
+    fixes = [e for e in load(HISTORY, []) if e.get("code") == "fixed" and e.get("backup") and (BACKUPS / e["backup"]).is_dir()]
+    if not fixes:
         say("there is no code fix to undo")
         return
-    restore(backups[-1])
+    files = fixes[-1].get("files")
+    if not files or any(file_hash(PROJECT / name) != installed for name, installed in files.items()):
+        say("the code was edited after the fix, so nothing was undone")
+        record({"code": "not undone", "summary": "The code was edited after the last fix, so it was left as it is."})
+        return
+    backup = BACKUPS / fixes[-1]["backup"]
+    restore(backup)
     ok = rebuild()
-    shutil.rmtree(backups[-1])
+    shutil.rmtree(backup)
     record({"code": "undone", "summary": "Put back the code from before the last fix."})
     say("undone" if ok else "restored the files, but Glide did not come back up; run build.sh")
 

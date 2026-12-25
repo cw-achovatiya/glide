@@ -3,68 +3,96 @@ import Testing
 @testable import Glide
 
 struct ExistingInstallTests {
-    private func values(set: [String: Any] = [:], files: [String] = []) throws -> UserDefaults {
-        let fm = FileManager.default
-        let home = fm.temporaryDirectory.appendingPathComponent("glide-test-\(UUID().uuidString)")
-        try fm.createDirectory(at: home, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: home) }
-        for name in files { try Data().write(to: home.appendingPathComponent(name)) }
-        let d = try #require(UserDefaults(suiteName: "glide-test-\(UUID().uuidString)"))
+    /// A Mac in Italian in Germany: older versions fell back to US English there.
+    private func pin(_ d: UserDefaults, optionTypes: Bool = false) {
+        Prefs.pinDefaultsOfExistingInstall(d, preferred: ["it-DE"], supported: ["it-IT", "en-US"], optionTypes: { optionTypes })
+    }
+
+    private func values(set: [String: Any] = [:]) -> UserDefaults {
+        let d = TestSetup.defaults()
         for (key, value) in set { d.set(value, forKey: key) }
-        Prefs.pinDefaultsOfExistingInstall(d, home: home)
+        pin(d)
         return d
     }
 
-    @Test func aNewInstallGetsTheNewDefaults() throws {
-        let d = try values()
-        for key in ["terminalAndFiles", "selfImprove", "selfImproveCode", "language", "guideDone"] {
+    @Test func aNewInstallGetsTheNewDefaults() {
+        let d = values()
+        for key in ["terminalAndFiles", "selfImprove", "selfImproveCode", "language", "guideDone", "handsFreeNeedsName", "hindiInRoman", "dictationKey"] {
             #expect(d.object(forKey: key) == nil)
         }
+        #expect(d.bool(forKey: "startedWithConnections"))
     }
 
-    @Test func someoneAlreadyUsingGlideDoesNotGetTheGuide() throws {
-        #expect(try values(files: ["journal.jsonl"]).bool(forKey: "guideDone"))
-        #expect(try values(set: ["defaultsVersion": 2]).bool(forKey: "guideDone"))
+    @Test func onlyANewInstallGetsAnotherVoiceTypingKeyForItsKeyboard() {
+        let new = TestSetup.defaults(), old = TestSetup.defaults()
+        old.set(3, forKey: "defaultsVersion")
+        for d in [new, old] { pin(d, optionTypes: true) }
+        #expect(new.string(forKey: "dictationKey") == "rightCommand")
+        #expect(old.object(forKey: "dictationKey") == nil)
     }
 
-    @Test func aNewUserWhoQuitMidGuideStillGetsIt() throws {
-        let d = try values()
-        Prefs.pinDefaultsOfExistingInstall(d, home: FileManager.default.temporaryDirectory.appendingPathComponent("glide-none-\(UUID().uuidString)"))
+    @Test func anUpdateFromVersion3ChangesNothingTheUserHas() {
+        // Still in the guide, with a model picked in it, and with none of the changed settings touched.
+        let d = values(set: ["defaultsVersion": 3, "startedWithConnections": true, "model": "opus"])
+        #expect(d.object(forKey: "handsFreeNeedsName") as? Bool == false)
+        #expect(d.object(forKey: "hindiInRoman") as? Bool == true)
+        #expect(d.string(forKey: "language") == "en-US")
+        for key in ["guideDone", "terminalAndFiles", "selfImprove"] { #expect(d.object(forKey: key) == nil) }
+
+        let chosen = values(set: ["defaultsVersion": 3, "handsFreeNeedsName": true, "language": "fr-FR"])
+        #expect(chosen.object(forKey: "handsFreeNeedsName") as? Bool == true)
+        #expect(chosen.string(forKey: "language") == "fr-FR")
+    }
+
+    @Test func someoneAlreadyUsingGlideDoesNotGetTheGuide() {
+        #expect(values(set: ["model": "opus"]).bool(forKey: "guideDone"))
+        #expect(values(set: ["defaultsVersion": 2]).bool(forKey: "guideDone"))
+    }
+
+    @Test func aNewUserWhoQuitMidGuideStillGetsIt() {
+        let d = values()
+        pin(d)
         #expect(d.object(forKey: "guideDone") == nil)
     }
 
-    @Test(arguments: ["journal.jsonl", "usage.jsonl", "system-prompt.txt"])
-    func someoneWhoUsedGlideKeepsTheOldDefaults(file: String) throws {
-        let d = try values(files: [file])
+    @Test func aNewUserWhoFinishesTheGuideIsNotTakenForAnOlderOne() {
+        let new = values(), old = values(set: ["model": "opus"])
+        new.set(true, forKey: "guideDone")
+        #expect(!ConnectionMemory(new).isExistingUser)
+        #expect(ConnectionMemory(old).isExistingUser)
+    }
+
+    @Test func someoneWhoUsedGlideKeepsTheOldDefaults() {
+        let d = values(set: ["improvedOn": "2026-10-01"])
         #expect(d.object(forKey: "terminalAndFiles") as? Bool == true)
         #expect(d.object(forKey: "selfImprove") as? Bool == true)
         #expect(d.object(forKey: "selfImproveCode") as? Bool == true)
         #expect(d.string(forKey: "language") == "en-IN")
     }
 
-    @Test func priorSettingsAloneCountAsUseAndChosenValuesSurvive() throws {
-        let d = try values(set: ["handsFree": true, "selfImproveCode": false, "language": "fr-FR"])
+    @Test func priorSettingsAloneCountAsUseAndChosenValuesSurvive() {
+        let d = values(set: ["handsFree": true, "selfImproveCode": false, "language": "fr-FR"])
         #expect(d.object(forKey: "terminalAndFiles") as? Bool == true)
         #expect(d.object(forKey: "selfImproveCode") as? Bool == false)
         #expect(d.string(forKey: "language") == "fr-FR")
     }
 
-    @Test func aNewInstallIsNotTakenForAnOldOneOnItsSecondLaunch() throws {
-        let d = try values(set: ["defaultsVersion": 2], files: ["journal.jsonl"])
+    @Test func aNewInstallIsNotTakenForAnOldOneOnItsSecondLaunch() {
+        let d = values(set: ["defaultsVersion": 2])
         #expect(d.object(forKey: "terminalAndFiles") == nil)
     }
 
-    @Test func someoneWhoHadComplexModeOnKeepsFileAccessAndItsModel() throws {
-        let d = try values(set: ["defaultsVersion": 2, "complexMode": true, "complexModel": "sonnet", "model": "haiku"])
+    @Test func someoneWhoHadComplexModeOnKeepsFileAccessAndItsModel() {
+        let d = values(set: ["defaultsVersion": 2, "complexMode": true, "complexModel": "sonnet", "model": "haiku"])
         #expect(d.object(forKey: "fileAccess") as? Bool == true)
         #expect(d.string(forKey: "model") == "sonnet")
         #expect(d.object(forKey: "complexMode") == nil)
         #expect(d.object(forKey: "complexModel") == nil)
     }
 
-    @Test func fileAccessStaysOffWithoutComplexMode() throws {
-        #expect(try values().object(forKey: "fileAccess") == nil)
-        let d = try values(set: ["defaultsVersion": 2, "complexMode": false, "model": "haiku"])
+    @Test func fileAccessStaysOffWithoutComplexMode() {
+        #expect(values().object(forKey: "fileAccess") == nil)
+        let d = values(set: ["defaultsVersion": 2, "complexMode": false, "model": "haiku"])
         #expect(d.object(forKey: "fileAccess") == nil)
         #expect(d.string(forKey: "model") == "haiku")
         #expect(d.object(forKey: "complexMode") == nil)
@@ -77,6 +105,15 @@ struct DefaultLanguageTests {
     ])
     func followsTheSystemWhenTheRecogniserCan(preferred: [String], expected: String) {
         #expect(Prefs.defaultLanguage(preferred: preferred, supported: ["fr-FR", "zh-CN", "en-US"]) == expected)
+    }
+
+    @Test(arguments: [
+        (["it-DE"], "it-IT"), (["es-AR"], "es-419"), (["es-ES"], "es-ES"), (["ar-EG"], "ar-SA"), (["de-LU"], "de-DE"), (["zh-Hant-MO"], "zh-TW"),
+        (["en-DE", "de-DE"], "en-US"), (["xx-YY", "de-DE"], "de-DE"), (["da-DE"], "da-DK"),
+    ])
+    func keepsTheLanguageWhenOnlyTheRegionIsUnknown(preferred: [String], expected: String) {
+        let supported: Set = ["it-CH", "it-IT", "es-419", "es-CL", "es-ES", "ar-SA", "de-AT", "de-DE", "zh-CN", "zh-TW", "en-AE", "en-US", "da-DK"]
+        #expect(Prefs.defaultLanguage(preferred: preferred, supported: supported) == expected)
     }
 }
 

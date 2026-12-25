@@ -31,17 +31,20 @@ No GitHub account is needed. The installer checks the download, installs Glide, 
 
 **You need**
 
-- macOS 14 or later on Apple Silicon
-- [Claude Code](https://claude.com/claude-code), installed and signed in
+- macOS 14 or later on a Mac with an Apple chip (M1 or later)
+- An AI you already use: a Claude plan through [Claude Code](https://claude.com/claude-code), a ChatGPT plan through Codex, Antigravity, an API key, or a server of your own
+- An administrator's password for this Mac, to switch on the first two permissions below
 
-**Then** allow the four permissions Glide asks for in **Settings > Permissions**:
+**Then** follow the setup guide that opens. It starts with something you can try right away, helps you connect your AI, and asks for these permissions:
 
-| Permission | Used for |
-|---|---|
-| Screen Recording | Seeing your screen |
-| Accessibility | Clicking and typing |
-| Microphone | Hearing you |
-| Speech Recognition | Turning speech into text |
+| Permission | Used for | Needed |
+|---|---|---|
+| Accessibility | Clicking and typing | Yes |
+| Screen Recording (**Screen & System Audio Recording** on macOS 15 and later) | Seeing your screen | Yes |
+| Microphone | Hearing you | Only to talk to Glide |
+| Speech Recognition | Turning speech into text | Only to talk to Glide with Apple's speech recognition |
+
+A Mac managed by a school or company may not let you open Glide or switch these on. Ask the person who manages it.
 
 <details>
 <summary><b>Installer options</b></summary>
@@ -55,7 +58,7 @@ Add options after `sh -s --`, for example `... | sh -s -- --check`.
 | `--version X.Y.Z` | Installs that release (a downgrade also needs `--force`) |
 | `--force` | Reinstalls, and ignores a policy file |
 | `--rollback` | Returns to the version from before the last update |
-| `--uninstall` | Removes the app; add `--purge` to remove your data too |
+| `--uninstall` | Removes the app; add `--purge` to also remove your data, settings, saved keys and permissions |
 | `--cleanup` | Removes a second copy of Glide |
 | `--dir FOLDER` | Installs into FOLDER |
 | `--json`, `--quiet`, `--no-launch`, `--help` | For scripts and help |
@@ -87,7 +90,9 @@ Exit codes: 0 done, 1 failed, 2 wrong usage, 3 network, 4 checksum or signature,
 | Say "scroll slowly" | Scrolls at reading pace |
 | Say "the app above Claude" | Brings that window to the front |
 | Turn on **Don't interrupt** (⌃⌥D) | Keeps working while you use the Mac |
-| Save a task in **Settings > General** | Runs it again by name |
+| Save a task in **Settings > Saved tasks** | Runs it again by name, or from the "/" list in Chat |
+| Press **⌘N** in Chat | Starts a new chat and keeps the old one in Past chats |
+| Add a picture, PDF, Word or text file, or the window you were using, in Chat | Reads it with your message |
 
 To turn hands-free off, press the stop button on the Listening pill, or say "that's all Glide".
 
@@ -102,7 +107,7 @@ To turn hands-free off, press the stop button on the Listening pill, or say "tha
 </tr>
 </table>
 
-**Try:** "Open Chrome and search for the weather in Springfield" or "Reply to the last email saying I'll join at four".
+**Try:** "Search the web for the weather in Springfield" or "Reply to the last email saying I'll join at four".
 
 ## Safety
 
@@ -110,14 +115,23 @@ To turn hands-free off, press the stop button on the Listening pill, or say "tha
   <img src="docs/images/confirm.png" width="420" alt="Glide asking before it sends, with Not now and Do it buttons">
 </p>
 
-- **It asks first.** Glide always asks before paying or ordering. It sends, posts or deletes without asking only when your typed or push-to-talk request says so. Speech heard hands-free never permits these.
-- **You can tighten it.** **Ask me before every send or post** asks every time.
-- **Ultra free mode** is off by default. It asks only before paying, ordering and deleting for good, so overheard speech can then send and post.
-- **Some things are always refused:** typing into password fields, and the dangerous shell commands Glide recognises.
-- **Apps it must never touch.** Glide will not click, read or photograph the apps you list.
+You choose when Glide asks first, in **Settings > Safety**:
+
+| Choice | What it does |
+|---|---|
+| **Careful** | Asks before every send or post, even when you told it to. Also asks before paying |
+| **Balanced** (from the start) | Does what you told it to. Asks before paying, and before a send, post or delete you didn't ask for |
+| **Relaxed** | Sends and posts without asking, also for speech it overhears hands-free. Still asks before paying, and before a delete you didn't ask for |
+
+- **How it knows.** Glide recognises a pay, send, post or delete button by its label or the text around it. For a button without a label it relies on the AI to ask.
+- **Hands-free is stricter.** With Careful or Balanced, overheard speech never permits a send, post, payment or delete by itself: Glide asks.
+- **Refused with all three:** typing into password fields, and the dangerous commands Glide recognises. The keys that lock the Mac, log you out or force apps to quit, and macOS password and permission boxes, are left to you.
+- **Unrestricted**, under **Advanced**, lifts most of this, also for passwords and dangerous commands. It is off, and asks you to confirm before it turns on.
+- **Terminal commands** you allow in **Settings > AI** are checked by Claude Code, not by this choice.
+- **Apps it must never touch.** Glide will not click, read or photograph the apps you list. Password managers are on the list from the start.
 - **Off until you turn them on:** terminal commands, file editing and self-improvement. Web search and helper agents start on.
 
-These are in **Settings > General > Safety** and **Settings > AI**.
+These are in **Settings > Safety** and **Settings > AI**.
 
 ## How it works
 
@@ -140,7 +154,7 @@ flowchart TD
 
 With hands-free on, the AI first decides whether your words were meant for Glide. A few harmless commands, such as scrolling, skip that check. Tasks Glide has done the same way before can also run without the AI.
 
-Glide uses Claude through Claude Code by default. **Settings > AI** can switch to Antigravity, your ChatGPT plan through Codex (beta) or a custom Anthropic-compatible server.
+Pick the AI in **Settings > AI**: your Claude plan through Claude Code, a Claude API key, Amazon Bedrock, Antigravity, your ChatGPT plan through Codex (beta), or a server that speaks Claude's protocol, such as OpenRouter, Ollama or LM Studio. Glide looks for these programs when the setup guide reaches its AI step, and after that only when you ask it to.
 
 ## What leaves your Mac
 
@@ -152,6 +166,7 @@ Glide uses Claude through Claude Code by default. **Settings > AI** can switch t
 | Push-to-talk audio | Stays on your Mac if macOS can recognise your language there; otherwise Apple |
 | Web searches and page fetches | The web, when **Search the web** is on |
 | Update checks and downloads | GitHub; speech models come from their publishers |
+| The one-line install | GitHub for the version and checksum; the app itself comes from the project's copy on Cloudflare first, then GitHub |
 
 Password field contents are never listed. History is kept on your Mac in `~/.glide`. Recordings are in `~/Library/Application Support/Glide/audio-backup`: understood audio is deleted right away (or as set in Settings), and audio that was not understood is kept for 24 hours.
 
@@ -160,7 +175,7 @@ Password field contents are never listed. History is kept on your Mac in `~/.gli
 | Problem | What to do |
 |---|---|
 | Hands-free hears nothing | Update to 2.0.65 or later, then check **System Settings > Sound > Input** |
-| "Couldn't reach the AI" | Check your internet, then run `claude auth status` |
+| "Couldn't reach the AI" | Check your internet, then click **Check** next to your AI in **Settings > AI** |
 | macOS could not verify Glide | **System Settings > Privacy & Security > Open Anyway** |
 | The install stops while downloading | Check your connection and run the line again |
 
@@ -174,6 +189,8 @@ Turn off **Open Glide when I log in**, then run:
 curl -fsSL https://raw.githubusercontent.com/cw-achovatiya/glide/work/scripts/install.sh | sh -s -- --uninstall --purge
 ```
 
+This asks once, then also removes your history, settings, the keys Glide saved in your Keychain and its permissions. Leave out `--purge` to keep them.
+
 ## Build from source
 
 Needs Swift 6.
@@ -182,7 +199,7 @@ Needs Swift 6.
 ./build.sh
 ```
 
-This builds Glide, replaces `/Applications/Glide.app` and opens it. See [Contributing](CONTRIBUTING.md) and [Releasing](docs/RELEASING.md).
+This builds Glide, replaces `/Applications/Glide.app` and opens it. With a Developer ID certificate, set `GLIDE_SIGN_IDENTITY` to its name to sign with it, and `GLIDE_NOTARY_PROFILE` to a saved `notarytool` profile to have a packaged build (`GLIDE_PACKAGE=dist`) notarised by Apple. Without them the app is signed locally. See [Contributing](CONTRIBUTING.md) and [Releasing](docs/RELEASING.md).
 
 ## More
 

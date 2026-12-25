@@ -32,11 +32,28 @@ struct KeyboardLayoutTests {
         #expect(plain.1 == .maskShift)
     }
 
-    @Test func namedKeysAndMissingCharactersStayPhysical() throws {
+    @Test func namedKeysStayPhysicalAndAMissingCharacterIsNotGuessed() throws {
         #expect(try Keys.parse("cmd+return", layout: azerty).0 == 36)
-        #expect(try Keys.parse("cmd+[", layout: azerty).0 == 33)
         #expect(try Keys.parse("cmd+a", layout: nil).0 == 0)
-        #expect(throws: (any Error).self) { try Keys.parse("cmd+ü", layout: azerty) }
+        // The US position of [ types something else here.
+        #expect(throws: GlideError.self) { try Keys.parse("cmd+[", layout: azerty) }
+        #expect(throws: GlideError.self) { try Keys.parse("cmd+ü", layout: azerty) }
+    }
+
+    @Test func punctuationGivenByNameFollowsTheLayout() throws {
+        // On Dvorak the US comma is W, and ⌘W closes the window.
+        let dvorak = Self.layout(plain: [13: ",", 43: "w", 24: "]"])
+        #expect(try Keys.parse("cmd+comma", layout: dvorak).0 == 13)
+        #expect(try Keys.parse("cmd+comma", layout: nil).0 == 43)
+        let german = Self.layout(plain: [30: "+", 29: "0"], shifted: [29: "="])
+        for zoomIn in ["cmd++", "cmd+plus", "cmd+="] {
+            let (code, flags) = try Keys.parse(zoomIn, layout: german)
+            #expect(code == 30)
+            #expect(flags == .maskCommand)
+        }
+        // On a US keyboard = is a key of its own, and + is the one that needs Shift.
+        let us = Self.layout(plain: [24: "="], shifted: [24: "+"])
+        #expect(try Keys.parse("cmd+=", layout: us) == (24, .maskCommand))
     }
 
     @Test func dvorakAndItsQwertyCommandVariant() throws {

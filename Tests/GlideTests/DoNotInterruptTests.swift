@@ -19,6 +19,12 @@ struct DoNotInterruptTests {
         }
     }
 
+    @Test func stopIsUnderstoodInTheChosenLanguage() {
+        #expect(DoNotInterrupt.isStop("(heard hands-free) Arrête-toi !", language: "fr-FR"))
+        #expect(!DoNotInterrupt.isStop("Arrête-toi !", language: "en-US"))
+        #expect(DoNotInterrupt.isStop("stop", language: "fr-FR"))
+    }
+
     @Test func switchedOnBeforeATaskItChangesNothingUntilOneRuns() {
         #expect(on.heard("open Chrome", working: false) == .usual)
         #expect(on.pausesOnTouch(working: false))

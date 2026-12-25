@@ -66,11 +66,16 @@ final class Routines {
             "current", "him", "her", "them", "back", "now", "today", "tomorrow", "yesterday", "latest", "new",
             // A question wants an answer, and replaying the steps would not give one.
             "what", "what's", "whats", "who", "when", "where", "how", "why", "which", "is", "are", "am", "do", "does", "did",
-            "any", "have", "has", "check", "tell", "find", "read",
+            "any", "have", "has", "check", "tell", "find", "read", "summarize", "summarise", "summary", "list", "count",
+            "compare", "translate", "explain",
         ]
-        guard words.count >= 2, words.count <= 16, !words.contains(where: situational.contains) else { return nil }
+        guard words.count >= 2, words.count <= 16, !words.contains(where: situational.contains),
+              goingVerbs.contains(words[0]) || words.last == "kholo" else { return nil }
         return words.joined(separator: " ")
     }
+
+    /// Only a request to go somewhere is done once the steps have run; any other also wants something said or changed.
+    private static let goingVerbs: Set<String> = ["open", "go", "show", "launch", "start", "take", "kholo"]
 
     func begin(_ request: String) {
         lock.withLock { recording = Self.key(for: request).map { ($0, [], true) } }
@@ -88,13 +93,16 @@ final class Routines {
         }
     }
 
+    /// Something was done that `performed` does not see, so replaying the recorded steps would leave it out.
+    func spoil() { lock.withLock { recording?.usable = false } }
+
     /// Call when the task ends. It only counts if it finished cleanly.
     func end(succeeded: Bool) {
         lock.withLock {
             defer { recording = nil }
             // Keys on their own would go to whichever app happens to be in front next time.
             guard succeeded, let r = recording, r.usable, case .open = r.steps.first, Self.named(r.steps, in: r.key) else { return }
-            var all = load()
+            guard var all = load() else { return }
             if var entry = all[r.key], entry.steps == r.steps {
                 entry.seen += 1
                 all[r.key] = entry
@@ -111,7 +119,9 @@ final class Routines {
     func steps(for request: String) -> [Step]? {
         guard let key = Self.key(for: request) else { return nil }
         return lock.withLock {
-            guard let entry = load()[key], entry.seen >= 2, Self.named(entry.steps, in: key) else { return nil }
+            // The file can be written by other programs, and the steps run without the safety gate.
+            guard let entry = load()?[key], entry.seen >= 2, entry.steps.count <= 4, entry.steps.allSatisfy({ Step($0.action) == $0 }),
+                  Self.named(entry.steps, in: key) else { return nil }
             return entry.steps
         }
     }
@@ -134,14 +144,15 @@ final class Routines {
     func forget(_ request: String) {
         guard let key = Self.key(for: request) else { return }
         lock.withLock {
-            var all = load()
-            guard all.removeValue(forKey: key) != nil, let data = try? JSONEncoder().encode(all) else { return }
+            guard var all = load(), all.removeValue(forKey: key) != nil, let data = try? JSONEncoder().encode(all) else { return }
             FileManager.default.createFile(atPath: url.path, contents: data, attributes: [.posixPermissions: 0o600])
         }
     }
 
-    private func load() -> [String: Entry] {
+    /// Nil when the file is damaged and could not be put aside: nothing may be written over it then.
+    private func load() -> [String: Entry]? {
         guard let data = try? Data(contentsOf: url) else { return [:] }
-        return (try? JSONDecoder().decode([String: Entry].self, from: data)) ?? [:]
+        if let all = try? JSONDecoder().decode([String: Entry].self, from: data) { return all }
+        return DamagedFile.setAside(url) ? [:] : nil
     }
 }

@@ -58,8 +58,8 @@ struct ActivityTests {
 
     @Test func retriesReadAsPlainWords() {
         #expect(Activity.retryLine(["attempt": 2, "max_retries": 10, "retry_delay_ms": 4200, "error": "overloaded"])
-            == "Claude is busy. Trying again in 5 s (2 of 10)")
-        #expect(Activity.retryLine(["error": "server_error"]) == "Claude did not answer. Trying again")
+            == "Claude is busy. Trying again soon (try 2 of 10)")
+        #expect(Activity.retryLine(["error": "server_error"]) == "Claude did not answer. Trying again soon")
     }
 }
 

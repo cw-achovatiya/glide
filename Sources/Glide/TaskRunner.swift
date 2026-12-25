@@ -8,6 +8,8 @@ enum TaskRunner {
     static let handedOver = 4_000
     /// Only the end of a command's output is shown.
     private static let outputRead: UInt64 = 16_384
+    /// A command that prints more than this is running away, and would fill the disk before its time is up.
+    static let outputCap: UInt64 = 200_000_000
 
     enum Outcome: Equatable {
         /// The last line the last command printed, empty when there was none.
@@ -19,7 +21,7 @@ enum TaskRunner {
     enum Answer: Equatable {
         case done
         /// The reply ends by asking the user something.
-        case question
+        case question(String)
         case stopped
         case failed(String)
     }
@@ -34,6 +36,8 @@ enum TaskRunner {
         var progress: (String) async -> Void
         /// Gives the model `words`, the only part that may permit anything, with `output` as data beside them.
         var ask: (_ words: String, _ output: String) async -> Answer
+        /// Returns once the next step may start: nothing new begins while the Mac is locked.
+        var ready: () async -> Void = {}
     }
 
     /// `askFirst` for a request the user did not make by hand, such as one heard hands-free.
@@ -43,6 +47,7 @@ enum TaskRunner {
         }
         var last = "", output = ""
         for (index, step) in task.steps.enumerated() {
+            await actions.ready()
             if Task.isCancelled { return .stopped }
             // Off the main thread: a long script takes a while to scan.
             let dangerous = step.kind == .command && !unrestricted ? await Task.detached { isDangerous(step.text) }.value : false
@@ -59,11 +64,11 @@ enum TaskRunner {
                 if let folder = directory(step.folder) {
                     failure = await actions.terminal(step.text, folder)
                 } else {
-                    failure = "There is no folder \(step.folder)"
+                    failure = noFolder(step.folder)
                 }
             case .command:
                 guard let folder = directory(step.folder) else {
-                    failure = "There is no folder \(step.folder)"
+                    failure = noFolder(step.folder)
                     break
                 }
                 let timeout = step.timeout > 0 ? step.timeout : defaultTimeout
@@ -73,9 +78,13 @@ enum TaskRunner {
                 last = line
                 output = String((output + finished.output).suffix(handedOver))
                 if finished.timedOut {
-                    failure = "It took longer than \(timeout) seconds"
+                    failure = "The command took longer than \(timeout) second\(timeout == 1 ? "" : "s"), so Glide ended it. Give it more time in Settings > Saved tasks."
+                } else if finished.printedTooMuch {
+                    failure = "The command printed too much, so Glide ended it. Check the command in Settings > Saved tasks."
+                } else if finished.status == Finished.notStarted {
+                    failure = line
                 } else if finished.status != 0 {
-                    failure = line.isEmpty ? "The command failed with code \(finished.status)" : line
+                    failure = "The command did not work" + (line.isEmpty ? ". " : ". It said: “\(line)” ") + "Check it in Settings > Saved tasks."
                 } else {
                     failure = nil
                 }
@@ -83,7 +92,8 @@ enum TaskRunner {
                 switch await actions.ask(step.text, output) {
                 case .done: failure = nil
                 // A question at the very end is just the reply; before more steps it means this one isn't finished.
-                case .question: failure = index == task.steps.count - 1 ? nil : "Glide needs your answer first"
+                case .question(let reply):
+                    failure = index == task.steps.count - 1 ? nil : "Glide asked: \(lastLine(reply)) Answer, then run the task again."
                 case .stopped: return .stopped
                 case .failed(let why): failure = why
                 }
@@ -92,6 +102,10 @@ enum TaskRunner {
             if let failure { return .failed("“\(task.name)” stopped at step \(index + 1). \(failure)") }
         }
         return .done(last)
+    }
+
+    private static func noFolder(_ folder: String) -> String {
+        "The folder \(folder) does not exist. Choose another in Settings > Saved tasks."
     }
 
     /// What goes to the model after an Ask step's own words.
@@ -145,32 +159,46 @@ enum TaskRunner {
     }
 
     struct Finished {
+        /// No command ends with this one; `output` then says why, in words for the user.
+        static let notStarted: Int32 = -1
         var status: Int32
         var timedOut = false
+        var printedTooMuch = false
         var output = ""
     }
 
-    /// The running command, for ending it from a stop or a timeout.
-    private final class Running: @unchecked Sendable {
+    /// The running command, for ending it from a stop, a timeout or too much output.
+    fileprivate final class Running: @unchecked Sendable {
+        enum Limit { case time, output }
+
         private let lock = NSLock()
         private var process: Process?
         private var ended = false
-        private var timedOut = false
+        private var limit: Limit?
 
-        var didTimeOut: Bool { lock.withLock { timedOut } }
+        /// The limit that ended the command, if one did.
+        var reached: Limit? { lock.withLock { limit } }
 
         func started(_ p: Process) {
             let stopNow = lock.withLock { process = p; return ended }
             if stopNow { signal(p) }
         }
 
-        func stop(timedOut: Bool = false) {
+        func stop(at limit: Limit? = nil) {
             let p = lock.withLock { () -> Process? in
-                if !ended { self.timedOut = timedOut && process?.isRunning == true }
+                if !ended, process?.isRunning == true { self.limit = limit }
                 ended = true
                 return process
             }
             if let p { signal(p) }
+        }
+
+        /// Waits up to `seconds` for a stopped command to end, then kills it and everything it started.
+        func finish(within seconds: Double) {
+            guard let p = lock.withLock({ process }) else { return }
+            let deadline = Date().addingTimeInterval(seconds)
+            while p.isRunning, Date() < deadline { usleep(10_000) }
+            Self.kill(p)
         }
 
         /// Asked to stop, then killed with everything it started.
@@ -178,33 +206,93 @@ enum TaskRunner {
             guard p.isRunning else { return }
             let pid = p.processIdentifier
             killpg(pid, SIGTERM)
-            kill(pid, SIGTERM)
-            DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
-                killpg(pid, SIGKILL)
-                if p.isRunning { kill(pid, SIGKILL) }
+            Darwin.kill(pid, SIGTERM)
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2) { Self.kill(p) }
+        }
+
+        private static func kill(_ p: Process) {
+            let pid = p.processIdentifier
+            killpg(pid, SIGKILL)
+            if p.isRunning { Darwin.kill(pid, SIGKILL) }
+        }
+    }
+
+    /// The commands running now with the files their output goes to, so none is left behind when Glide quits.
+    final class Commands: @unchecked Sendable {
+        static let shared = Commands()
+        private let lock = NSLock()
+        private var running: [UUID: (command: Running, capture: URL)] = [:]
+
+        fileprivate func add(_ command: Running, _ capture: URL) -> UUID {
+            let id = UUID()
+            lock.withLock { running[id] = (command, capture) }
+            return id
+        }
+
+        fileprivate func remove(_ id: UUID) { lock.withLock { running[id] = nil } }
+
+        /// Called on the main thread as Glide quits, so it takes about half a second at most.
+        func endAll(within seconds: Double = 0.5) {
+            let all = lock.withLock { Array(running.values) }
+            all.forEach { $0.command.stop() }
+            let deadline = Date().addingTimeInterval(seconds)
+            for (command, capture) in all {
+                command.finish(within: deadline.timeIntervalSinceNow)
+                try? FileManager.default.removeItem(at: capture)
             }
         }
     }
 
+    /// The login shell can take seconds to read, so a thread of its own waits for it, and a stop ends the wait.
+    private static func loginEnvironment() async -> [String: String] {
+        let cancel = Codex.Cancel()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { done in
+                DispatchQueue.global(qos: .userInitiated).async { done.resume(returning: Providers.loginShell.environment(cancel: cancel)) }
+            }
+        } onCancel: {
+            cancel.cancel()
+        }
+    }
+
+    /// Terminal sets the language, not the login shell, so an app opened from Finder has none: tools then garble accents
+    /// and other scripts in names and text.
+    static func withUTF8(_ environment: [String: String]) -> [String: String] {
+        environment.merging(Providers.textEncoding(for: environment)) { $1 }
+    }
+
     /// Output goes to a file, not a pipe: a pipe stays open as long as anything the command started is still
     /// running, and reading it would wait for that too.
-    static func execute(_ path: String, _ arguments: [String], in folder: String, seconds: Double) async -> Finished {
+    static func execute(_ path: String, _ arguments: [String], in folder: String, seconds: Double, outputCap: UInt64 = outputCap,
+                        commands: Commands = .shared) async -> Finished {
+        // The login shell's PATH, so tools installed by the user are found.
+        let environment = withUTF8(ProcessInfo.processInfo.environment.merging(await loginEnvironment()) { $1 })
+        guard !Task.isCancelled else { return Finished(status: Finished.notStarted) }
         let capture = FileManager.default.temporaryDirectory.appendingPathComponent("glide-step-\(UUID().uuidString).log")
         FileManager.default.createFile(atPath: capture.path, contents: nil, attributes: [.posixPermissions: 0o600])
         defer { try? FileManager.default.removeItem(at: capture) }
-        guard let writer = try? FileHandle(forWritingTo: capture) else { return Finished(status: -1, output: "Glide could not record the output") }
+        guard let writer = try? FileHandle(forWritingTo: capture) else { return Finished(status: Finished.notStarted, output: "Glide could not start the command. Check that your disk has free space, then try again.") }
         defer { try? writer.close() }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
         p.arguments = arguments
         p.currentDirectoryURL = URL(fileURLWithPath: folder)
-        // The login shell's PATH, so tools installed by the user are found.
-        p.environment = ProcessInfo.processInfo.environment.merging(Providers.loginEnvironment) { $1 }
+        p.environment = environment
         p.standardInput = FileHandle.nullDevice
         p.standardOutput = writer
         p.standardError = writer
         let running = Running()
-        let timeout = DispatchWorkItem { running.stop(timedOut: true) }
+        let id = commands.add(running, capture)
+        defer { commands.remove(id) }
+        let timeout = DispatchWorkItem { running.stop(at: .time) }
+        let watch = DispatchSource.makeTimerSource(queue: .global())
+        watch.schedule(deadline: .now() + 1, repeating: 1)
+        watch.setEventHandler {
+            let size = (try? FileManager.default.attributesOfItem(atPath: capture.path))?[.size] as? NSNumber
+            if let size, size.uint64Value > outputCap { running.stop(at: .output) }
+        }
+        watch.resume()
+        defer { watch.cancel() }
         let status: Int32? = await withTaskCancellationHandler {
             await withCheckedContinuation { done in
                 p.terminationHandler = { done.resume(returning: $0.terminationStatus) }
@@ -221,8 +309,9 @@ enum TaskRunner {
             running.stop()
         }
         timeout.cancel()
-        guard let status else { return Finished(status: -1, output: "Glide could not start the command") }
-        return Finished(status: status, timedOut: running.didTimeOut, output: end(of: capture))
+        guard let status else { return Finished(status: Finished.notStarted, output: "Glide could not start the command. Try again in a moment.") }
+        let reached = running.reached
+        return Finished(status: status, timedOut: reached == .time, printedTooMuch: reached == .output, output: end(of: capture))
     }
 
     private static func end(of file: URL) -> String {

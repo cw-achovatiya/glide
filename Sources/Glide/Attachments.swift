@@ -30,10 +30,21 @@ enum Attachments {
 
     enum Source {
         case file(URL), data(Data), image(CGImage)
+        /// Words Glide read itself, such as a window's.
+        case text(String, name: String)
+
+        /// Pictures have none.
+        var name: String? {
+            switch self {
+            case .file(let url): return url.lastPathComponent
+            case .text(_, let name): return name
+            case .data, .image: return nil
+            }
+        }
     }
 
     private static let tooBig = GlideError("That file is too large. Use one under 30 MB.")
-    private static let unreadable = GlideError("Glide can't read that file. Add a picture, a PDF or a text file.")
+    static let unreadable = GlideError("Glide can't read that file. Add a picture, a PDF, a Word or a text file.")
 
     /// Saves a copy and returns its file name: a picture shrunk to `longEdge` as JPEG, a PDF or text as it is.
     /// Runs off the main thread.
@@ -43,19 +54,39 @@ enum Attachments {
 
     static func store(_ source: Source, in folder: URL) throws -> String {
         var document: (data: Data, type: String)?
-        if case .file(let url) = source { document = try self.document(url) }
+        switch source {
+        case .file(let url): document = try self.document(url)
+        case .text(let text, _): document = (cut(Data(text.utf8)), "txt")
+        case .data, .image: break
+        }
         let data = try document?.data ?? jpeg(downscaled(source), quality: 0.85)
         let fm = FileManager.default
-        try fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
         let name = UUID().uuidString + "." + (document?.type ?? "jpg")
-        guard fm.createFile(atPath: folder.appendingPathComponent(name).path, contents: data, attributes: [.posixPermissions: 0o600]) else {
-            throw GlideError("Glide could not save the file in \(folder.path).")
+        guard (try? fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])) != nil,
+              (try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)) != nil,
+              fm.createFile(atPath: folder.appendingPathComponent(name).path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+            throw GlideError("Glide could not keep a copy of that file. Check that your disk has free space, then add it again.")
         }
         return name
     }
 
-    /// A PDF or a text file, checked against what a model takes; nil for anything that may be a picture.
+    /// A Word document's words, cut to what a text file may hold.
+    private static func wordText(_ data: Data) throws -> Data {
+        guard let document = try? NSAttributedString(data: data, options: [.documentType: NSAttributedString.DocumentType.officeOpenXML],
+                                                     documentAttributes: nil) else { throw unreadable }
+        // U+FFFC stands for each picture in the document.
+        let text = document.string.replacingOccurrences(of: "\u{FFFC}", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { throw unreadable }
+        return cut(Data(text.utf8))
+    }
+
+    private static func cut(_ bytes: Data) -> Data {
+        guard bytes.count > maxTextBytes else { return bytes }
+        let note = "\n\n(Glide cut the rest of this document: it is too long to send. Tell the user.)"
+        return Data((String(decoding: bytes.prefix(maxTextBytes - 100), as: UTF8.self) + note).utf8)
+    }
+
+    /// A PDF, a Word document or a text file, checked against what a model takes; nil for anything that may be a picture.
     private static func document(_ url: URL) throws -> (data: Data, type: String)? {
         let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
         guard values?.isRegularFile == true else { throw unreadable }
@@ -69,6 +100,7 @@ enum Attachments {
             guard pdf.pageCount <= maxPDFPages else { throw GlideError("That PDF is too long. Use one of up to \(maxPDFPages) pages.") }
             return (data, "pdf")
         }
+        if url.pathExtension.lowercased() == "docx", data.starts(with: Data("PK".utf8)) { return (try wordText(data), "txt") }
         let wide = data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF])
         var decoded = String(data: data, encoding: wide ? .utf16 : .utf8)
         // Spreadsheet exports are often in the old Windows encoding, which reads any bytes, so only text files get it.
@@ -126,6 +158,7 @@ enum Attachments {
         let options = [kCGImageSourceShouldCache: false] as CFDictionary
         let imageSource: CGImageSource?
         switch source {
+        case .text: throw unreadable
         case .image(let image):
             let k = min(1, Double(longEdge) / Double(max(image.width, image.height, 1)))
             return CIImage(cgImage: image).transformed(by: CGAffineTransform(scaleX: k, y: k), highQualityDownsample: true)
@@ -154,7 +187,25 @@ enum Attachments {
 
     /// Only names Glide made: chat.json can be edited by hand, and must not point at other files.
     static func isOwn(_ file: String) -> Bool {
-        file.range(of: #"^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\.(jpg|pdf|txt)$"#, options: .regularExpression) != nil
+        file.range(of: "^\(namePattern)$", options: .regularExpression) != nil
+    }
+
+    private static let namePattern = #"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\.(jpg|pdf|txt)"#
+
+    /// The attachments a saved chat names, also when the chat itself is damaged. Nil when the file cannot be read.
+    static func named(in chat: URL) -> Set<String>? {
+        guard let data = try? Data(contentsOf: chat), let pattern = try? NSRegularExpression(pattern: namePattern) else { return nil }
+        let text = String(decoding: data, as: UTF8.self)
+        let found = pattern.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        return Set(found.compactMap { Range($0.range, in: text).map { String(text[$0]) } })
+    }
+
+    /// A second copy with a name of its own; nil when the file is gone. Not for the main thread.
+    static func duplicate(_ file: String, in folder: URL = folder) -> String? {
+        guard let from = url(file, in: folder) else { return nil }
+        let name = UUID().uuidString + "." + from.pathExtension
+        guard (try? FileManager.default.copyItem(at: from, to: folder.appendingPathComponent(name))) != nil else { return nil }
+        return name
     }
 
     static func url(_ file: String, in folder: URL = folder) -> URL? {

@@ -23,6 +23,12 @@ struct HealthCheckTests {
         #expect(report.components(separatedBy: "Fix:").count - 1 == 3)
     }
 
+    @Test func technicalTextIsOnlyInTheReport() {
+        let item = HealthItem(id: "f", title: "Microphone", .fail, "The microphone could not start.", fix: "Pick another.", technical: "error -10868")
+        #expect(!item.detail.contains("10868"))
+        #expect(HealthCheck.render([item]).contains("    Details: error -10868"))
+    }
+
     @Test func allGoodSaysSo() {
         #expect(HealthCheck.summary([items[0]]) == "Everything works")
         #expect(HealthCheck.summary([items[0], items[1]]) == "1 thing needs attention")
@@ -33,5 +39,43 @@ struct HealthCheckTests {
         #expect(HealthCheck.versionAtLeast("1.0.128 (Claude Code)", "2.0.0") == false)
         #expect(HealthCheck.versionAtLeast("2.0", "2.0.0") == true)
         #expect(HealthCheck.versionAtLeast("not found", "2.0.0") == nil)
+    }
+
+    @Test func aClaudeWithoutTheFlagsGlidePassesIsTooOld() {
+        #expect(HealthCheck.versionAtLeast("2.1.258 (Claude Code)", HealthCheck.minimumClaude) == false)
+        #expect(HealthCheck.versionAtLeast("2.1.259 (Claude Code)", HealthCheck.minimumClaude) == true)
+    }
+
+    @Test(arguments: [
+        (Detection(provider: .custom, path: "/bin/claude", version: "2.1.300"), HealthStatus.ok, false),
+        (Detection(provider: .custom, path: "/bin/claude", problem: .notSetUp), .fail, false),
+        (Detection(provider: .antigravity, problem: .missing), .fail, true),
+        (Detection(provider: .antigravity, path: "/bin/agy", problem: .signedOut), .fail, true),
+        (Detection(provider: .claude, path: "/bin/claude", problem: .signedOut), .fail, true),
+        (Detection(provider: .codex, path: "/bin/codex", problem: .paidKey), .fail, true),
+        (Detection(provider: .claude, path: "/bin/claude", problem: .noAnswer), .warn, false),
+    ])
+    func theAIRowReportsTheProviderInUse(found: Detection, status: HealthStatus, hasButton: Bool) {
+        let item = HealthCheck.item(found, on: ConnectionMemory(TestSetup.defaults()).connection(found.provider))
+        #expect(item.status == status)
+        #expect((item.action != nil) == hasButton)
+        #expect(status == .ok || item.fix != nil)
+    }
+
+    @Test func aRejectedKeyIsNamedAndPutRightInSettings() {
+        var found = Detection(provider: .claude, path: "/bin/claude", problem: .notSetUp)
+        found.trouble = .keyRejected
+        found.reason = KeyCheck.Outcome.rejected.message
+        let item = HealthCheck.item(found, on: .apiKey)
+        #expect(item.detail.hasPrefix("Anthropic API key: "))
+        #expect(item.fix?.contains("Settings > AI") == true)
+        found.trouble = .awsSignedOut
+        #expect(HealthCheck.item(found, on: .bedrock).actionTitle == "Sign in")
+    }
+
+    @Test func beingOfflineIsNotBlamedOnAServerTheUserDoesNotHave() {
+        let found = Detection(provider: .claude, path: "/bin/claude", problem: .noServer)
+        #expect(HealthCheck.item(found, on: .apiKey).fix?.contains("internet") == true)
+        #expect(HealthCheck.item(Detection(provider: .custom, problem: .noServer), on: .custom).fix?.contains("server is running") == true)
     }
 }

@@ -7,11 +7,11 @@ final class LiveSystem: NativeSystem {
     private let desktop: Desktop
     /// The safety gate and the way it asks the user. Without them, keys that can send or paste and every click refuse.
     private let gate: SafetyGate?
-    private let ask: ((String) async -> Bool)?
+    private let ask: ((String) async -> ConfirmAnswer)?
     private let frontmost: () async -> pid_t?
     private let post: (CGKeyCode, CGEventFlags) async -> Void
 
-    init(desktop: Desktop, gate: SafetyGate? = nil, ask: ((String) async -> Bool)? = nil,
+    init(desktop: Desktop, gate: SafetyGate? = nil, ask: ((String) async -> ConfirmAnswer)? = nil,
          frontmost: @escaping () async -> pid_t? = { await MainActor.run { NSWorkspace.shared.frontmostApplication?.processIdentifier } },
          post: @escaping (CGKeyCode, CGEventFlags) async -> Void = LiveSystem.postKey) {
         self.desktop = desktop
@@ -21,9 +21,30 @@ final class LiveSystem: NativeSystem {
         self.post = post
     }
 
-    func scroll(dy: Double) async throws {
+    func scroll(dy: Double) async throws -> Bool {
         guard let mac = desktop as? MacDesktop else { throw GlideError("scrolling is not available here") }
-        try await Instant.run(.scroll(dy: dy), on: mac)
+        return try await Instant.run(.scroll(dy: dy), on: mac)
+    }
+
+    func pageHeight() async throws -> Double {
+        guard let mac = desktop as? MacDesktop else { throw GlideError("scrolling is not available here") }
+        try await Instant.prepare(on: mac)
+        guard let display = mac.frameBounds(), let unit = mac.screenRect(x: 0, y: 0, width: 1, height: 1), unit.height > 0
+        else { throw GlideError("Glide couldn't see the screen yet. Try again in a moment.") }
+        return display.height / unit.height
+    }
+
+    func press(_ key: MediaKey) async throws {
+        for down in [true, false] {
+            let state = down ? 0xA : 0xB
+            // Subtype 8 is how the keyboard's own media keys arrive.
+            await MainActor.run {
+                NSEvent.otherEvent(with: .systemDefined, location: .zero, modifierFlags: NSEvent.ModifierFlags(rawValue: UInt(state << 8)),
+                                   timestamp: 0, windowNumber: 0, context: nil, subtype: 8, data1: key.code << 16 | state << 8, data2: -1)?
+                    .cgEvent?.post(tap: .cghidEventTap)
+            }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
     }
 
     func autoScroll(_ command: AutoScrollCommand) async throws -> String {
@@ -42,11 +63,34 @@ final class LiveSystem: NativeSystem {
             let env = LiveAutoScroll(desktop: mac)
             await MainActor.run { env.begin() }
             guard await AutoScroller.shared.start(up: up, env: env) != nil else {
-                await env.finished(.failed)
-                throw GlideError("no window is in front under the pointer to scroll")
+                await env.finished(.stopped)
+                throw GlideError("There is no window under your pointer to scroll. Point at the page, then try again.")
             }
             return "Scrolling slowly. Say stop to end it."
         }
+    }
+
+    /// The clock is found by its identifier, since its name is in the user's language. This needs no permission to control another app.
+    func openNotificationCenter() async -> Bool {
+        let pid = await MainActor.run {
+            NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.controlcenter").first?.processIdentifier
+        }
+        guard let pid, let app = AXAccess.application(pid, timeout: 0.6), let bar = Self.attribute(app, kAXExtrasMenuBarAttribute),
+              CFGetTypeID(bar) == AXUIElementGetTypeID() else { return false }
+        let menuBar = bar as! AXUIElement
+        AXUIElementSetMessagingTimeout(menuBar, 0.6)
+        let end = Date().addingTimeInterval(2)
+        for item in (Self.attribute(menuBar, kAXChildrenAttribute) as? [AXUIElement] ?? []).prefix(60) where Date() < end {
+            AXUIElementSetMessagingTimeout(item, 0.6)
+            guard Self.attribute(item, kAXIdentifierAttribute) as? String == "com.apple.menuextra.clock" else { continue }
+            return SilentPress.delivered(AXUIElementPerformAction(item, kAXPressAction as CFString))
+        }
+        return false
+    }
+
+    private static func attribute(_ element: AXUIElement, _ name: String) -> AnyObject? {
+        var out: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, name as CFString, &out) == .success ? out : nil
     }
 
     func placedWindows() async -> [PlacedWindow] {
@@ -55,7 +99,7 @@ final class LiveSystem: NativeSystem {
     }
 
     func raise(_ window: PlacedWindow) async throws {
-        guard AXIsProcessTrusted() else { throw GlideError("Accessibility permission is off, so windows cannot be switched.") }
+        guard AXIsProcessTrusted() else { throw GlideError("Glide can't switch windows because Accessibility is off. The user can turn it on in Glide's Settings > Permissions.") }
         guard !NeverTouch.blocks(pid: window.pid) else { throw GlideError("that app is on the list Glide never touches") }
         let target = try MacWindow(pid: window.pid, at: window.frame)
         await target.focus()
@@ -121,7 +165,7 @@ final class LiveSystem: NativeSystem {
 
     // The desktop's open refuses anything that would run a program and brings the app to the front.
     func open(_ target: String) async throws {
-        try await desktop.perform(.open(target, app: nil))
+        try await desktop.perform(.open(InstalledApps.fileName(of: target), app: nil))
     }
 
     func openURL(_ url: URL) async -> Bool {
@@ -136,7 +180,13 @@ final class LiveSystem: NativeSystem {
     func fileExists(_ path: String) -> Bool { FileManager.default.fileExists(atPath: path) }
 
     func run(_ tool: String, _ arguments: [String], timeout: Double) async -> String? {
-        await Task.detached { () -> String? in
+        // The way below holds one of the few shared threads while it waits, which is only all right for a moment.
+        if timeout > 5 {
+            let finished = await TaskRunner.execute(tool, arguments, in: "/", seconds: timeout)
+            guard finished.status == 0, !finished.timedOut else { return nil }
+            return finished.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return await Task.detached { () -> String? in
             let p = Process()
             p.executableURL = URL(fileURLWithPath: tool)
             p.arguments = arguments
@@ -159,7 +209,7 @@ final class LiveSystem: NativeSystem {
         let source = CGEventSource(stateID: .hidSystemState)
         for down in [true, false] {
             let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down)
-            event?.flags = flags
+            event?.flags = flags.union(Keys.hardwareFlags(for: code))
             event?.post(tap: .cghidEventTap)
             try? await Task.sleep(nanoseconds: 20_000_000)
         }

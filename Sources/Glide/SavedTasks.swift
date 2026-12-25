@@ -14,7 +14,8 @@ struct SavedTask: Codable, Hashable, Identifiable {
 
     /// Why these steps cannot be saved or allowed, in words for the user. The file may hold anything.
     var problem: String? {
-        guard !steps.isEmpty, steps.allSatisfy({ !$0.text.isEmpty }) else { return "Give the task a name and say what Glide should do." }
+        guard !steps.isEmpty else { return "Give the task a name and say what Glide should do." }
+        if let empty = steps.firstIndex(where: { $0.text.isEmpty }) { return "Step \(empty + 1) is empty." }
         for step in steps {
             // What runs without the model is allowed by being read, so all of it must be readable.
             if step.kind != .ask {
@@ -107,11 +108,16 @@ final class SavedTasks: ObservableObject {
         return !task.steps.isEmpty && signed(task, key) == task
     }
 
-    /// The user has read `task` and allows it. Does nothing if it changed since they were shown it.
-    func approve(_ task: SavedTask) {
-        guard task.problem == nil, let key, let i = all.firstIndex(of: task) else { return }
+    /// The user has read `task` and allows it. False when it changed since they were shown it, or was not saved.
+    @discardableResult
+    func approve(_ task: SavedTask) -> Bool {
+        guard task.problem == nil, let key, let i = all.firstIndex(of: task) else { return false }
         all[i] = signed(task, key)
-        write()
+        guard write() else {
+            all[i] = task
+            return false
+        }
+        return true
     }
 
     private func signed(_ task: SavedTask, _ key: TaskKey) -> SavedTask {
@@ -139,8 +145,12 @@ final class SavedTasks: ObservableObject {
         // The file changed under the editor: saving as a new task would keep both.
         guard original == nil || index != nil else { return "That task changed while you were editing it. Close this and open it again." }
         guard let key else { return "Glide can't reach your Keychain yet, so the task was not saved." }
+        let before = all
         if let index { all[index] = signed(task, key) } else { all.append(signed(task, key)) }
-        write()
+        guard write() else {
+            all = before
+            return "Glide could not save the file. Check that your disk has free space."
+        }
         return nil
     }
 
@@ -152,25 +162,33 @@ final class SavedTasks: ObservableObject {
         guard !TypedRules.hasHiddenCharacter(task.name) else { return "A name must be one plain line, without hidden characters." }
         guard Routines.words(of: task.name).count >= 1 else { return "Use words in the name, so you can say it." }
         guard !all.enumerated().contains(where: { $0.offset != index && Self.sameName($0.element.name, task.name) }) else { return "A saved task is already called that." }
-        guard !unreadable else { return "Glide can't read your saved tasks file, so it won't overwrite it." }
+        guard !unreadable else { return "Glide can't read the file your saved tasks are in, so it can't save. The file was left as it is. Quit Glide and open it again." }
         guard !locked else { return "Glide can't reach your Keychain yet, so the task was not saved." }
         return nil
     }
 
-    func remove(_ task: SavedTask) {
+    /// Nil when removed, otherwise why not, in words for the user.
+    @discardableResult
+    func remove(_ task: SavedTask) -> String? {
+        let before = all
         all.removeAll { $0.id == task.id }
-        write()
+        guard !write() else { return nil }
+        // Still in the file, so it would be back after a restart: it stays in the list too.
+        all = before
+        return "Glide could not delete “\(task.name)”. Check that your disk has free space, then try again."
     }
 
-    private func write() {
-        guard !unreadable, let data = try? JSONEncoder().encode(all) else { return }
+    /// False when the file was not written.
+    @discardableResult
+    private func write() -> Bool {
+        guard !unreadable, let data = try? JSONEncoder().encode(all) else { return false }
         if !oldTasks.isEmpty {
             // A spare copy of the file from before steps. Saving goes on without it: the new file keeps the words too.
             let backup = url.deletingPathExtension().appendingPathExtension("v1.json")
             if !FileManager.default.fileExists(atPath: backup.path) { try? FileManager.default.copyItem(at: url, to: backup) }
             oldTasks = []
         }
-        FileManager.default.createFile(atPath: url.path, contents: data, attributes: [.posixPermissions: 0o600])
+        return FileManager.default.createFile(atPath: url.path, contents: data, attributes: [.posixPermissions: 0o600])
     }
 
     private static func sameName(_ a: String, _ b: String) -> Bool { Routines.words(of: a) == Routines.words(of: b) }
