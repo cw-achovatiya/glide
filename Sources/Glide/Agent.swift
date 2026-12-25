@@ -556,10 +556,12 @@ final class Agent {
         guard fixedModel == nil, tier == nil, Prefs.model != ModelTier.fast,
               ModelTier.choose(request: text, selected: Prefs.model,
                                provider: Provider(rawValue: Prefs.provider) ?? provider,
-                               fastEnabled: Prefs.fastModelForSimple, running: pending > 0 || resending,
+                               // More than this message itself: one still reading the screen is not pending yet.
+                               fastEnabled: Prefs.fastModelForSimple, running: pending > 0 || resending || messagesOnTheWay > 1,
                                earlierTask: recap.hasExchanges, unfinished: recap.hasUnfinishedTask || planner.isOpen) == ModelTier.fast
         else { return nil }
-        let helper = fast ?? Agent(desktop: desktop, server: server, tier: ModelTier.fast)
+        let helper = fast ?? Agent(desktop: desktop, server: server, provider: fixedProvider, tier: ModelTier.fast,
+                                   resolve: resolveProvider, prepareCodex: prepareCodex, workdir: workdir)
         if fast == nil {
             helper.onEvent = { [weak self] event in
                 guard let self else { return }
@@ -572,6 +574,8 @@ final class Agent {
         fastPictures = attachments
         fastAskedAt = askedAt
         fastGeneration = generation
+        // A quick task that fails before its turn starts must not be judged by what an earlier task sent.
+        planner.turnStarted()
         helper.share(recap)
         return helper
     }
@@ -585,12 +589,21 @@ final class Agent {
         default: return emit(event)
         }
         let followUps = fast?.messagesOnTheWay ?? 0
-        if case .finished(let text) = event, followUps > 0, generation == fastGeneration, !ModelTier.gaveUp(text) {
+        let stopped = generation != fastGeneration
+        // After a send, post, payment or delete went through, the selected model could do it twice.
+        let risked = !stopped && planner.riskTakenThisTurn
+        let answer: (text: String, failed: Bool)? = switch event {
+        case .finished(let text) where risked || !ModelTier.gaveUp(text): (text, false)
+        case .failed(let why) where risked: (why, true)
+        default: nil
+        }
+        let unfinished: [String]? = answer.map { $0.failed || ModelTier.gaveUp($0.text) } == false ? nil : []
+        if let answer, followUps > 0, !stopped {
             // A follow-up was routed there while this answer was on its way here; its own answer ends the task.
-            recap.add(asked: fastAsked[0], answered: text)
+            recap.add(asked: fastAsked[0], answered: answer.text, unfinishedSteps: unfinished)
             missedExchanges = true
             fastAsked = Array(fastAsked.suffix(followUps))
-            if !text.isEmpty { emit(.said(text)) }
+            if !answer.text.isEmpty { emit(.said(answer.text)) }
             return
         }
         let asked = fastAsked
@@ -606,13 +619,13 @@ final class Agent {
             self.fast?.release()
             self.fast = nil
         }
-        let stopped = generation != fastGeneration
-        if case .finished(let text) = event, !stopped, !ModelTier.gaveUp(text) {
-            recap.add(asked: asked[0], answered: text)
+        if let answer, !stopped {
+            recap.add(asked: asked[0], answered: answer.text, unfinishedSteps: unfinished)
             missedExchanges = true
-            return end(text)
+            return end(answer.text, failed: answer.failed)
         }
-        guard !stopped else { return emit(event) }
+        // The step limit, after something was sent: it ends here too.
+        guard !stopped, !risked else { return emit(event) }
         VoiceLog.add("Model: \(ModelTier.fast) did not finish, retrying on \(Prefs.model)")
         // The routine is learned from the steps of the attempt that worked, not both.
         Routines.shared.begin(asked[0])
@@ -626,8 +639,11 @@ final class Agent {
         }
         let started = generation
         let session = resets
+        // Counted from here, so a request sent before the main thread gets to this one does not go to the fast model.
+        onTheWay.withLock { $0 += 1 }
         DispatchQueue.main.async {
             self.deliver(retry, attachments: pictures, askedAt: askedAt, written: nil, quick: false, since: started, session: session)
+            self.onTheWay.withLock { $0 -= 1 }
         }
     }
 

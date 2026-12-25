@@ -116,6 +116,16 @@ struct ConfirmCardTests {
         #expect(ScreenUI.mayApprove(shownAt: 100, pressedAt: 100.5, fullyShown: true))
     }
 
+    @Test func aYesBegunBeforeTheCardDoesNotApproveIt() async {
+        let before = ProcessInfo.processInfo.systemUptime
+        let (ui, answer) = await asking()
+        await settle()
+        #expect(!ui.answerYes(since: before))
+        #expect(ui.confirming)
+        #expect(ui.answerYes(since: ProcessInfo.processInfo.systemUptime))
+        #expect(await answer.value == .yes)
+    }
+
     @Test func theButtonApprovesOnlyOnceTheCardHasSettled() async {
         let began = ProcessInfo.processInfo.systemUptime
         let (ui, answer) = await asking()

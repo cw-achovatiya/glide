@@ -46,7 +46,11 @@ private struct FakeClaude {
 
     /// `$line` is the message read. `say TEXT` ends the turn with TEXT, `fail TEXT` as an error, and `echo_back` tells
     /// Glide the message was read.
-    init(first: String = "", second: String = "", interrupt: String = "", afterInput: String = "", start: String = "", delays: [Double] = []) throws {
+    var launches: String { text("args.log") }
+    static let logArguments = #"echo "$*" >> "$(dirname "$0")/args.log""#
+
+    init(first: String = "", second: String = "", interrupt: String = "", afterInput: String = "", start: String = "", delays: [Double] = [],
+         model: String? = "test") throws {
         TestSetup.ignoreBrokenPipes()
         let path = dir.appendingPathComponent("claude").path
         try TestSetup.command(at: path, """
@@ -68,7 +72,7 @@ private struct FakeClaude {
         let desktop = SlowDesktop(delays: delays)
         let server = MCPServer(tools: Tools(desktop: desktop, presenter: NoPresenter()))
         planner = server.tools.planner
-        agent = Agent(desktop: desktop, server: server, model: "test", provider: .claude, resolve: { _ in (.claude, path) }, workdir: dir)
+        agent = Agent(desktop: desktop, server: server, model: model, provider: .claude, resolve: { _ in (.claude, path) }, workdir: dir)
         agent.onEvent = events.add
     }
 
@@ -86,6 +90,29 @@ private struct FakeClaude {
 }
 
 struct AgentTests {
+    @Test func aSimpleRequestWhileAnotherStillReadsTheScreenJoinsIt() async throws {
+        let fake = try FakeClaude(first: "echo_back", second: "echo_back; say 'second answer'", start: FakeClaude.logArguments,
+                                  delays: [1], model: nil)
+        defer { fake.remove() }
+        fake.agent.send("first-request compare these two pages")
+        fake.agent.send("open second-request")
+        #expect(await fake.read("first-request"))
+        #expect(await fake.read("second-request"))
+        #expect(!fake.launches.contains("--model=haiku"), "two sessions would use the mouse at once")
+    }
+
+    @Test func aQuickTaskThatSentSomethingIsNotDoneAgainOnTheSelectedModel() async throws {
+        let fake = try FakeClaude(first: "echo_back; sleep 1; say 'I could not confirm it was sent'", start: FakeClaude.logArguments, model: nil)
+        defer { fake.remove() }
+        fake.agent.send("open first-request")
+        #expect(await fake.read("first-request"))
+        #expect(fake.launches.contains("--model=haiku"))
+        fake.planner.riskTaken()
+        #expect(await TestSetup.until(15) { !fake.events.finished.isEmpty })
+        #expect(fake.events.finished == ["I could not confirm it was sent"])
+        #expect(fake.pids.count == 1, "no second session")
+    }
+
     @Test func aRequestIsAnswered() async throws {
         let fake = try FakeClaude(first: "echo_back; say 'first answer'")
         defer { fake.remove() }

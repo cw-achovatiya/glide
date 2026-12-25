@@ -732,6 +732,7 @@ final class GuideWindow: NSObject, NSWindowDelegate {
 
     private var window: NSWindow?
     private var watcher: Timer?
+    private var ticks = 0
     /// What the last look of `watcher` found.
     private var seen = (allowed: 0, connected: false, tried: false)
     private(set) var model: GuideModel?
@@ -818,6 +819,8 @@ final class GuideWindow: NSObject, NSWindowDelegate {
 
     private func comeBackIfDone() {
         guard let model, isVisible else { return }
+        ticks += 1
+        if model.step == .claude, !NSApp.isActive, ticks % 5 == 0 { model.connections.checkAwaited() }
         let before = seen
         seen = Self.look(at: model)
         guard !NSApp.isActive, Guide.comesForward(model.step, allowedBefore: before.allowed, allowedNow: seen.allowed,

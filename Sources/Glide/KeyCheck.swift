@@ -136,7 +136,7 @@ enum KeyCheck {
             guard account.works else { return account }
         }
         let reply = fetch(request("v1/models"), 10)
-        if case .http(let status, _) = reply, [404, 405, 501].contains(status) {
+        if case .http(let status, let data) = reply, [404, 405, 501].contains(status) || (200..<300).contains(status) && isPage(data) {
             guard !model.isEmpty else { return .needsModel([]) }
             // No list to read, so one word is asked for. A local server may load the model first, which takes a while.
             var message = request("v1/messages")
@@ -145,12 +145,19 @@ enum KeyCheck {
             message.httpBody = try? JSONSerialization.data(withJSONObject: [
                 "model": model, "max_tokens": 1, "messages": [["role": "user", "content": "Hi"]],
             ] as [String: Any])
-            return outcome(of: fetch(message, 60), host: host, model: model)
+            let answer = fetch(message, 60)
+            if case .http(200..<300, let data) = answer, isPage(data) { return .badAddress }
+            return outcome(of: answer, host: host, model: model)
         }
         let listed = outcome(of: reply, host: host)
         guard case .works(let models) = listed else { return listed }
         guard !model.isEmpty else { return .needsModel(models) }
         return models.isEmpty || isListed(model, in: models) ? listed : .noModel(model)
+    }
+
+    /// Some servers answer every path with their web page, which proves nothing.
+    private static func isPage(_ data: Data) -> Bool {
+        String(decoding: data.prefix(200), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<")
     }
 
     /// Presets and routes of OpenRouter are not in its list, and Ollama lists "qwen3" as "qwen3:latest".

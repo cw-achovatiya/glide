@@ -925,22 +925,23 @@ enum Providers {
     /// What a CLI child gets: only what it needs from Glide's own environment and the login shell's,
     /// and a PATH that finds node and friends. For claude it also puts it on the connection in use, or on `wanted`,
     /// with its key from the Keychain. Never call it on the main thread.
-    static func environment(for path: String, provider: Provider = .claude, as wanted: Connection? = nil) -> [String: String] {
+    static func environment(for path: String, provider: Provider = .claude, as wanted: Connection? = nil,
+                            settings: [String: String]? = nil) -> [String: String] {
         let connection = wanted ?? Self.connection(provider)
-        var env = sharedEnvironment(for: path, provider: provider, as: connection)
         switch connection {
         case .claudeCode, .terminalSetup:
-            let settings = userSignIn(ProcessInfo.processInfo.environment.merging(loginEnvironment) { own, _ in own }).env
-            env.merge(settings.filter { passesThrough($0.key, provider: .claude, as: connection) }) { $1 }
-        case .apiKey: env.merge(apiKeyEnvironment(savedKey(.apiKey))) { $1 }
-        case .bedrock: env.merge(bedrockEnvironment(memory.bedrock, key: savedKey(.bedrock))) { $1 }
-        case .custom, .codex, .antigravity: break
+            let settings = settings ?? userSignIn(ProcessInfo.processInfo.environment.merging(loginEnvironment) { own, _ in own }).env
+            return sharedEnvironment(for: path, provider: provider, as: connection, settings: settings)
+        case .apiKey: return sharedEnvironment(for: path, provider: provider, as: connection).merging(apiKeyEnvironment(savedKey(.apiKey))) { $1 }
+        case .bedrock:
+            return sharedEnvironment(for: path, provider: provider, as: connection).merging(bedrockEnvironment(memory.bedrock, key: savedKey(.bedrock))) { $1 }
+        case .custom, .codex, .antigravity: return sharedEnvironment(for: path, provider: provider, as: connection)
         }
-        return env
     }
 
-    /// `environment` without the account.
-    private static func sharedEnvironment(for path: String, provider: Provider, as connection: Connection) -> [String: String] {
+    /// `environment` without the account. `settings` come from Claude's settings file.
+    private static func sharedEnvironment(for path: String, provider: Provider, as connection: Connection,
+                                          settings: [String: String] = [:]) -> [String: String] {
         var env: [String: String] = [:]
         let parent = ProcessInfo.processInfo.environment, login = loginEnvironment
         for (key, value) in login.merging(parent, uniquingKeysWith: { $1 }) where passesThrough(key, provider: provider, as: connection) {
@@ -953,6 +954,8 @@ enum Providers {
         env["PATH"] = [own, "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", login["PATH"] ?? ""]
             .filter { !$0.isEmpty }.joined(separator: ":")
         env.merge(textEncoding(for: env)) { $1 }
+        // Before the proxy: the file can hold one, or exceptions that leave out Glide's own address.
+        env.merge(settings.filter { passesThrough($0.key, provider: provider, as: connection) }) { $1 }
         return withProxy(env, server: provider == .custom ? KeyCheck.address(Prefs.customURL) : nil)
     }
 

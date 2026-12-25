@@ -192,6 +192,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let outsideWork = Set(["Bash", "WebSearch", "Agent"].map { Agent.describe($0, [:]) })
     /// The screen is locked, or another user's session is in front.
     private var locked = false
+    /// When the recording that may answer a card began.
+    private var talkingSince: TimeInterval = 0
     /// What was in front as the user began to ask; the next request they say or type in the box takes it.
     private var askedAt = AskedAt()
     /// The app in front before Glide's own windows.
@@ -853,7 +855,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         listener.onSpeechStart = { [weak self] in self?.captureAsked() }
         listener.awaitsReply = { [weak self] in
             guard let self else { return false }
-            return self.ui.confirming || self.unfinished != nil || self.replyWantedUntil > Date()
+            return self.ui.confirming || self.dictating || self.unfinished != nil || self.replyWantedUntil > Date()
         }
         listener.onPause = { [weak self] text in self?.paused(text) }
         // Hands-free stays on as the user set it, so listening resumes when the microphone is back.
@@ -892,6 +894,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // After sleep the old audio session is often dead even though nothing reported it.
         observe(NSWorkspace.didWakeNotification, in: NSWorkspace.shared.notificationCenter) { app in
             app.checkAttention()
+            // A timer stands still in sleep, so a pause would outlast its hour.
+            if app.pauseTimer != nil { app.applyPower() }
             guard Prefs.handsFree else { return }
             app.listener.stop()
             app.listener.inputChanged()
@@ -998,6 +1002,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             agent.remember(ChatLog.shared.turns)
+            // An update can relaunch Glide behind the lock screen, where no lock notice will come.
+            locked = !desktop.sessionUsable()
             applyPower()
             // Without the Ask key, the message about that key stays instead.
             if listener.running, hotKey != nil { ui.flash(Self.handsFreeOn, seconds: 2.5) }
@@ -1285,7 +1291,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// `partlyDone`: the same request got some way before, so the model is told, and nothing runs without it.
     /// `asked`: nil for what the user just said or typed in the box, which takes `askedAt`.
     @MainActor private func run(_ text: String, attachments: [Attachment] = [], allowInstant: Bool = true, alreadyInChat: Bool = false,
-                                partlyDone: Bool = false, asked: AskedAt? = nil) {
+                                partlyDone: Bool = false, asked: AskedAt? = nil, saidSince: TimeInterval? = nil) {
         var text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         var allowInstant = allowInstant && !partlyDone
         if attachments.isEmpty, !ui.confirming, let on = DoNotInterrupt.command(text) {
@@ -1331,7 +1337,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 ui.flash("Click Do it, or hold \(shortcut.label) and say yes", seconds: 5)
             } else {
                 ui.restore(working: working)
-                ui.answer(reply == .yes ? .yes : .no)
+                if reply == .no {
+                    ui.answer(.no)
+                } else if !ui.answerYes(since: saidSince ?? ProcessInfo.processInfo.systemUptime) {
+                    ui.flash("Answer Glide's question first", seconds: 3)
+                }
             }
             return
         }
@@ -1820,7 +1830,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // So the hands-free filter lets the answer to a question through.
             gate.glideSaid(text)
             // Never over an open microphone: the reply would end up in what is being said.
-            if !cancelledByUser, !listening, !typing.busy, let line = Speaker.line(for: text, request: currentTask, acted: lastStep != nil, enabled: Prefs.speakReplies) {
+            if !cancelledByUser, !listening, !typing.busy, !locked, let line = Speaker.line(for: text, request: currentTask, acted: lastStep != nil, enabled: Prefs.speakReplies) {
                 Speaker.shared.speak(line)
             }
             if !cancelledByUser { showTipSoon(spoken: currentTask?.hasPrefix("(spoken)") == true) }
@@ -2124,6 +2134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         releasedByWatchdog = false
         // One of Glide's own dialogs is waiting; the box or a recording would open behind it.
         guard holdTimer == nil, !listening, Power.saved.assistantActive(), NSApp.modalWindow == nil else { return }
+        talkingSince = ProcessInfo.processInfo.systemUptime
         areaPicker.close()
         // The end of an earlier request must not stop the capture in the middle of this one.
         idleTimer?.invalidate()
@@ -2201,6 +2212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Nothing runs early while talking in Chat.
             let spoken = fromChat ? EarlyRun() : early
             transcribing[recording] = spoken
+            let since = talkingSince
             Task { @MainActor in
                 let heard = await voice.finish()
                 let transcribedAt = ContinuousClock.now
@@ -2214,7 +2226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     ui.restore(working: working)
                     ui.flash(voice.whyNothing, seconds: voice.whyNothing.count > 40 ? 8 : 2)
                 } else if !handled {
-                    run("(spoken) " + heard, attachments: fromChat ? chat?.draft.takePictures() ?? [] : [])
+                    run("(spoken) " + heard, attachments: fromChat ? chat?.draft.takePictures() ?? [] : [], saidSince: since)
                     VoiceLog.add(SpeechTiming.key(transcribed: released.duration(to: transcribedAt), submitted: transcribedAt.duration(to: .now)))
                 }
                 if let slow = await voice.modelNotice() { ui.notice(slow, seconds: 8) }
@@ -2246,6 +2258,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             // No key is held here, so a release still owed from an earlier press must not swallow the send.
             releasedByWatchdog = false
+            talkingSince = ProcessInfo.processInfo.systemUptime
             listening = true
             chatVoice.listening = true
         } catch {

@@ -116,6 +116,18 @@ struct ElementControlTests {
         (reply["content"] as? [[String: Any]] ?? []).compactMap { $0["text"] as? String }.joined(separator: "\n")
     }
 
+    @Test func aPositionFromAnotherDisplayIsNotUsed() async throws {
+        desktop.bounds = CGRect(x: 0, y: 0, width: 320, height: 200)
+        let tools = tools()
+        _ = try await tools.screen()
+        // The same size and picture, so only the place of the display tells.
+        desktop.bounds = CGRect(x: 2000, y: 0, width: 320, height: 200)
+        #expect(words(await act(tools, ["do": "click", "x": 30, "y": 100])).contains("the display changed"))
+        #expect(desktop.performed.isEmpty)
+        _ = await act(tools, ["do": "click", "x": 30, "y": 100])
+        #expect(desktop.performed.count == 1)
+    }
+
     @Test func pressByIdIsAClickAtItsCentreThatTheGateChecks() async throws {
         var probed: [Action] = []
         let tools = tools { probed.append($0); return ActionTarget(app: "x", role: "AXButton", names: ["Send"]) }

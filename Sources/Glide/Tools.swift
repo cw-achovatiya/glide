@@ -89,6 +89,8 @@ final class Tools {
     private var seen: (table: ElementTable, text: [UIElement], context: String, frame: Data)?
     /// The frame that went with the last result: what the model's x and y were chosen on.
     private var aimed: Data?
+    /// The display that frame showed.
+    private var aimedBounds: CGRect?
     /// Where a click was last refused because the screen had changed there, and how often in a row.
     private var changedSpot: (point: CGPoint, times: Int)?
     /// What the last zoom showed, in frame pixels, and the size of the picture it came as.
@@ -564,13 +566,13 @@ final class Tools {
             let extra = notes.isEmpty ? [] : [Self.text(notes.joined(separator: "\n"))]
             guard let table else {
                 if let failure { throw GlideError(failure) }
-                lock.withLock { aimed = frame }
+                aim(at: frame)
                 if let quiet = unchanged(frame) {
                     return [Self.text(context + "\n" + quiet)] + extra
                 }
                 return [Self.text(context), Self.image(frame)] + extra
             }
-            lock.withLock { aimed = frame }
+            aim(at: frame)
             let content = await result(context: context, frame: frame, table: table, forceFrame: failure != nil)
             guard let failure else { return content + extra }
             throw FailedWithScreen(content: [Self.text(failure)] + content + extra)
@@ -722,6 +724,9 @@ final class Tools {
             break
         }
         let (moves, label, field) = try await actions(for: step.move)
+        // An element's place was read just now; a position the model gave is on the frame it was shown.
+        var chosenOn = desktop.frameBounds()
+        if case .action = step.move { chosenOn = lock.withLock { aimedBounds } }
         for (j, action) in moves.enumerated() {
             if j > 0 { try await Task.sleep(nanoseconds: 120_000_000) }
             if j == 1, let field, await !desktop.focusLanded(x: field.center.x, y: field.center.y) {
@@ -729,6 +734,10 @@ final class Tools {
             }
             // Before the gate, which reads the control under a click.
             if let why = await desktop.refusal(for: action) { throw GlideError(why) }
+            switch action {
+            case .click, .move, .drag, .scroll: try requireSameDisplay(as: chosenOn)
+            default: break
+            }
             // Later steps follow changes the model itself has made.
             if isFirst, case .action = step.move { try await requireSameScreen(under: action) }
             // The gate judges a paste by the clipboard, which may still hold text Glide has just pasted.
@@ -806,6 +815,22 @@ final class Tools {
 
     /// Refuses a click or drag by position when something else has come up at that spot since the model chose it.
     /// Twice at most, so a spot that keeps moving can still be clicked.
+    private func aim(at frame: Data) {
+        let bounds = desktop.frameBounds()
+        lock.withLock {
+            aimed = frame
+            aimedBounds = bounds
+        }
+    }
+
+    /// `bounds`: the display the positions were chosen on. Reading what is under a point can restart the capture on
+    /// another display or at another resolution, where they mean another place.
+    private func requireSameDisplay(as bounds: CGRect?) throws {
+        guard let bounds, let now = desktop.frameBounds(), now != bounds else { return }
+        throw GlideError("the display changed, so nothing was done there. "
+            + (elementControl() ? "Use the frame returned now." : "Call look first."))
+    }
+
     private func requireSameScreen(under action: Action) async throws {
         let points: [CGPoint]
         switch action {
@@ -1127,7 +1152,7 @@ final class Tools {
     func screen(normalized: Bool = false) async throws -> (frame: Data, note: String, lines: Int) {
         let context = await desktop.context()
         let frame = try await desktop.frame()
-        lock.withLock { aimed = frame }
+        aim(at: frame)
         guard elementControl(), let table = await desktop.elements() else {
             lock.withLock { seen = nil }
             return (frame, context, 0)

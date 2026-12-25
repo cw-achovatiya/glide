@@ -3,6 +3,13 @@ import Testing
 @testable import Glide
 
 struct KeyCheckTests {
+    @Test func aWebPageIsNotAnAnswerFromAServer() {
+        let page = (200, "\n<!DOCTYPE html><html></html>")
+        let target = KeyCheck.Target.server(address: "https://example.com", key: "k", model: "m")
+        #expect(KeyCheck.run(target, fetch: Server(["/v1/models": page, "/v1/messages": page]).fetch) == .badAddress)
+        #expect(KeyCheck.run(target, fetch: Server(["/v1/models": page, "/v1/messages": (200, "{}")]).fetch).works)
+    }
+
     /// Answers by path and keeps what was asked.
     private final class Server {
         var asked: [URLRequest] = []

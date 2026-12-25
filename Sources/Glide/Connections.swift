@@ -340,6 +340,7 @@ final class Connections: ObservableObject {
     private var running: [Connection: Codex.Cancel] = [:]
     /// Sent to Terminal or a download page by `fix`: checked once each time the user comes back, until it is ready.
     private var awaited: Set<Connection> = []
+    private var awaitedSince = Date.distantPast
     private var observers: [NSObjectProtocol] = []
 
     init(memory: ConnectionMemory = .shared, outside: Outside = .real) {
@@ -575,6 +576,7 @@ final class Connections: ObservableObject {
         case (.signInNeeded, _): ClaudeTerminal.run([])
         default: return
         }
+        awaitedSince = Date()
         awaited.insert(connection)
     }
 
@@ -583,14 +585,23 @@ final class Connections: ObservableObject {
     func fix(_ connection: Connection, _ title: String, otherwise usual: () -> Void) {
         if fixTitle(connection) == title { return fix(connection) }
         usual()
+        awaitedSince = Date()
         awaited.insert(connection)
     }
 
+    // A profile check costs a little, so it waits for the button.
+    private var due: [Connection] { awaited.filter { !($0 == .bedrock && bedrock.signIn == .profile) } }
+
     private func cameBack() {
-        // A profile check costs a little, so it waits for the button.
-        let due = awaited.filter { !($0 == .bedrock && bedrock.signIn == .profile) }
         guard !due.isEmpty else { return }
-        Task { await check(Array(due)) }
+        Task { [due] in await check(due) }
+    }
+
+    /// For the guide, which waits behind the window `fix` opened. Does not read the login shell again, and gives up after
+    /// ten minutes; coming back to Glide still checks.
+    func checkAwaited(now: Date = Date()) {
+        guard now.timeIntervalSince(awaitedSince) < 600 else { return }
+        for connection in due where running[connection] == nil { Task { await checkOne(connection) } }
     }
 
     // MARK: Reading

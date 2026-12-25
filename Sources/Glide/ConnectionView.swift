@@ -56,6 +56,13 @@ struct ConnectionDrafts: Equatable {
     var model = ""
     var serverKey = Key()
 
+    /// A typed key was meant for the server it was typed for, so it does not go along to another one.
+    mutating func choose(_ server: ServerPreset) {
+        address = server.address
+        model = ""
+        serverKey = .init()
+    }
+
     /// Whether there is enough to test. `saved`: a key for this connection is in the Keychain.
     func canTest(_ connection: Connection, saved: Bool) -> Bool {
         func filled(_ text: String?) -> Bool { text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false }
@@ -273,8 +280,7 @@ struct ConnectionView: View {
         SettingsRow("Server") {
             Picker("Server", selection: Binding(get: { preset }, set: { picked in
                 guard picked != preset else { return }
-                drafts.address = picked.address
-                drafts.model = ""
+                drafts.choose(picked)
             })) {
                 ForEach(ServerPreset.allCases) { Text($0.name).tag($0) }
             }

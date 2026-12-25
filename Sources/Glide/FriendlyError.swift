@@ -9,6 +9,10 @@ enum FriendlyError {
     static let keyRefused = "Claude refused your API key. Replace it in Settings > AI"
     static let bedrockRefused = "Amazon Bedrock refused your sign-in. Check it in Settings > AI"
     static let offline = "No internet connection"
+    /// A short pause the server asks for, which its text calls "not your usage limit".
+    private static let throttlePattern = #"not your usage limit|temporarily limiting requests"#
+    /// What the CLI says about any connection that failed: a guess, not a proxy that answered.
+    private static let proxyGuess = #"connection and proxy settings|sign in to network or proxy|firewall or proxy may be"#
     static let busy = "Claude is busy right now. Try again in a minute"
     static let noAnswer = "Claude did not answer in time. Try again in a minute, or pick another AI in Settings > AI"
     static let codexSignedOut = "Codex is not signed in with ChatGPT. Run `codex login` in Terminal."
@@ -95,7 +99,7 @@ enum FriendlyError {
         if runsClaude, text.contains("unknown option") { return update }
         if has(creditPattern) { return outOfCredit }
         if has(certificatePattern) { return certificate }
-        if has(#"proxy authentication|proxy.{0,40}(refused|failed|error|denied)|(connect|tunnel).{0,40}\bproxy\b|(http|status|error|code)[^0-9a-z]{0,4}407\b"#) {
+        if !has(proxyGuess), has(#"proxy authentication|proxy.{0,40}(refused|failed|error|denied)|(connect|tunnel).{0,40}\bproxy\b|(http|status|error|code)[^0-9a-z]{0,4}407\b"#) {
             return proxy
         }
         // Bedrock says this about one model, which is handled below.
@@ -131,7 +135,7 @@ enum FriendlyError {
         // What ChatGPT and Antigravity say about their limits and models already names them, with the time it resets.
         if runsClaude {
             let ownServer = connection == .bedrock || connection == .custom
-            if has(#"overloaded|\b529\b"#) { return ownServer ? "\(name) is busy right now. Try again in a minute" : busy }
+            if has(#"overloaded|\b529\b"#) || has(throttlePattern) { return ownServer ? "\(name) is busy right now. Try again in a minute" : busy }
             if has(#"usage limit|\b429\b|rate.?limit|limit reached|hit your limit"#) {
                 if ownServer { return "\(name) has reached its limit for now. Try again later, or pick another AI in Settings > AI" }
                 if connection == .apiKey || (connection == .terminalSetup && keySource != nil) {
@@ -148,9 +152,12 @@ enum FriendlyError {
                 }
             }
         }
-        if has(#"enotfound|econnrefused|econnreset|etimedout|getaddrinfo|network|unable to connect|connection error|fetch failed|offline"#) {
+        if has(#"enotfound|econnrefused|econnreset|etimedout|getaddrinfo|network|unable to connect|can.t reach the api|failedtoopensocket|connection (error|refused)|fetch failed|offline"#) {
             return connection == .custom ? "Glide can't reach your custom server. Check that it is running, and its address in Settings > AI"
                 : usesUnsupportedProxy() ? unsupportedProxy : offline
+        }
+        if has(#"request timed out|connection (closed|lost)|response stalled"#) {
+            return "\(name) did not answer in time. Try again in a minute, or pick another AI in Settings > AI"
         }
         return nil
     }
@@ -174,9 +181,10 @@ enum FriendlyError {
     /// A usage limit is not one: it lasts for hours. Nor is anything the user has to put right first.
     static func transient(_ cliText: String) -> Bool {
         let text = cliText.lowercased()
+        if matches(text, throttlePattern) { return true }
         if matches(text, #"usage limit|limit reached|hit your limit|\b429\b"#) { return false }
         if [creditPattern, certificatePattern, regionPattern, termsPattern].contains(where: { matches(text, $0) }) { return false }
-        return matches(text, #"overloaded|\b5(00|02|03|04|29)\b|internal server error|api error|econnreset|etimedout|socket hang up|timed? ?out|connection error|fetch failed"#)
+        return matches(text, #"overloaded|\b5(00|02|03|04|29)\b|internal server error|api error|econnreset|etimedout|socket hang up|timed? ?out|connection (error|closed|lost)|response stalled|failedtoopensocket|fetch failed"#)
     }
 
     /// A failure caused by something in the conversation itself, so the same session would fail again on every request.

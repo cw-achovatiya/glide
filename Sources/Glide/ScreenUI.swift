@@ -2158,6 +2158,14 @@ final class ScreenUI: NSObject, Presenter, NSTextFieldDelegate {
         flash("Not done. You did not answer.", seconds: 4)
     }
 
+    /// A yes said or typed. `since`: when the user began to say it. Words begun before the card settled were meant
+    /// for something else.
+    func answerYes(since: TimeInterval) -> Bool {
+        guard let confirmPanel, Self.mayApprove(shownAt: confirmShownAt, pressedAt: since, fullyShown: Self.fullyShown(confirmPanel)) else { return false }
+        answer(.yes)
+        return true
+    }
+
     func answer(_ value: ConfirmAnswer) {
         // A spoken or typed yes also waits until the whole question has been on screen.
         if value == .yes, confirming, !reading.seenEnd {

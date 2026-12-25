@@ -3,6 +3,13 @@ import Testing
 @testable import Glide
 
 struct ConnectionViewTests {
+    @Test func aTypedKeyDoesNotGoAlongToAnotherServer() {
+        var drafts = ConnectionDrafts(address: ServerPreset.openRouter.address, model: "a", serverKey: .init(typed: "sk-or", replacing: true))
+        drafts.choose(.ollama)
+        #expect(drafts.address == ServerPreset.ollama.address && drafts.model.isEmpty)
+        #expect(drafts.serverKey == .init())
+    }
+
     @Test func theScreenSaysWhoGetsTheRequests() {
         func who(_ connection: Connection, _ address: String = "", account: String? = nil) -> String {
             connection.recipient(customAddress: address, account: account)

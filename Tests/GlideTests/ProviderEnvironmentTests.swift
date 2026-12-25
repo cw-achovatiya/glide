@@ -3,6 +3,16 @@ import Testing
 @testable import Glide
 
 struct ProviderEnvironmentTests {
+    @Test(arguments: [["HTTP_PROXY": "http://proxy.example.com:8080"],
+                      ["HTTP_PROXY": "http://proxy.example.com:8080", "NO_PROXY": "corp.example"]])
+    func aProxyInClaudesSettingsIsNotUsedForThisMac(settings: [String: String]) {
+        let env = Providers.environment(for: "/bin/claude", as: .claudeCode, settings: settings)
+        #expect(env["HTTP_PROXY"] == settings["HTTP_PROXY"])
+        let direct = (env["NO_PROXY"] ?? "").components(separatedBy: ",")
+        #expect(direct.contains("127.0.0.1"))
+        if let own = settings["NO_PROXY"] { #expect(direct.contains(own)) }
+    }
+
     @Test func loginShellOutputIsReadBetweenTheMarkers() {
         let env = Providers.parseEnvironment("Welcome!\n<<glide>>PATH=/a:/b\nANTHROPIC_API_KEY=sk=1\n=junk\n<<glide>>")
         #expect(env == ["PATH": "/a:/b", "ANTHROPIC_API_KEY": "sk=1"])

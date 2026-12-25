@@ -32,6 +32,23 @@ struct PlanLimitTests {
 }
 
 struct FriendlyErrorTests {
+    @Test func aThrottledServerIsNotTheUsersLimit() {
+        let text = "API Error: Server is temporarily limiting requests (not your usage limit)"
+        #expect(FriendlyError.known(text) == FriendlyError.busy)
+        #expect(FriendlyError.known(text, for: .bedrock)?.hasPrefix("Amazon Bedrock is busy") == true)
+        #expect(FriendlyError.transient(text))
+    }
+
+    @Test(arguments: [
+        ("Request timed out. Check your internet connection and proxy settings", FriendlyError.noAnswer),
+        ("Unable to connect to API: sign in to network or proxy. The request was redirected (RedirectRefused)", FriendlyError.offline),
+        ("Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED)", FriendlyError.offline),
+    ])
+    func aGuessAboutAProxyIsNotOne(text: String, expected: String) {
+        let message = FriendlyError.known(text)
+        #expect(message == expected || (expected == FriendlyError.offline && message == FriendlyError.unsupportedProxy))
+    }
+
     @Test func signInProblemsSayHowToSignIn() {
         for text in ["Invalid API key · Please run /login", "API Error: 401 {\"type\":\"authentication_error\"}", "OAuth token has expired"] {
             #expect(FriendlyError.message(for: text).hasPrefix("Claude isn't signed in"))

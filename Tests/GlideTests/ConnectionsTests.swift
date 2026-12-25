@@ -112,6 +112,16 @@ struct ConnectionEnvironmentTests {
 
 @MainActor
 struct ConnectionsTests {
+    @Test func aFinishedSignInIsNoticedWhileGlideIsBehind() async {
+        let model = connections(ConnectionMemory(SharedDefaults()), Box())
+        model.checkAwaited()
+        model.fix(.claudeCode, "Sign in") {}
+        model.checkAwaited(now: Date().addingTimeInterval(601))
+        #expect(model.busy.isEmpty)
+        model.checkAwaited()
+        #expect(await TestSetup.until(5) { model.results[.claudeCode]?.ready == true })
+    }
+
     private final class Box: @unchecked Sendable {
         let lock = NSLock()
         var keys: [String: String] = [:]
