@@ -315,7 +315,8 @@ final class MacDesktop: NSObject, Desktop, SCStreamOutput, SCStreamDelegate {
         let chosen = screens.first { $0.info.id == asked && $0.allowed }
             ?? Displays.start(screens, pointer: CGEvent(source: nil)?.location ?? .zero)
         guard let display = content.displays.first(where: { $0.displayID == chosen?.info.id }) else {
-            throw GlideError("no display found")
+            throw GlideError(chosen == nil && !screens.isEmpty
+                ? "every connected display is turned off for Glide. Ask the user to turn one on in Settings > Displays." : "no display found")
         }
         let own = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
         let untouchable = content.applications.filter { NeverTouch.blocks(bundle: $0.bundleIdentifier) }

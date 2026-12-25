@@ -35,10 +35,12 @@ struct DisplaysTests {
         #expect(Displays.arrange([laptop, dell], prefs).map(\.info.uuid) == ["L", "D"])
     }
 
-    @Test func turningEveryDisplayOffStillLeavesTheMainOne() {
+    @Test func unpluggingTheLastDisplayLeftOnDoesNotTurnAnotherOneOn() {
         var prefs = DisplayPrefs()
-        prefs.off = ["L", "D"]
-        #expect(Displays.arrange([laptop, dell], prefs).filter(\.allowed).map(\.info.uuid) == ["L"])
+        prefs.off = ["L"]
+        let screens = Displays.arrange([laptop], prefs)
+        #expect(screens.filter(\.allowed).isEmpty)
+        #expect(Displays.start(screens, pointer: .zero) == nil)
     }
 
     @Test func aRequestStartsOnThePointersDisplayUnlessThatOneIsOff() {
