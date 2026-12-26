@@ -162,7 +162,23 @@ struct RiskRulesTests {
         #expect(RiskRules.risk(of: key("return"), on: page) == .send)
     }
 
+    @Test(arguments: [
+        ("Message to research-team", Risk.send), ("Message #job-search", .send), ("Reply to Search Committee", .send),
+        ("Send a message in #job-search", .send), ("Message search", nil),
+        ("Chat with Job Search", .send), ("#job-search", .send),
+        ("Search", nil), ("Search Slack", nil), ("Address and search bar", nil), ("Smart Search Field", nil), ("Mail Search (⌘F)", nil),
+    ] as [(String, Risk?)])
+    func onlyASearchBoxLetsReturnPassInAChatApp(name: String, risk: Risk?) {
+        #expect(RiskRules.risk(of: key("return"), on: element(name, role: "AXTextArea", app: "com.tinyspeck.slackmacgap")) == risk)
+    }
+
     static let requests: [(String, Set<Risk>)] = [
+        ("write the reply to Ana but you must not send it", []), ("it shouldn't be posted, only write the post text", []),
+        ("reply to Ana, not send it yet", []), ("you can't send that yet", []), ("tidy Downloads, you must not delete the PDFs", []),
+        ("I cannot join, so send Raj a note", [.send]), ("delete the files that are not needed", [.delete]), ("delete the folders that are not empty", [.delete]),
+        ("you must not empty the trash, then delete nothing else", []),
+        ("you must not move the PDFs to the trash", []), ("write the post, we are not posting it yet", []),
+        ("I'm not sending it yet, just send me the text", []),
         ("tell Neha the build is done and send it", [.send]),
         ("(spoken) Neha ko bhej do", [.send]),
         ("post this on LinkedIn", [.post]),

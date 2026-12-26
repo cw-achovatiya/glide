@@ -314,7 +314,7 @@ enum RiskRules {
         // In a text area Return starts a new line instead of pressing the default button.
         if target.role != "AXTextArea", let risk = risk(ofButton: target.defaultButton, in: target.dialog) { return risk }
         if target.names.contains(where: { matches($0, #"\b(card number|cvc|cvv|expiry|expiration date|security code)\b"#) || matches(clean($0), foreignCard) }) { return .pay }
-        if target.subrole == "AXSearchField" || target.names.contains(where: { matches($0, "search") || matches(clean($0), foreignSearch) }) { return nil }
+        if target.subrole == "AXSearchField" || target.names.contains(where: { isSearchName($0) || matches(clean($0), foreignSearch) }) { return nil }
         if chatApps.contains(target.app) { return .send }
         return target.names.contains { matches($0, #"\b(message|reply|comment|chat)\b"#) || matches(clean($0), foreignMessage) } ? .send : nil
     }
@@ -328,6 +328,13 @@ enum RiskRules {
     /// Only where the name starts or ends as a search does, so a message box for a channel called "#suche" still asks.
     private static let foreignSearch = #"^(buscar|busca|búsqueda|rechercher?|suchen?|cerca(re)?|pesquisar?|procurar|поиск|искать|найти|zoek(en)?|szukaj|wyszukaj|ara|arama|cari|tìm( kiếm)?|sök)\b|"#
         + #"^(搜索|搜尋|搜寻|查找|検索|검색|بحث|البحث|खोजें)|(^| )(durchsuchen|suchen|검색|खोजें)$|を検索$"#
+
+    /// "search" inside a name is not enough: "Message #job-search" and "#research" are message boxes.
+    private static func isSearchName(_ name: String) -> Bool {
+        // Every repeat is bounded: the name comes from the app or web page.
+        matches(name, #"^search\b|\bsearch\W{0,5}(\([^)]{0,20}\)\W{0,5})?$|\bsearch (field|bar|box)\b"#)
+            && !matches(name, #"#|\b(message(?! search)|reply|comment|chat(?! search))\b"#)
+    }
 
     private static func isClaudeCode(_ target: ActionTarget) -> Bool {
         if terminals.contains(target.app) { return true }
@@ -359,9 +366,12 @@ enum RiskRules {
         + "[不别別勿]|ない|せず|않|지\\s?마|말고|मत|नहीं|बिना|पहले|草稿|之前|前に|下書き|초안|전에|"
         + #"\b(niet|geen|zonder|nooit|eerst|voordat|nie|bez|najpierw|gönderme(den|yin)?|sakın|önce|taslak|jangan|tanpa|tidak|không|đừng|chưa|inte|utan|innan|utkast)\b"#
 
+    /// The other ways of saying no, which only count right before the verb.
+    private static let refusing = #"\b(not|cannot|can'?t|won'?t|(should|must|could|would|is|are|does|did|need|may|might)n'?t)\s+(\w+\s+){0,2}"#
+
     /// "mat" is Hindi for "don't" only beside a verb; otherwise it can be a name.
-    private static let holdsBackSending =
-        #"\b(don'?t|do\s+not|never|before (it goes|sending|posting|you)|nahi|without\s+(\w+\s+){0,3}(send|sending|post|posting|publishing|tweeting|"#
+    private static let holdsBackSending = refusing + #"(send(ing)?|sent|post(ed|ing)?|publish(ed|ing)?|tweet(ed|ing)?)\b|"#
+        + #"\b(don'?t|do\s+not|never|before (it goes|sending|posting|you)|nahi|without\s+(\w+\s+){0,3}(send|sending|post|posting|publishing|tweeting|"#
         + #"asking|checking|confirming|telling|showing|ok|okay|approval|permission)|(send|post|publish|tweet)\s+nothing)\b|"#
         + #"\bmat\s+(bhej\w*|kar\w*|do|dena|post|send)\b|\bbhej\w*\s+mat\b(?!\s+ko\b)"#
 
@@ -375,7 +385,9 @@ enum RiskRules {
     /// The request says not to delete ("don't delete anything"). A no about something before it counts too: Glide then asks.
     private static func forbidsDeleting(_ request: String) -> Bool {
         let text = plain(request)
-        if matches(text, #"\bbefore you\b|\b(delete|erase)\s+(mat|nahi)\b"#) { return true }
+        if matches(text, #"\bbefore you\b|\b(delete|erase)\s+(mat|nahi)\b"#)
+            || matches(text, refusing + #"(delet(e|ed|ing)|eras(e|ed|ing)|emptied|remov(e|ed|ing)|trash(ed|ing)?)\b"#)
+            || matches(text, refusing + #"(empty (the )?(trash|bin)|mov(e|ing)\b.{0,60}?\bto (the )?(trash|bin))\b"#) { return true }
         guard let no = text.range(of: #"\b(don'?t|do\s+not|never|without|before|mat|nahi)\b"#, options: [.regularExpression, .caseInsensitive]) else { return false }
         return matches(String(text[no.upperBound...]),
                        #"\b(delet(e|ing)|eras(e|ing)|empty(ing)?|remov(e|ing)|trash(ing)?|asking|checking|confirming|telling|showing|ok|okay|approval|permission)\b"#)

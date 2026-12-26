@@ -8,6 +8,11 @@ Next version: 2.0.
 
 ### Fixed
 
+- A message box whose name contains "search", such as a #research channel, no longer sends without asking.
+- "You must not send it" and similar wording no longer counts as permission to send or delete.
+- The Passwords menu bar panel and other password manager helpers are protected too.
+- A shortcut that changed nothing no longer blocks typing until the next click, and a small drag that worked, such as a slider's, is not repeated.
+- More kinds of keys and passwords are removed from logs and reports.
 - A click or drag is refused when the display changed since Glide looked, and a drag can't answer a macOS security question.
 - A switched-off display stays off when the last one Glide may use is unplugged.
 - A spoken yes approves only the question that was on screen when you began to say it, and VoiceOver reads the whole question.

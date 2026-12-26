@@ -323,7 +323,12 @@ final class CarefulDesktop: Desktop {
     }
 
     private func refuseIfNothingOpened() throws {
-        guard let combo = lock.withLock({ deadShortcut }) else { return }
+        // Refused once: the agent is told and sees the screen. Refusing on would block typing into the next task.
+        let dead = lock.withLock {
+            defer { deadShortcut = nil }
+            return deadShortcut
+        }
+        guard let combo = dead else { return }
         throw GlideError("Nothing changed on screen after \(combo), so whatever it was meant to open did not open. Nothing was typed, because it would have gone somewhere else. Look at the screen, then click the field you want or get there another way.")
     }
 
@@ -366,10 +371,14 @@ final class CarefulDesktop: Desktop {
             index += 1
             tried += 1
             let before = try await snapshot()
+            let detail = try? await fullFrame()
             try await base.perform(.drag(x: grab.x, y: grab.y, toX: to.x, toY: to.y))
-            if await changes(since: before, within: 0.7) {
-                return tried == 1 ? nil : "worked on try \(tried), grabbed at \(Int(grab.x)),\(Int(grab.y))"
+            var moved = await changes(since: before, within: 0.7)
+            // A slider's knob moves too little for the coarse picture, and dragging again would move it twice.
+            if !moved, let detail, let now = try? await fullFrame() {
+                moved = [grab, to].contains { now.changedShare(from: detail, around: $0) > 0.025 }
             }
+            if moved { return tried == 1 ? nil : "worked on try \(tried), grabbed at \(Int(grab.x)),\(Int(grab.y))" }
             // Only look for alternatives once the plain drag has missed.
             if tried == 1 { grabs += await alternatives(near: from, to: to) }
         }
