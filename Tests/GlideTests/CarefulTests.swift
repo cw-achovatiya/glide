@@ -23,7 +23,10 @@ private final class ClickDesktop: Desktop {
     func zoom(x: Double, y: Double, width: Double, height: Double) async throws -> Data { try await frame() }
     func perform(_ action: Action) async throws {
         performed += 1
-        if case .click = action { onClick(self) }
+        switch action {
+        case .click, .drag: onClick(self)
+        default: break
+        }
     }
     func settle() async {}
     func context() async -> String { "" }
@@ -52,10 +55,19 @@ struct CarefulTests {
         try await careful.perform(.type("glide"))
     }
 
-    @Test func aShortDragIsNotRepeated() async throws {
+    @Test func aSmallMoveThatWorkedIsNotRepeated() async throws {
+        // A slider knob moves a few points: too little for the coarse picture.
+        desktop.boxes = [CGRect(x: 100, y: 95, width: 5, height: 10)]
+        desktop.onClick = { $0.boxes = [CGRect(x: 105, y: 95, width: 5, height: 10)] }
+        let careful = CarefulDesktop(desktop, userIsTalking: { false })
+        try await careful.perform(.drag(x: 102, y: 100, toX: 107, toY: 100))
+        #expect(desktop.performed == 1)
+    }
+
+    @Test func aSmallDragThatMissedIsStillTriedElsewhere() async throws {
         let careful = CarefulDesktop(desktop, userIsTalking: { false })
         await #expect(throws: GlideError.self) { try await careful.perform(.drag(x: 100, y: 100, toX: 110, toY: 100)) }
-        #expect(desktop.performed == 1)
+        #expect(desktop.performed > 1)
     }
 
     @Test func aClickThatShowsSomethingCanGoOn() async throws {

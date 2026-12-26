@@ -17,6 +17,7 @@ struct RedactTests {
         ("Password: hunter22", "Password: [key]"), ("git clone https://me:pa55@git.example/x.git", "git clone https://[key]@git.example/x.git"),
         ("PGPASSWORD=correcthorse", "PGPASSWORD=[key]"), (#"userPassword: "abcdefgh""#, #"userPassword: "[key]""#),
         (#"password="correct horse battery" ok"#, #"password="[key]" ok"#), ("mysql --password hunter2 -h db", "mysql --password [key] -h db"),
+        (#"mysql --password "correct horse battery""#, #"mysql --password "[key]""#), ("docker login --password 'hunter22secret'", "docker login --password '[key]'"),
         ("sk_live_abcdefghij0123456789", "[key]"), ("ya29.a0AfH6SMBabcdefghij0123456789", "[key]"),
         ("glpat-abcdefghij0123456789", "[key]"), ("npm_abcdefghij0123456789abcdefghij012345", "[key]"),
         ("-----BEGIN RSA PRIVATE KEY-----\nMIIEow\nabc\n-----END RSA PRIVATE KEY-----", "[key]"),
@@ -27,7 +28,7 @@ struct RedactTests {
     }
 
     @Test(arguments: [
-        "Send Priya the notes and say the key is under the mat.", "The password is incorrect. Token: expired.", "max_tokens=4096, 12 tokens used",
+        "Send Priya the notes and say the key is under the mat.", "The password is incorrect. Token: expired.", "max_tokens=4096, 12 tokens used", "npm_package_devDependencies_typescript failed",
         "Open https://example.com:8080/a@b?page=2", "The bearer of good news", "Ask for a task-based skill review at 10:30", "",
     ])
     func ordinaryTextIsUnchanged(text: String) {

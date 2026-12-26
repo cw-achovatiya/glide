@@ -49,10 +49,11 @@ enum NeverTouch {
         return list.keys.contains { covers($0, bundle) }
     }
 
-    /// A listed app's helpers have ids under its own, like the Passwords menu bar panel.
+    /// A password manager's helpers have ids under its own, like the Passwords menu bar panel. Not so for other apps:
+    /// Chrome's id is also the start of Chrome Canary's.
     private static func covers(_ listed: String, _ bundle: String) -> Bool {
-        let listed = listed.lowercased()
-        return bundle == listed || bundle.hasPrefix(listed + ".")
+        let id = listed.lowercased()
+        return bundle == id || passwordManagers[listed] != nil && bundle.hasPrefix(id + ".")
     }
 
     static func blocks(pid: pid_t, in list: [String: String] = apps) -> Bool {

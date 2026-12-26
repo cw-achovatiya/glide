@@ -371,14 +371,14 @@ final class CarefulDesktop: Desktop {
             index += 1
             tried += 1
             let before = try await snapshot()
+            let detail = try? await fullFrame()
             try await base.perform(.drag(x: grab.x, y: grab.y, toX: to.x, toY: to.y))
-            if await changes(since: before, within: 0.7) {
-                return tried == 1 ? nil : "worked on try \(tried), grabbed at \(Int(grab.x)),\(Int(grab.y))"
+            var moved = await changes(since: before, within: 0.7)
+            // A slider's knob moves too little for the coarse picture, and dragging again would move it twice.
+            if !moved, let detail, let now = try? await fullFrame() {
+                moved = [grab, to].contains { now.changedShare(from: detail, around: $0) > 0.025 }
             }
-            // A short move, like a slider's, is too small for the screen comparison to see. Repeating it would move it twice.
-            if hypot(to.x - from.x, to.y - from.y) < 40 {
-                throw GlideError("The screen barely changed after this short drag. It may still have moved: look or zoom in before dragging again.")
-            }
+            if moved { return tried == 1 ? nil : "worked on try \(tried), grabbed at \(Int(grab.x)),\(Int(grab.y))" }
             // Only look for alternatives once the plain drag has missed.
             if tried == 1 { grabs += await alternatives(near: from, to: to) }
         }

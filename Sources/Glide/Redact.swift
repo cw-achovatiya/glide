@@ -8,7 +8,9 @@ enum Redact {
     /// Every repeat is bounded: the text comes from other programs.
     private static let rules: [(regex: NSRegularExpression?, template: String)] = [
         (#"-----BEGIN [A-Z ]{0,30}PRIVATE KEY-----[\s\S]{0,8000}?-----END [A-Z ]{0,30}PRIVATE KEY-----"#, "[key]"),
-        (#"\b(?:sk-|sk_live_|sk_test_|rk_live_|glpat-|npm_|ya29\.)[\w-]{16,300}"#, "[key]"),
+        (#"\b(?:sk-|sk_live_|sk_test_|rk_live_|glpat-|ya29\.)[\w-]{16,300}"#, "[key]"),
+        // The exact length: "npm_config_…" and "npm_package_…" are ordinary names.
+        (#"\bnpm_[A-Za-z0-9]{36}\b"#, "[key]"),
         (#"\bAIza[\w-]{30,60}"#, "[key]"),
         (#"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"#, "[key]"),
         (#"\b(?:ABSK|bedrock-api-key-)[\w+/=-]{20,4000}"#, "[key]"),
@@ -22,6 +24,7 @@ enum Redact {
         // A quoted value runs to its closing quote, spaces included.
         ("(" + name + #"["']?\s{0,2}[:=]\s{0,2})(["'])(?:(?!\2).){4,4000}\2"#, "$1$2[key]$2"),
         ("(" + name + #"["']?\s{0,2}(?:=\s{0,2}["']?|:\s{0,2}["']))[^\s"',;&]{4,4000}"#, "$1[key]"),
+        (#"(--(?:password|passwd|token|secret|api-key)\s{1,3})(["'])(?:(?!\2).){4,4000}\2"#, "$1$2[key]$2"),
         (#"(--(?:password|passwd|token|secret|api-key)\s{1,3})[^\s"'-][^\s"']{3,4000}"#, "$1[key]"),
         (#"(\bkey=)[^\s"',;&]{8,4000}"#, "$1[key]"),
         ("(" + name + #"(?:\s{0,2}:\s{0,2}|\s(?:is|as)\s))(?=\S{0,300}\d)[^\s"',;&]{4,4000}"#, "$1[key]"),

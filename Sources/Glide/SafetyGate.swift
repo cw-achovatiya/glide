@@ -331,7 +331,9 @@ enum RiskRules {
 
     /// "search" inside a name is not enough: "Message #job-search" and "#research" are message boxes.
     private static func isSearchName(_ name: String) -> Bool {
-        matches(name, #"^search\b|\bsearch\W*(\([^)]*\))?\W*$|\bsearch (field|bar|box)\b"#) && !matches(name, #"\b(message(?! search)|reply|comment)\b"#)
+        // Every repeat is bounded: the name comes from the app or web page.
+        matches(name, #"^search\b|\bsearch\W{0,5}(\([^)]{0,20}\)\W{0,5})?$|\bsearch (field|bar|box)\b"#)
+            && !matches(name, #"#|\b(message(?! search)|reply|comment|chat(?! search))\b"#)
     }
 
     private static func isClaudeCode(_ target: ActionTarget) -> Bool {
@@ -368,7 +370,7 @@ enum RiskRules {
     private static let refusing = #"\b(not|cannot|can'?t|won'?t|(should|must|could|would|is|are|does|did|need|may|might)n'?t)\s+(\w+\s+){0,2}"#
 
     /// "mat" is Hindi for "don't" only beside a verb; otherwise it can be a name.
-    private static let holdsBackSending = refusing + #"(send|sent|post(ed)?|publish(ed)?|tweet(ed)?)\b|"#
+    private static let holdsBackSending = refusing + #"(send(ing)?|sent|post(ed|ing)?|publish(ed|ing)?|tweet(ed|ing)?)\b|"#
         + #"\b(don'?t|do\s+not|never|before (it goes|sending|posting|you)|nahi|without\s+(\w+\s+){0,3}(send|sending|post|posting|publishing|tweeting|"#
         + #"asking|checking|confirming|telling|showing|ok|okay|approval|permission)|(send|post|publish|tweet)\s+nothing)\b|"#
         + #"\bmat\s+(bhej\w*|kar\w*|do|dena|post|send)\b|\bbhej\w*\s+mat\b(?!\s+ko\b)"#
@@ -384,7 +386,8 @@ enum RiskRules {
     private static func forbidsDeleting(_ request: String) -> Bool {
         let text = plain(request)
         if matches(text, #"\bbefore you\b|\b(delete|erase)\s+(mat|nahi)\b"#)
-            || matches(text, refusing + #"(delet(e|ed)|eras(e|ed)|emptied|remov(e|ed)|trash(ed)?)\b|"# + refusing + #"empty (the )?(trash|bin)\b"#) { return true }
+            || matches(text, refusing + #"(delet(e|ed|ing)|eras(e|ed|ing)|emptied|remov(e|ed|ing)|trash(ed|ing)?)\b"#)
+            || matches(text, refusing + #"(empty (the )?(trash|bin)|mov(e|ing)\b.{0,60}?\bto (the )?(trash|bin))\b"#) { return true }
         guard let no = text.range(of: #"\b(don'?t|do\s+not|never|without|before|mat|nahi)\b"#, options: [.regularExpression, .caseInsensitive]) else { return false }
         return matches(String(text[no.upperBound...]),
                        #"\b(delet(e|ing)|eras(e|ing)|empty(ing)?|remov(e|ing)|trash(ing)?|asking|checking|confirming|telling|showing|ok|okay|approval|permission)\b"#)
