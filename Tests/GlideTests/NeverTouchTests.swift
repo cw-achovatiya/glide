@@ -18,6 +18,9 @@ struct NeverTouchTests {
     @Test func anAppIsKnownByItsBundleOrByTheNameOpenTakes() {
         #expect(NeverTouch.blocks(bundle: "COM.EXAMPLE.BANK", in: list))
         #expect(!NeverTouch.blocks(bundle: "com.apple.Safari", in: list))
+        // A listed app's own menu bar helper is the same app to the user.
+        #expect(NeverTouch.blocks(bundle: "com.example.bank.MenuBarExtra", in: list))
+        #expect(!NeverTouch.blocks(bundle: "com.example.banking", in: list))
         for name in ["Bank", "bank.app", "/Applications/Bank.app", "com.example.bank", "1password 7"] {
             #expect(NeverTouch.blocks(name: name, in: list), "\(name)")
         }

@@ -45,6 +45,19 @@ struct CarefulTests {
         try await careful.perform(click())
     }
 
+    @Test func typingAfterADeadShortcutIsRefusedOnce() async throws {
+        let careful = CarefulDesktop(desktop, userIsTalking: { false })
+        try await careful.perform(.key("cmd+l", times: 1))
+        await #expect(throws: GlideError.self) { try await careful.perform(.type("glide")) }
+        try await careful.perform(.type("glide"))
+    }
+
+    @Test func aShortDragIsNotRepeated() async throws {
+        let careful = CarefulDesktop(desktop, userIsTalking: { false })
+        await #expect(throws: GlideError.self) { try await careful.perform(.drag(x: 100, y: 100, toX: 110, toY: 100)) }
+        #expect(desktop.performed == 1)
+    }
+
     @Test func aClickThatShowsSomethingCanGoOn() async throws {
         // A number in a small field goes up by one.
         desktop.onClick = { $0.boxes = [CGRect(x: 40, y: $0.performed % 2 == 0 ? 60 : 64, width: 5, height: 3)] }

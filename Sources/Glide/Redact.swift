@@ -2,12 +2,13 @@ import Foundation
 
 /// Takes keys, tokens and passwords out of text bound for a log, the saved activity or an error message.
 enum Redact {
-    /// "ANTHROPIC_API_KEY" and "accessToken" count, "tokens" does not.
-    private static let name = #"(?<![a-z0-9])(?:(?:api|access|secret|auth|refresh|session|client)[ _-]?(?:key|token|secret)|secret|token|password|passwd|passphrase|pwd)"#
+    /// "ANTHROPIC_API_KEY", "accessToken" and "PGPASSWORD" count, "tokens" does not.
+    private static let name = #"(?:(?<![a-z0-9])(?:(?:api|access|secret|auth|refresh|session|client)[ _-]?(?:key|token|secret)|secret|token|pwd)|password|passwd|passphrase)"#
 
     /// Every repeat is bounded: the text comes from other programs.
     private static let rules: [(regex: NSRegularExpression?, template: String)] = [
-        (#"\bsk-[\w-]{16,300}"#, "[key]"),
+        (#"-----BEGIN [A-Z ]{0,30}PRIVATE KEY-----[\s\S]{0,8000}?-----END [A-Z ]{0,30}PRIVATE KEY-----"#, "[key]"),
+        (#"\b(?:sk-|sk_live_|sk_test_|rk_live_|glpat-|npm_|ya29\.)[\w-]{16,300}"#, "[key]"),
         (#"\bAIza[\w-]{30,60}"#, "[key]"),
         (#"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"#, "[key]"),
         (#"\b(?:ABSK|bedrock-api-key-)[\w+/=-]{20,4000}"#, "[key]"),
@@ -18,7 +19,10 @@ enum Redact {
         (#"([a-z][a-z0-9+.-]{1,20}://)[^\s/@:]{1,200}:[^\s/@]{1,400}@"#, "$1[key]@"),
         // After "=" or in quotes it is a value. After ":" or "is" it can be an ordinary word ("The password is wrong"),
         // so there it needs a digit.
+        // A quoted value runs to its closing quote, spaces included.
+        ("(" + name + #"["']?\s{0,2}[:=]\s{0,2})(["'])(?:(?!\2).){4,4000}\2"#, "$1$2[key]$2"),
         ("(" + name + #"["']?\s{0,2}(?:=\s{0,2}["']?|:\s{0,2}["']))[^\s"',;&]{4,4000}"#, "$1[key]"),
+        (#"(--(?:password|passwd|token|secret|api-key)\s{1,3})[^\s"'-][^\s"']{3,4000}"#, "$1[key]"),
         (#"(\bkey=)[^\s"',;&]{8,4000}"#, "$1[key]"),
         ("(" + name + #"(?:\s{0,2}:\s{0,2}|\s(?:is|as)\s))(?=\S{0,300}\d)[^\s"',;&]{4,4000}"#, "$1[key]"),
     ].map { (TypedRules.compiled($0.0, options: [.caseInsensitive]), $0.1) }

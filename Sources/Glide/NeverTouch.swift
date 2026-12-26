@@ -46,7 +46,13 @@ enum NeverTouch {
 
     static func blocks(bundle: String?, in list: [String: String] = apps) -> Bool {
         guard let bundle = bundle?.lowercased(), !bundle.isEmpty else { return false }
-        return list.keys.contains { $0.lowercased() == bundle }
+        return list.keys.contains { covers($0, bundle) }
+    }
+
+    /// A listed app's helpers have ids under its own, like the Passwords menu bar panel.
+    private static func covers(_ listed: String, _ bundle: String) -> Bool {
+        let listed = listed.lowercased()
+        return bundle == listed || bundle.hasPrefix(listed + ".")
     }
 
     static func blocks(pid: pid_t, in list: [String: String] = apps) -> Bool {
@@ -91,7 +97,7 @@ enum NeverTouch {
 
     static func name(of bundle: String?, in list: [String: String] = apps) -> String {
         guard let bundle = bundle?.lowercased() else { return "That app" }
-        return list.first { $0.key.lowercased() == bundle }?.value ?? "That app"
+        return list.first { covers($0.key, bundle) }?.value ?? "That app"
     }
 
     static func refusal(_ name: String) -> String {

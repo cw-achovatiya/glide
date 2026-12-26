@@ -15,6 +15,11 @@ struct RedactTests {
         ("GET https://a.example/x?api_key=abcd1234&page=2", "GET https://a.example/x?api_key=[key]&page=2"),
         ("ANTHROPIC_API_KEY=abcdefgh", "ANTHROPIC_API_KEY=[key]"), ("my password is hunter2", "my password is [key]"),
         ("Password: hunter22", "Password: [key]"), ("git clone https://me:pa55@git.example/x.git", "git clone https://[key]@git.example/x.git"),
+        ("PGPASSWORD=correcthorse", "PGPASSWORD=[key]"), (#"userPassword: "abcdefgh""#, #"userPassword: "[key]""#),
+        (#"password="correct horse battery" ok"#, #"password="[key]" ok"#), ("mysql --password hunter2 -h db", "mysql --password [key] -h db"),
+        ("sk_live_abcdefghij0123456789", "[key]"), ("ya29.a0AfH6SMBabcdefghij0123456789", "[key]"),
+        ("glpat-abcdefghij0123456789", "[key]"), ("npm_abcdefghij0123456789abcdefghij012345", "[key]"),
+        ("-----BEGIN RSA PRIVATE KEY-----\nMIIEow\nabc\n-----END RSA PRIVATE KEY-----", "[key]"),
     ])
     func secretsAreTakenOut(text: String, clean: String) {
         #expect(Redact.clean(text) == clean)
